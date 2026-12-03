@@ -11,6 +11,7 @@ import {
   DhanUpstreamError,
   LastPriceStore,
   MarketTick,
+  RateLimitBreaker,
   UpstreamGuard,
   WebSocketLike,
   classifyDhanFault,
@@ -940,6 +941,22 @@ function toCandles(data: DhanChartResponse, sessionSegment?: string): CandleJson
  *   · anything else non-2xx    → classified, thrown as a typed fault, never
  *                                flattened into an empty success.
  */
+/**
+ * Rate-limit backoff for every metered Dhan REST route.
+ *
+ * The option-chain family is bounded by `queueDhanCall`'s floor gap. The chart
+ * routes never were, despite `/charts/intraday` being the hotter path — and
+ * `UpstreamGuard` bounds duplicate and concurrent reads, not the rate across
+ * DISTINCT keys, which is all a multi-symbol scan produces. The bridge's log
+ * carried repeated DH-904 refusals on that route, and on the chain route
+ * Dhan's blunter warning that further requests may result in the user being
+ * blocked.
+ *
+ * See `RateLimitBreaker` for why this reacts to the vendor's answer rather
+ * than guessing a floor gap per endpoint.
+ */
+const dhanRateLimit = new RateLimitBreaker();
+
 async function dhanPost(endpoint: string, body: unknown): Promise<unknown> {
   const accessToken = await dhanCredential.get();
   if (!accessToken) {
@@ -978,10 +995,30 @@ async function dhanPost(endpoint: string, body: unknown): Promise<unknown> {
       dhanCredential.invalidate(`${resp.status} ${detail.slice(0, 160)}`);
     }
     console.warn(`[dhan] ${endpoint} ${resp.status} (${kind}): ${detail.slice(0, 200)}`);
-    throw new DhanUpstreamError(kind, resp.status, detail.slice(0, 300), endpoint);
+    const fault = new DhanUpstreamError(kind, resp.status, detail.slice(0, 300), endpoint);
+    // Remember a rate-limit refusal so the next caller is turned away here
+    // instead of sending a request Dhan has already said it will reject. Dhan
+    // scopes the limit to the USER ("too many requests on server from single
+    // user"), so one breaker for the whole REST surface is the right shape —
+    // a per-endpoint one would let the chart routes keep spending a budget the
+    // chain route had already exhausted.
+    dhanRateLimit.note(fault);
+    throw fault;
   }
 
+  // A 200 proves the limit is not currently breached, whatever it said a
+  // moment ago. Clearing here rather than letting the cooldown run down is
+  // what stops the breaker from holding back headroom that already recovered.
+  dhanRateLimit.noteSuccess();
   return resp.json();
+}
+
+/**
+ * What the guards consult: a dead credential OR a breached rate limit. Both are
+ * per-process facts, so neither is worth re-discovering per symbol.
+ */
+function upstreamBreaker(): DhanUpstreamError | null {
+  return credentialBreaker() ?? dhanRateLimit.isOpen();
 }
 
 /**
@@ -1342,13 +1379,13 @@ async function fetchOptionChain(u: OptionUnderlying, expiry: string): Promise<{ 
  */
 const candleGuard = new UpstreamGuard<CandleJson[]>({
   ttlMs: CANDLE_CACHE_TTL_MS,
-  isOpen: credentialBreaker,
+  isOpen: upstreamBreaker,
 });
 
 /** Reference data, so its own long TTL. Same guard, same fault damping. */
 const expiryGuard = new UpstreamGuard<string[]>({
   ttlMs: 5 * 60_000,
-  isOpen: credentialBreaker,
+  isOpen: upstreamBreaker,
 });
 
 /** How a fault is reported on the wire. See `describeFault`. */
