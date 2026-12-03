@@ -85,6 +85,8 @@ function harness(over: Record<string, unknown> = {}) {
   const prisma = {
     autonomousTrade: {
       findUnique: vi.fn(async () => (over.existingTrade as unknown) ?? null),
+      // The per-symbol concurrency guard reads this. Default: nothing open.
+      findFirst: vi.fn(async () => (over.openOnSymbol as unknown) ?? null),
       create: vi.fn(async (args: { data: Record<string, unknown> }) => {
         created.push(args.data);
         return { id: 'trade-1' };
@@ -410,5 +412,69 @@ describe('Sentinel cannot influence any of this', () => {
     expect(body).not.toMatch(/SentinelExecutionClient|SentinelApiService|sentinelExecution/);
     // The one Sentinel-shaped table in the app must not be read here either.
     expect(body).not.toMatch(/executionEvaluationLog/);
+  });
+});
+
+
+describe('one open position per symbol', () => {
+  /**
+   * On 2026-09-10 two DISTINCT GOLD candidates, 156 ms apart, both became
+   * positions. Nothing in place covered it: `idempotency` is per candidate and
+   * these were two candidates, and `maxOpenPositions` is a per-profile TOTAL
+   * that was not reached. Two positions on one symbol are the same
+   * directional view taken twice, at twice the risk the plan sized for.
+   */
+  it('refuses a second position on a symbol that already holds one', async () => {
+    const h = harness({
+      openOnSymbol: { id: 'trade-0', tradedSymbol: 'NIFTY:20260915:23450:CE', entryAt: new Date('2026-09-10T04:00:00.000Z') },
+    });
+    const out = await h.service.execute('cand-2', candidate(), NOW);
+
+    expect(out.executed).toBe(false);
+    expect(out.refusal).toBe('symbol-already-open');
+    expect(h.prisma.autonomousTrade.create).not.toHaveBeenCalled();
+  });
+
+  it('says which position is in the way, so an operator can check it', async () => {
+    const h = harness({
+      openOnSymbol: { id: 'trade-0', tradedSymbol: 'NIFTY:20260915:23450:CE', entryAt: new Date('2026-09-10T04:00:00.000Z') },
+    });
+    const out = await h.service.execute('cand-2', candidate(), NOW);
+
+    expect(out.detail).toContain('trade-0');
+    expect(out.detail).toContain('NIFTY:20260915:23450:CE');
+  });
+
+  it('records the guard as a named gate in the trace', async () => {
+    // The page reads `checks` to show WHICH gate refused. A refusal with no
+    // corresponding check is invisible there.
+    const h = harness({
+      openOnSymbol: { id: 'trade-0', tradedSymbol: 'NIFTY:20260915:23450:CE', entryAt: new Date('2026-09-10T04:00:00.000Z') },
+    });
+    const out = await h.service.execute('cand-2', candidate(), NOW);
+
+    expect(out.checks.find((c) => c.id === 'symbol-concurrency')).toEqual(
+      expect.objectContaining({ passed: false }),
+    );
+  });
+
+  it('lets the first position through and records the gate as passed', async () => {
+    const h = harness();
+    const out = await h.service.execute('cand-1', candidate(), NOW);
+
+    expect(out.checks.find((c) => c.id === 'symbol-concurrency')).toEqual(
+      expect.objectContaining({ passed: true }),
+    );
+  });
+
+  it('looks only for an OPEN position on THIS symbol', async () => {
+    const h = harness();
+    await h.service.execute('cand-1', candidate(), NOW);
+
+    expect(h.prisma.autonomousTrade.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ positionStatus: 'OPEN' }),
+      }),
+    );
   });
 });
