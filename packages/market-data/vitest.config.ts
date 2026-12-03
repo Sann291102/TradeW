@@ -41,6 +41,13 @@ export default defineConfig({
       // defect where a closed exchange rendered every index card at 0.00,
       // and for the two places that zero came from.
       'src/quotes/last-price.spec.ts',
+      // Rate-limit backoff. The chart routes had no rate bounding at all —
+      // UpstreamGuard bounds duplicate and concurrent reads, not the rate
+      // across distinct keys, which is all a multi-symbol scan produces. Dhan
+      // answered DH-904 repeatedly, and on the chain route warned that further
+      // requests may result in the user being blocked. Clock-injected, so the
+      // backoff and its cap are asserted without waiting.
+      'src/providers/dhan/rate-limit-breaker.spec.ts',
     ],
     environment: 'node',
     testTimeout: 5_000,
