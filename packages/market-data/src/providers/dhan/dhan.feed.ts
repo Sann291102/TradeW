@@ -121,6 +121,8 @@ export class DhanMarketFeed implements MarketFeed {
   private readonly subscriptions = new Map<string, { ref: InstrumentRef; mode: FeedMode }>();
   private readonly ticks = new TypedEmitter<MarketTick>();
   private readonly statuses = new TypedEmitter<FeedStatusEvent>();
+  /** Fires once per connection, when the LTT encoding is first settled. */
+  private readonly lttSettled = new TypedEmitter<LttEncoding>();
   private readonly now: () => Date;
 
   constructor(private readonly options: DhanFeedOptions) {
@@ -347,7 +349,7 @@ export class DhanMarketFeed implements MarketFeed {
       if (packet.kind === 'tick') {
         if (packet.lttEpochSeconds !== undefined) {
           this.ltt.observe(packet.lttEpochSeconds, receivedAt);
-          this.reportLttOnce(receivedAt);
+          if (this.settledLttJustNow()) this.lttSettled.emit(this.ltt.encoding as LttEncoding);
         }
         // The wire carries no symbol — only (segment, securityId). The ingestor
         // resolves that against Instrument; emitting as-is keeps this class
@@ -368,6 +370,12 @@ export class DhanMarketFeed implements MarketFeed {
     return this.ltt.encoding;
   }
 
+  /** Notified once per connection with the interpretation this feed settled on.
+   *  Subscribe to log it; read `lttEncoding` to display it. */
+  onLttSettled(handler: (encoding: LttEncoding) => void): Unsubscribe {
+    return this.lttSettled.on(handler);
+  }
+
   /** Packets whose own reading disagreed with the latched one. Non-zero means
    *  the feed is mixing encodings and the latch is masking it. */
   get lttDisagreementCount(): number {
@@ -375,22 +383,21 @@ export class DhanMarketFeed implements MarketFeed {
   }
 
   /**
-   * Announce the LTT interpretation exactly once per connection.
+   * Has this connection's LTT interpretation just been settled?
    *
-   * Once, not per tick, is the whole point: a per-tick line is unreadable and
-   * therefore unread, which is how a 5h30m offset survived for months. One line
-   * at the first timestamped packet makes a vendor-side change visible the
-   * first time anyone opens the log.
+   * True exactly once per connection, so the caller can report it once rather
+   * than per tick — a per-tick line is unreadable and therefore unread, which
+   * is how a 5h30m offset survived for months.
+   *
+   * Reported through a RETURN VALUE rather than a status event: `FeedStatusEvent.reason`
+   * is documented as present on `error` and on `reconnecting` after a failure,
+   * and the bridge publishes it on `/status`. Putting an informational string
+   * there would make a healthy connection carry what reads as a fault.
    */
-  private reportLttOnce(at: Date): void {
-    if (this.lttReported || !this.ltt.encoding) return;
+  private settledLttJustNow(): boolean {
+    if (this.lttReported || !this.ltt.encoding) return false;
     this.lttReported = true;
-    this.statuses.emit({
-      status: this._status,
-      feed: this.name,
-      at,
-      reason: `last-trade-time decoded as ${this.ltt.encoding}`,
-    });
+    return true;
   }
 
   private setStatus(status: FeedStatus, extra: Partial<FeedStatusEvent> = {}): void {
