@@ -64,6 +64,44 @@ export interface JournalWrite {
   deduped: boolean;
 }
 
+/** One gate the execution path ran, in the order it ran. */
+export interface GateCheck {
+  id: string;
+  passed: boolean;
+  detail: string;
+}
+
+/** One reason accepted candidates did not become orders, and how often. */
+export interface BrainRefusalBucket {
+  /** Null for the bucket that DID trade. */
+  refusal: string | null;
+  label: string;
+  count: number;
+  lastAt: string | null;
+  lastDetail: string | null;
+  symbols: string[];
+}
+
+export interface BrainExecutionSummary {
+  hours: number;
+  /** Candidates the brain accepted in the window. */
+  accepted: number;
+  /** Those execution actually ran on. `accepted - checked` never reached a gate. */
+  checked: number;
+  executed: number;
+  refused: number;
+  buckets: BrainRefusalBucket[];
+  /** The newest complete gate trace — the part that diagnoses a refusal. */
+  lastTrace: {
+    symbol: string;
+    setupName: string;
+    at: string;
+    refusal: string | null;
+    detail: string | null;
+    checks: GateCheck[];
+  } | null;
+}
+
 @Injectable()
 export class BrainJournalService {
   private readonly logger = new Logger(BrainJournalService.name);
@@ -262,6 +300,121 @@ export class BrainJournalService {
       select: { id: true },
     });
     return row?.id ?? null;
+  }
+
+  /**
+   * Record why an accepted candidate did not become an order.
+   *
+   * ── WHY THIS IS PERSISTED AT ALL ────────────────────────────────────────
+   *
+   * It used to be a log line and nothing else. So the console could show that
+   * the brain had accepted ten candidates of quality 100 with a planned 3.00
+   * reward:risk, and could not say why not one of them traded — the answer
+   * only existed in `api.log`, where finding it required knowing to look.
+   *
+   * `ExecutionEvaluationLog` is not the place for it: that table is written by
+   * Path A (`paper-execution.service.ts`) alone. Routing Path B's refusals
+   * into it would mean the brain writing to the scheduler's audit trail, which
+   * is the executor consolidation the plan defers, not a logging change.
+   *
+   * The candidate row is the natural home. It already exists, it is already
+   * keyed by the id execution is made idempotent with, and it already carries
+   * the SCAN-stage `rejectionReason` — so the two stages sit side by side and
+   * can be told apart.
+   *
+   * A write failure here must never fail the trade: by the time this runs the
+   * order has either been placed or refused, and that already happened.
+   */
+  async recordExecutionOutcome(
+    candidateId: string,
+    outcome: { refusal: string | null; detail: string | null; checks: { id: string; passed: boolean; detail: string }[] },
+    at: Date,
+  ): Promise<void> {
+    try {
+      await this.prisma.autonomousCandidate.update({
+        where: { id: candidateId },
+        data: {
+          executionRefusal: outcome.refusal,
+          executionDetail: outcome.detail,
+          executionChecks: outcome.checks as unknown as Prisma.InputJsonValue,
+          executionCheckedAt: at,
+        },
+      });
+    } catch (err) {
+      this.logger.warn(
+        `could not record the execution outcome for candidate ${candidateId} ` +
+          `(${err instanceof Error ? err.message : String(err)}). The order itself is unaffected.`,
+      );
+    }
+  }
+
+  /**
+   * "Why is the brain not trading?", as one answer.
+   *
+   * Groups the accepted candidates in a window by what refused them, newest
+   * detail kept per bucket, and carries the most recent FULL gate trace —
+   * which is the part that actually diagnoses anything, because the refusal
+   * code alone is what misled this project for a fortnight. `contract` was
+   * read as a chain-read failure when every instance was
+   * `premium-rr-below-floor`, a different problem with a different fix.
+   *
+   * Aggregated in JS rather than SQL on purpose: an accepted candidate is a
+   * rare thing (ten in the whole of the observed day), so the row count here
+   * is tiny and the readable version is worth more than the clever one.
+   */
+  async executionSummary(hours = 24, now: Date = new Date()): Promise<BrainExecutionSummary> {
+    const since = new Date(now.getTime() - hours * 3_600_000);
+    const rows = await this.prisma.autonomousCandidate.findMany({
+      where: { accepted: true, decidedAt: { gte: since } },
+      select: {
+        symbol: true,
+        setupName: true,
+        decidedAt: true,
+        executionRefusal: true,
+        executionDetail: true,
+        executionChecks: true,
+        executionCheckedAt: true,
+      },
+      orderBy: { decidedAt: 'desc' },
+    });
+
+    const checked = rows.filter((r) => r.executionCheckedAt != null);
+    const buckets = new Map<string, BrainRefusalBucket>();
+    for (const r of checked) {
+      // Null refusal on a checked row means it became an order.
+      const key = r.executionRefusal ?? 'executed';
+      const b = buckets.get(key) ?? { refusal: r.executionRefusal, label: key, count: 0, lastAt: null, lastDetail: null, symbols: [] };
+      b.count += 1;
+      if (b.lastAt == null) {
+        // Rows arrive newest first, so the first one seen is the latest.
+        b.lastAt = (r.executionCheckedAt ?? r.decidedAt).toISOString();
+        b.lastDetail = r.executionDetail;
+      }
+      if (!b.symbols.includes(r.symbol)) b.symbols.push(r.symbol);
+      buckets.set(key, b);
+    }
+
+    const latest = checked[0] ?? null;
+    return {
+      hours,
+      accepted: rows.length,
+      checked: checked.length,
+      executed: checked.filter((r) => r.executionRefusal == null).length,
+      refused: checked.filter((r) => r.executionRefusal != null).length,
+      buckets: [...buckets.values()].sort((a, b) => b.count - a.count),
+      lastTrace: latest
+        ? {
+            symbol: latest.symbol,
+            setupName: latest.setupName,
+            at: (latest.executionCheckedAt ?? latest.decidedAt).toISOString(),
+            refusal: latest.executionRefusal,
+            detail: latest.executionDetail,
+            checks: Array.isArray(latest.executionChecks)
+              ? (latest.executionChecks as unknown as GateCheck[])
+              : [],
+          }
+        : null,
+    };
   }
 
   private timeframe(result: ScanResult): string {

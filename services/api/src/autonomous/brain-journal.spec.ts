@@ -65,7 +65,7 @@ const scanned = (candidates: TradeCandidate[]): ScanResult => ({
   dataAgeSeconds: 3,
 });
 
-function harness() {
+function harness(over: Record<string, unknown> = {}) {
   const calls: string[] = [];
   const prisma = {
     autonomousScan: {
@@ -98,6 +98,10 @@ function harness() {
       upsert: vi.fn(async () => {
         calls.push('candidate.upsert');
         return {};
+      }),
+      findMany: vi.fn(async (_args: { where: { accepted: boolean; decidedAt: { gte: Date } } }) => {
+        calls.push('candidate.findMany');
+        return (over.candidates as unknown[]) ?? [];
       }),
     },
   };
@@ -222,5 +226,117 @@ describe('journalling never breaks the brain', () => {
     // it exists to collect.
     expect(write.scanId).toBeNull();
     expect(write.candidatesWritten).toBe(0);
+  });
+});
+
+
+describe('why the brain is not trading', () => {
+  /**
+   * The execution refusal used to be a log line and nothing else, so the
+   * console could show ten accepted candidates of quality 100 and say nothing
+   * about why not one of them traded. These columns are that answer.
+   */
+  const CHECKED = '2026-12-04T05:30:00.000Z';
+  const candidate = (over: Record<string, unknown> = {}) => ({
+    symbol: 'NIFTY',
+    setupName: 'break-and-retest',
+    decidedAt: new Date(CHECKED),
+    executionRefusal: 'contract-unavailable',
+    executionDetail: '[premium-rr-below-floor] pays 2.17:1',
+    executionChecks: [
+      { id: 'execution-enabled', passed: true, detail: 'AUTONOMOUS_ENGINE_ENABLED' },
+      { id: 'contract', passed: false, detail: '[premium-rr-below-floor] pays 2.17:1' },
+    ],
+    executionCheckedAt: new Date(CHECKED),
+    ...over,
+  });
+
+  it('records the refusal, its detail and the whole gate trace', async () => {
+    const h = harness();
+    await h.service.recordExecutionOutcome(
+      'cand-1',
+      { refusal: 'contract-unavailable', detail: 'pays 2.17:1', checks: [{ id: 'contract', passed: false, detail: 'pays 2.17:1' }] },
+      new Date(CHECKED),
+    );
+
+    expect(h.prisma.autonomousCandidate.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'cand-1' },
+        data: expect.objectContaining({
+          executionRefusal: 'contract-unavailable',
+          executionDetail: 'pays 2.17:1',
+          executionCheckedAt: new Date(CHECKED),
+        }),
+      }),
+    );
+  });
+
+  it('never lets a failed write break the order path', async () => {
+    // By the time this runs the order has already been placed or refused.
+    // Losing the record of it must not turn into losing the trade.
+    const h = harness();
+    h.prisma.autonomousCandidate.update.mockRejectedValueOnce(new Error('deadlock') as never);
+
+    await expect(
+      h.service.recordExecutionOutcome('cand-1', { refusal: null, detail: null, checks: [] }, new Date(CHECKED)),
+    ).resolves.toBeUndefined();
+  });
+
+  it('groups the refusals and counts them', async () => {
+    const h = harness({
+      candidates: [candidate(), candidate({ symbol: 'BANKNIFTY' }), candidate({ executionRefusal: 'stale-data' })],
+    });
+    const out = await h.service.executionSummary(24, new Date(CHECKED));
+
+    expect(out.accepted).toBe(3);
+    expect(out.refused).toBe(3);
+    expect(out.executed).toBe(0);
+    expect(out.buckets[0]).toEqual(
+      expect.objectContaining({ refusal: 'contract-unavailable', count: 2, symbols: ['NIFTY', 'BANKNIFTY'] }),
+    );
+  });
+
+  it('counts a checked row with no refusal as one that traded', async () => {
+    const h = harness({ candidates: [candidate({ executionRefusal: null, executionDetail: null })] });
+    const out = await h.service.executionSummary(24, new Date(CHECKED));
+
+    expect(out.executed).toBe(1);
+    expect(out.refused).toBe(0);
+    expect(out.buckets[0]?.label).toBe('executed');
+  });
+
+  it('separates candidates that never reached a gate from ones that were refused', async () => {
+    // `AUTONOMOUS_ENGINE_ENABLED` off means execution is never attempted, so
+    // there is nothing to refuse. Reading that as "no refusals" would say the
+    // brain is fine when it is switched off.
+    const h = harness({ candidates: [candidate({ executionCheckedAt: null, executionRefusal: null })] });
+    const out = await h.service.executionSummary(24, new Date(CHECKED));
+
+    expect(out.accepted).toBe(1);
+    expect(out.checked).toBe(0);
+    expect(out.refused).toBe(0);
+    expect(out.buckets).toHaveLength(0);
+  });
+
+  it('carries the newest full gate trace, not just the code', async () => {
+    // The refusal code alone is what misled this project for a fortnight:
+    // every `contract-unavailable` was in fact `premium-rr-below-floor`.
+    const h = harness({ candidates: [candidate()] });
+    const out = await h.service.executionSummary(24, new Date(CHECKED));
+
+    expect(out.lastTrace?.checks).toHaveLength(2);
+    expect(out.lastTrace?.checks[1]).toEqual(
+      expect.objectContaining({ id: 'contract', passed: false }),
+    );
+    expect(out.lastTrace?.detail).toContain('premium-rr-below-floor');
+  });
+
+  it('asks only for accepted candidates inside the window', async () => {
+    const h = harness();
+    await h.service.executionSummary(6, new Date(CHECKED));
+
+    const args = h.prisma.autonomousCandidate.findMany.mock.calls[0]![0];
+    expect(args.where.accepted).toBe(true);
+    expect(args.where.decidedAt.gte).toEqual(new Date(new Date(CHECKED).getTime() - 6 * 3_600_000));
   });
 });

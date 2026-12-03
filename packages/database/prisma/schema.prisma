@@ -5128,6 +5128,27 @@ model AutonomousCandidate {
   outcome AutonomousOutcome?
   trade   AutonomousTrade?
 
+  /// ---- Why an ACCEPTED candidate did not become an order ----------------
+  ///
+  /// `rejectionReason` above is the SCAN stage: why the brain did not accept
+  /// the setup. These four are the EXECUTION stage: the candidate WAS
+  /// accepted, carried a complete plan, and was still refused at a gate.
+  ///
+  /// That distinction is the whole point of them. Until these columns existed
+  /// the execution refusal was only ever a log line, so the console could
+  /// show "10 accepted candidates" and nothing at all about why none of them
+  /// became an order. `ExecutionEvaluationLog` does not cover it: that table
+  /// is written by Path A (`paper-execution.service.ts`) alone, and Path B's
+  /// decision never left the process that made it.
+  ///
+  /// Null means execution was never attempted, or that it succeeded.
+  executionRefusal String?
+  /// The same refusal with its numbers in it, for a human.
+  executionDetail String?
+  /// Every gate that ran, in order: `[{ id, passed, detail }]`.
+  executionChecks Json?
+  executionCheckedAt DateTime?
+
   /// At most one REFUSAL and one ACCEPTANCE per setup per bar.
   ///
   /// `accepted` is in the key deliberately. Keying on the bar alone looked
@@ -5147,6 +5168,8 @@ model AutonomousCandidate {
   @@index([setupId, accepted, decidedAt])
   @@index([accepted, rejectionReason])
   @@index([brainVersion, decidedAt])
+  /// The console's "why not trading" query: group by refusal over a window.
+  @@index([executionRefusal, executionCheckedAt])
 }
 
 /// What the market did afterwards. Written by the resolver, never by the scan.

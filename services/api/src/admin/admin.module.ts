@@ -6,6 +6,7 @@ import { AdminAccessGuard } from './admin-access.guard';
 import { AdminService } from './admin.service';
 import { OperatorController } from './operator/operator.controller';
 import { OperatorService } from './operator/operator.service';
+import { AutonomousModule } from '../autonomous/autonomous.module';
 import { CognitionModule } from '../cognition/cognition.module';
 import { PaperExecutionModule } from '../paper-execution/paper-execution.module';
 
@@ -43,7 +44,10 @@ import { PaperExecutionModule } from '../paper-execution/paper-execution.module'
   // direction as `CognitionModule`: the console READS the execution loop and
   // configures it, the loop never reads the console. Nothing in
   // paper-execution imports anything from here.
-  imports: [CognitionModule, PaperExecutionModule],
+  // `AutonomousModule` joins them for the same reason: the console reads the
+  // brain's decisions, the brain never reads the console. It exports
+  // `BrainJournalService` already and has no controller of its own.
+  imports: [CognitionModule, PaperExecutionModule, AutonomousModule],
   controllers: [AdminController, OperatorController, AdminEmailTemplatesController],
   providers: [AdminService, AdminGuard, AdminAccessGuard, OperatorService],
 })

@@ -43,6 +43,7 @@ export const WORKING_NAV: AdminNavItem[] = [
   { href: '/knowledge', label: 'Knowledge Management', description: 'The engineering knowledge vault — tree, graph, recent changes (live).' },
   { href: '/lab', label: 'Agent Lab', description: 'What the agents are observing, why they did or did not act, and whether the Lab may run.' },
   { href: '/orders', label: 'Orders / OMS', description: 'Order flow, fills, rejects and trade stats across all users.' },
+  { href: '/execution', label: 'Execution & Why Not Trading', description: 'The timers, the gate that refused each setup, the live profiles and open positions — for both executors.' },
   { href: '/system', label: 'Users / System', description: 'Users, admin grants, audit trail, API health and route latency.' },
   { href: '/audit', label: 'Audit & Compliance', description: 'Every authentication event and every privileged operator action.' },
   { href: '/email-templates', label: 'Email Templates', description: 'Preview the 15 branded emails, test-send to yourself, and see delivery health.' },
@@ -55,7 +56,7 @@ export const WORKING_NAV: AdminNavItem[] = [
  */
 export const SCAFFOLDED_NAV: AdminNavItem[] = [
   { href: '/health', label: 'Engine Health', description: 'Agent status, queue depth, latency, memory, model usage, errors.' },
-  { href: '/agents', label: 'Agent Management', description: 'Enable/disable agents, confidence thresholds, prompts, versions.' },
+  { href: '/agents', label: 'Agent Management', description: 'What a per-agent console could hold. The roster is compiled in and the gates are boot-time env vars, so there is nothing to write yet — the page says so.' },
   { href: '/reasoning', label: 'Reasoning Inspector', description: 'Full reasoning trace — agent votes, confidence, evidence, citations.' },
   { href: '/rules', label: 'TradingView Rule Management', description: 'Learned rules, approval workflow, rollback, version history.' },
   { href: '/learning-platform', label: 'Learning Platform', description: 'Courses, generated content, user progress, AI teacher analytics.' },

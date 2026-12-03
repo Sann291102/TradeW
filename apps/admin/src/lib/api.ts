@@ -251,6 +251,21 @@ export interface CalibrationRow {
 /** One reason today's decisions did not become orders, and how many times. */
 export interface RejectionBucket { checkId: string | null; label: string; count: number; lastAt: string | null; lastReason: string | null; lastProfileName: string | null; }
 export interface ExecutionRejections { hours: number; total: number; buckets: RejectionBucket[]; }
+
+/** One gate the brain's execution path ran, in the order it ran. */
+export interface GateCheck { id: string; passed: boolean; detail: string; }
+/** One reason the brain's accepted candidates did not become orders. */
+export interface BrainRefusalBucket { refusal: string | null; label: string; count: number; lastAt: string | null; lastDetail: string | null; symbols: string[]; }
+/**
+ * Why the BRAIN is not trading. Separate from `ExecutionRejections` because
+ * there are two executors: that one reads Path A's tables, this one reads the
+ * execution columns on `AutonomousCandidate`.
+ */
+export interface BrainExecutionSummary {
+  hours: number; accepted: number; checked: number; executed: number; refused: number;
+  buckets: BrainRefusalBucket[];
+  lastTrace: { symbol: string; setupName: string; at: string; refusal: string | null; detail: string | null; checks: GateCheck[] } | null;
+}
 export interface ExecutionStats { enabledProfiles: number; byStatus: Array<{ status: string; count: number }>; bySymbol: Array<{ symbol: string; count: number }>; closed: number; wins: number; losses: number; scratches: number; winRate: number | null; realizedPnl: number; avgHoldingSeconds: number | null; }
 export interface TraceStage { id: string; label: string; present: boolean; at: string | null; summary: string; detail?: Record<string, unknown>; }
 export interface ExecutionTrace { intentId: string; orderId: string | null; status: string; environment: string; symbol: string; contractSymbol: string; agent: string; profileName: string; decidedAt: string; stages: TraceStage[]; }
@@ -359,6 +374,8 @@ export const admin = {
     stats: (hours = 24) => adminApi<ExecutionStats>(`/execution/stats?hours=${hours}`),
     status: () => adminApi<ExecutionLoopStatus>('/execution/status'),
     rejections: (hours = 24) => adminApi<ExecutionRejections>(`/execution/rejections?hours=${hours}`),
+    // Path B. `rejections` above is Path A only — see the route's own comment.
+    brainRefusals: (hours = 24) => adminApi<BrainExecutionSummary>(`/execution/brain-refusals?hours=${hours}`),
     trace: (intentId: string) => adminApi<ExecutionTrace>(`/execution/trace/${encodeURIComponent(intentId)}`),
     traceByOrder: (orderId: string) => adminApi<ExecutionTrace>(`/execution/trace-by-order/${encodeURIComponent(orderId)}`),
     setEnabled: (id: string, enabled: boolean) => adminApi(`/execution/profiles/${encodeURIComponent(id)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) }),
