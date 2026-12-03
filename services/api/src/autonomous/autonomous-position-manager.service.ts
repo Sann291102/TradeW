@@ -41,6 +41,7 @@ import { isVenueOpen, tradableSpec, venueMinutesToClose } from '@tradew/market-d
 import { PrismaService } from '../prisma/prisma.service';
 import { OrderService } from '../sim/order.service';
 import { MarketPriceService } from '../sim/market-price.service';
+import { AUTONOMOUS_AGENT } from './autonomous-execution.service';
 
 /** Minutes before the venue close at which an open position is squared off. */
 export const SQUARE_OFF_MINUTES_BEFORE_CLOSE = 20;
@@ -238,6 +239,9 @@ export class AutonomousPositionManagerService {
           quantity: trade.filledQuantity ?? trade.quantity,
           type: 'MARKET',
           productType: profile.productType,
+          // The exit is as much the agent's act as the entry; attributing only
+          // entries under-reports what an agent did by half.
+          placedByAgent: AUTONOMOUS_AGENT,
         });
         exitOrderId = order.id;
         if (order.avgFillPrice != null) exitPrice = Number(order.avgFillPrice);

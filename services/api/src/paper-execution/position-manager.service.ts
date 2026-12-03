@@ -146,7 +146,7 @@ export class PositionManagerService {
       include: {
         profile: {
           select: {
-            squareOffMinute: true, name: true, trailStepPoints: true,
+            squareOffMinute: true, name: true, trailStepPoints: true, agent: true,
             partialExitEnabled: true, partialExitRMultiple: true, partialExitPct: true,
           },
         },
@@ -270,7 +270,7 @@ export class PositionManagerService {
       include: {
         profile: {
           select: {
-            squareOffMinute: true, name: true, trailStepPoints: true,
+            squareOffMinute: true, name: true, trailStepPoints: true, agent: true,
             partialExitEnabled: true, partialExitRMultiple: true, partialExitPct: true,
           },
         },
@@ -507,6 +507,7 @@ export class PositionManagerService {
         type: 'MARKET',
         quantity: action.quantity,
         productType: position.productType,
+        placedByAgent: position.profile.agent,
       });
       orderId = order.id;
       summary.reduced++;
@@ -731,6 +732,7 @@ type PositionRow = Prisma.ExecutionPositionGetPayload<{
         squareOffMinute: true;
         name: true;
         trailStepPoints: true;
+        agent: true;
         partialExitEnabled: true;
         partialExitRMultiple: true;
         partialExitPct: true;

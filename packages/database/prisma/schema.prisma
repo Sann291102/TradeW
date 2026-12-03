@@ -429,6 +429,26 @@ model Order {
   exitOfIntentId String?
   exitOfIntent   ExecutionIntent? @relation("IntentExit", fields: [exitOfIntentId], references: [id])
 
+  // WHICH AGENT PLACED THIS ORDER, by name — null for an order a human placed.
+  //
+  // The two intent links above already make "was this agent-generated?"
+  // structural, but only for the Sentinel paper-execution loop, which is the
+  // path that models a decision as an ExecutionIntent. The autonomous brain
+  // does not: it records an AutonomousTrade instead, so every order it has ever
+  // placed was indistinguishable from a manual one. There was no column in
+  // which to read "the brain did this" — on the only path that has actually
+  // been filling orders.
+  //
+  // Deliberately the agent's NAME rather than a foreign key. The question being
+  // answered — "show me what this agent did" — must not require knowing which
+  // of two decision models a given path happens to use, and agents are
+  // compiled-in string identifiers rather than rows (there is no Agent table),
+  // so a name is the honest representation of what is actually known.
+  //
+  // Nullable and additive: every existing order predates this column, and a
+  // backfill would have to guess, which is worse than an explicit null.
+  placedByAgent String?
+
   user       User       @relation(fields: [userId], references: [id])
   instrument Instrument @relation(fields: [instrumentId], references: [id])
   trades     Trade[]
@@ -440,6 +460,7 @@ model Order {
   // exitOfIntentId IS NOT NULL` over a `placedAt` window; without this the exit
   // half of that OR is a sequential scan on every 8-second poll.
   @@index([exitOfIntentId])
+  @@index([placedByAgent, placedAt])
 }
 
 model Trade {
