@@ -27,8 +27,10 @@
  * Scanning is an observation: it reads market data and computes. Whether a pass
  * RUNS is the caller's decision (`AUTONOMOUS_OBSERVER_ENABLED`, on
  * `BrainObserverService`); whether anything may ever be ORDERED is
- * `autonomousExecutionEnabled()` below, which nothing reads yet. This method's
- * job is to answer honestly whenever it is asked.
+ * `autonomousExecutionEnabled()` below — read as the first gate of
+ * `AutonomousExecutionService.execute`. This comment said "which nothing reads
+ * yet", which stopped being true once that path was wired. This method's job is
+ * to answer honestly whenever it is asked.
  */
 
 import { Injectable, Logger } from '@nestjs/common';

@@ -2,8 +2,14 @@
  * The parallel brain's clock.
  *
  * Runs the autonomous brain beside Sentinel on the same live market, journals
- * every decision, and resolves what the market then did. It places no orders
- * and has no code path that could.
+ * every decision, resolves what the market then did, and — when
+ * `AUTONOMOUS_ENGINE_ENABLED` is set — places the order.
+ *
+ * This docstring used to end "It places no orders and has no code path that
+ * could." That was true when it was written and has not been true since this
+ * service began injecting `AutonomousExecutionService`. It is corrected rather
+ * than deleted because the claim was load-bearing: anyone auditing what in this
+ * system can reach an order would have read it and stopped.
  *
  * ## Two switches, because they are two different questions
  *
@@ -11,7 +17,10 @@
  * wrong for what this is. Observation and execution are separate powers:
  *
  *   AUTONOMOUS_OBSERVER_ENABLED   may it watch, decide and journal?
- *   AUTONOMOUS_ENGINE_ENABLED     may it place an order?      (still nothing reads this)
+ *   AUTONOMOUS_ENGINE_ENABLED     may it place an order?
+ *
+ * Read in `autonomous-execution.service.ts`, as the first gate of the execution
+ * path. This line previously said "still nothing reads this".
  *
  * With the engine switch off, the brain still observes → builds features →
  * decides → journals → evaluates → learns. That is the entire point: it must be
@@ -20,9 +29,10 @@
  * only way to collect that dataset is to let it trade, which is exactly
  * backwards.
  *
- * The observer switch still defaults OFF. Not out of caution about orders —
- * there are none — but because it writes rows continuously, and a deployment
- * that pulls this code must not silently start filling a database.
+ * The observer switch still defaults OFF — now for both reasons: observation
+ * writes rows continuously, so a deployment that pulls this code must not
+ * silently start filling a database, AND the observed decisions can reach an
+ * order once the engine switch is also set.
  *
  * ## Cadence
  *

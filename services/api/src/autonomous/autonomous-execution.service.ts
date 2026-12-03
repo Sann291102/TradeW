@@ -174,8 +174,18 @@ export class AutonomousExecutionService {
     // ---- 3. The tradable contract, and the 1:3 floor in ITS price space -----
     const resolved = await this.contracts.resolve(candidate.symbol, candidate.plan, now);
     if (!resolved.ok) {
-      check('contract', false, resolved.detail);
-      return refuse('contract-unavailable', resolved.detail);
+      // The refusal CODE is shared by outcomes that have nothing to do with one
+      // another: no expiry available, the chain could not be read, no strike is
+      // tradable, the premium-space reward:risk is below the floor, the market
+      // is not supported. Grouping refusals by code therefore says nothing
+      // about why, and that is not a theoretical loss — during the 2026-12
+      // diagnosis a contract that simply did not pay the required reward:risk
+      // was read as a market-data outage, because the code was all anyone could
+      // group by. The inner reason is now carried in the detail, so the log and
+      // any `group by` over it separate the five cases.
+      const detail = `[${resolved.reason}] ${resolved.detail}`;
+      check('contract', false, detail);
+      return refuse('contract-unavailable', detail);
     }
     const contract = resolved.contract;
     check(
