@@ -51,6 +51,11 @@ function harness(over: Record<string, unknown> = {}) {
     executionProfile: {
       findFirst: vi.fn(async () => ({ accountUserId: 'u1', productType: 'NRML' })),
     },
+    // What the ORDER BOOK holds, as opposed to what the trade row claims. The
+    // default agrees with the row; the tests below are about when it does not.
+    position: {
+      findFirst: vi.fn(async () => ({ quantity: over.heldQty ?? 65 })),
+    },
   };
 
   const orders = {
@@ -308,5 +313,95 @@ describe('an ABSENT price must never become an exit price', () => {
     const h = harness({ trades: [openTrade({ currentStop: 84 })], ltp: 83 });
     const summary = await h.service.manageAll(NOW);
     expect(summary.exited).toBe(1);
+  });
+});
+
+describe('an exit may never open a position', () => {
+  /**
+   * `OrderService` decides open-vs-close from the position it holds, and
+   * `computeOrderIntent` calls a SELL against a flat book `open`. So an exit
+   * for a position that is already gone is not a no-op: it is a NAKED SHORT
+   * on an option, margined with SPAN, with unlimited risk.
+   *
+   * The owner squaring off by hand, on the same paper account the brain
+   * trades, is enough to produce this. Nothing prevents it.
+   */
+  it('places no order when the account is already flat', async () => {
+    const h = harness({ heldQty: 0, ltp: 110, marketOpen: true });
+    await h.service.manageAll(NOW);
+
+    expect(h.placed).toHaveLength(0);
+  });
+
+  it('records the exit as unknown rather than inventing a price for it', async () => {
+    // The position left the book somewhere we cannot see, at a price we never
+    // observed. A null says "unknown", which is true. A number would say
+    // something false, and it would land in the account's realised P&L.
+    const h = harness({ heldQty: 0, ltp: 110, marketOpen: true });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates).toHaveLength(1);
+    expect(h.updates[0].positionStatus).toBe('CLOSED');
+    expect(h.updates[0].exitPrice).toBeNull();
+    expect(h.updates[0].realizedPnl).toBeNull();
+    expect(h.updates[0].realizedR).toBeNull();
+  });
+
+  it('closes the row rather than retrying a position that no longer exists', async () => {
+    // Left OPEN, this decision would re-run on every manage pass forever.
+    const h = harness({ heldQty: 0, ltp: 110, marketOpen: true });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].positionStatus).toBe('CLOSED');
+  });
+
+  it('will not sell into a short book either', async () => {
+    // A negative quantity must become zero sellable, not a buy-back size.
+    const h = harness({ heldQty: -65, ltp: 110, marketOpen: true });
+    await h.service.manageAll(NOW);
+
+    expect(h.placed).toHaveLength(0);
+  });
+
+  it('sells only what is actually held when the book has been reduced', async () => {
+    // Long 1, SELL 2 does not leave zero. It leaves 1 SHORT.
+    const h = harness({ heldQty: 30, ltp: 110, marketOpen: true });
+    await h.service.manageAll(NOW);
+
+    expect(h.placed).toHaveLength(1);
+    expect(h.placed[0].quantity).toBe(30);
+  });
+
+  it('computes P&L from the quantity it sold, not the one it recorded', async () => {
+    // Entry 79, exit 110, 30 held of a recorded 65, charges 10.
+    const h = harness({ heldQty: 30, ltp: 110, exitFill: 110, marketOpen: true });
+    await h.service.manageAll(NOW);
+
+    expect(Number(h.updates[0].realizedPnl)).toBe((110 - 79) * 30 - 10);
+  });
+
+  it('still sells the whole position when the book agrees with the row', async () => {
+    const h = harness({ ltp: 110, marketOpen: true });
+    await h.service.manageAll(NOW);
+
+    expect(h.placed).toHaveLength(1);
+    expect(h.placed[0].quantity).toBe(65);
+  });
+
+  it('reads the book for the account and contract it is exiting', async () => {
+    // A lookup against the wrong instrument would report flat and silently
+    // turn every exit into the unknown-price path.
+    const h = harness({ ltp: 110, marketOpen: true });
+    await h.service.manageAll(NOW);
+
+    expect(h.prisma.position.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          userId: 'u1',
+          productType: 'NRML',
+          instrument: { symbol: openTrade().tradedSymbol },
+        }),
+      }),
+    );
   });
 });
