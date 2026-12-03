@@ -142,10 +142,25 @@ export class AutonomousPositionManagerService {
     // already argued and what the code then failed to do: an exit at a
     // made-up price is worse than a late one, and the next tick tries again.
     if (!Number.isFinite(ltp) || Number(ltp) <= 0) {
-      this.logger.warn(
+      // Holding is right, but it is not always SAFE, and the difference must be
+      // visible. Mid-session the next tick resolves it. Once the venue has shut,
+      // nothing will: the square-off below is never reached, so the position
+      // stays OPEN indefinitely. There is no honest way to price an exit for a
+      // contract nobody is quoting — inventing one is the defect this guard
+      // exists to prevent — so the position is kept and the operator told,
+      // loudly, rather than closed at a number we made up.
+      const closing = !isVenueOpen(venue, now);
+      const message =
         `${trade.tradedSymbol}: quote came back as ${ltp}, which is an ABSENT price and not a ` +
-          `collapse to zero — holding rather than marking the position out at nothing.`,
-      );
+        `collapse to zero — holding rather than marking the position out at nothing.`;
+      if (closing) {
+        this.logger.error(
+          `${message} The ${venue} session is CLOSED, so this will not resolve on its own: the ` +
+            `position stays OPEN and needs an operator. Not squaring off at a fabricated price.`,
+        );
+      } else {
+        this.logger.warn(message);
+      }
       return 'held';
     }
 

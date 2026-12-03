@@ -47,3 +47,59 @@ describe('attributeOrder', () => {
     expect(a.role).toBe('EXIT');
   });
 });
+
+
+describe('an order that only NAMES its agent', () => {
+  /**
+   * The autonomous brain does not model a decision as an ExecutionIntent — it
+   * records an AutonomousTrade — so neither intent link is ever set on its
+   * orders. Every order from the path that has actually been filling orders
+   * was therefore labelled MANUAL. `Order.placedByAgent` is the only statement
+   * of agency that path makes.
+   */
+
+  it('is attributed to that agent', () => {
+    const a = attributeOrder({
+      executionIntentId: null,
+      exitOfIntentId: null,
+      placedByAgent: 'autonomous-brain',
+    });
+    expect(a).toMatchObject({ source: 'AGENT', agent: 'autonomous-brain' });
+  });
+
+  it('claims no role, because the order side is not the trade side', () => {
+    // A long option is opened by BUYing and closed by SELLing, but inferring
+    // that here would be a guess presented as a fact — the brain's own trade
+    // row holds which side this is.
+    const a = attributeOrder({
+      executionIntentId: null,
+      exitOfIntentId: null,
+      placedByAgent: 'autonomous-brain',
+    });
+    expect(a.role).toBeNull();
+    expect(a.profileName).toBeNull();
+    expect(a.exitReason).toBeNull();
+  });
+
+  it('never overrides an intent link, so the two cannot disagree', () => {
+    // The links are the structural fact. The name is consulted only when there
+    // is no link to contradict it.
+    const entry = attributeOrder({
+      executionIntentId: 'intent-1',
+      exitOfIntentId: null,
+      placedByAgent: 'something-else',
+      entryIntent: { profile: { name: 'NIFTY alpha', agent: 'sentinel-alpha' } },
+    });
+    expect(entry).toMatchObject({ source: 'AGENT', agent: 'sentinel-alpha', role: 'ENTRY' });
+  });
+
+  it('is still MANUAL with no link and no agent', () => {
+    expect(attributeOrder({ executionIntentId: null, exitOfIntentId: null })).toMatchObject({
+      source: 'MANUAL',
+      agent: null,
+    });
+    expect(
+      attributeOrder({ executionIntentId: null, exitOfIntentId: null, placedByAgent: null }),
+    ).toMatchObject({ source: 'MANUAL' });
+  });
+});

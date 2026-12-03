@@ -2,14 +2,27 @@
  * Who produced an order — a person or a Sentinel paper-execution agent — and
  * which side of the agent's trade it is.
  *
- * ## Derived, never stored
+ * ## Derived from the links first, and only then from the name
  *
  * `Order.executionIntentId` (the entry an agent submitted) and
- * `Order.exitOfIntentId` (the order that closed an agent's position) already
- * make "was this agent-generated?" a structural fact. This module only turns
- * those two links into the labels the order book shows. Adding a `source`
- * column would be a second copy of a fact the links already hold, and the two
- * would be able to disagree.
+ * `Order.exitOfIntentId` (the order that closed an agent's position) make
+ * "was this agent-generated?" a structural fact for the Sentinel
+ * paper-execution loop. This module turns those two links into the labels the
+ * order book shows. A `source` column would be a second copy of what the links
+ * already hold, and the two would be able to disagree — so there is none.
+ *
+ * `Order.placedByAgent` is NOT that second copy, for one reason: the
+ * autonomous brain does not model a decision as an ExecutionIntent. It records
+ * an AutonomousTrade, so neither link is ever set on its orders, and until the
+ * column existed every order from the path that has actually been filling
+ * orders was labelled MANUAL. The column is the only statement of agency that
+ * path makes.
+ *
+ * The links still WIN wherever they are present, which is what keeps the two
+ * from disagreeing: the name is consulted only when there is no link to
+ * contradict, and it is read as "which agent", never as "which side of its
+ * trade" — the brain's own record holds that, and guessing it from the order
+ * side would be an inference dressed as a fact.
  *
  * Pure and dependency-free so the labelling rules can be asserted without a
  * database, like `applyFill`.
@@ -33,6 +46,9 @@ export type AgentExitReason =
 export interface OrderAttributionInput {
   executionIntentId: string | null;
   exitOfIntentId: string | null;
+  /** The agent named on the order itself. Only consulted when no intent link
+   *  is present — see this module's header. */
+  placedByAgent?: string | null;
   /** The profile behind the entry intent, when that relation was loaded. */
   entryIntent?: { profile: { name: string; agent: string }; outcome?: { exitReason: string } | null } | null;
   /** The profile behind the intent this order closes, when loaded. */
@@ -41,11 +57,17 @@ export interface OrderAttributionInput {
 
 export interface OrderAttribution {
   source: OrderSource;
-  /** Sentinel agent identity, e.g. `sentinel-alpha`. Null for a manual order. */
+  /** Agent identity, e.g. `sentinel-alpha` or `autonomous-brain`. Null for a
+   *  manual order. */
   agent: string | null;
   /** The execution profile's display name. Null for a manual order. */
   profileName: string | null;
-  /** ENTRY opens the agent's position, EXIT closes it. Null for a manual order. */
+  /**
+   * ENTRY opens the agent's position, EXIT closes it. Null for a manual order,
+   * and also null for an agent order known only by `placedByAgent`: that path
+   * records its side on its own trade row, and deriving it from BUY/SELL here
+   * would be a guess presented as a fact.
+   */
   role: OrderRole | null;
   /** Why the agent exited. Null for an entry or a manual order. */
   exitReason: string | null;
@@ -80,6 +102,17 @@ export function attributeOrder(order: OrderAttributionInput): OrderAttribution {
       exitReason: null,
     };
   }
+  // No link, but the order names an agent: the autonomous brain's path. Agency
+  // is known; which side of its trade this is, is not.
+  if (order.placedByAgent) {
+    return {
+      source: 'AGENT',
+      agent: order.placedByAgent,
+      profileName: null,
+      role: null,
+      exitReason: null,
+    };
+  }
   return { ...MANUAL };
 }
 
@@ -96,12 +129,14 @@ export const ATTRIBUTION_INCLUDE = {
 export function attributionOf(row: {
   executionIntentId: string | null;
   exitOfIntentId: string | null;
+  placedByAgent?: string | null;
   executionIntent?: OrderAttributionInput['entryIntent'];
   exitOfIntent?: OrderAttributionInput['exitIntent'];
 }): OrderAttribution {
   return attributeOrder({
     executionIntentId: row.executionIntentId,
     exitOfIntentId: row.exitOfIntentId,
+    placedByAgent: row.placedByAgent ?? null,
     entryIntent: row.executionIntent,
     exitIntent: row.exitOfIntent,
   });
