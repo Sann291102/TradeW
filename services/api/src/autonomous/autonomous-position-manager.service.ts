@@ -108,8 +108,12 @@ export class AutonomousPositionManagerService {
     // ---- Price the CONTRACT, not the underlying ---------------------------
     let ltp: number | null = null;
     let marketOpen = false;
+    // Kept for the exit: `close` must look the position up by the SAME
+    // instrument id the OMS keys it on, never by matching the symbol string.
+    let instrumentId: string | null = null;
     try {
       const instrument = await this.marketPrice.resolveInstrument(trade.tradedSymbol);
+      instrumentId = instrument.id;
       const price = await this.marketPrice.getPrice(instrument);
       ltp = price.ltp;
       marketOpen = price.marketOpen;
@@ -120,6 +124,9 @@ export class AutonomousPositionManagerService {
       this.logger.warn(`${trade.tradedSymbol}: unpriceable this tick — holding.`);
       return 'held';
     }
+    // Set by the block above, which returns rather than falling through. This
+    // narrows the type and states the invariant instead of assuming it.
+    if (instrumentId == null) return 'held';
 
     // ---- A PRICE OF ZERO IS NOT A PRICE -----------------------------------
     //
@@ -178,7 +185,7 @@ export class AutonomousPositionManagerService {
     ) {
       // Checked FIRST: a position the clock has already closed must not be
       // credited with a target the rest of the session happened to reach.
-      await this.close(trade, ltp, 'SQUARE_OFF', now, `Venue ${venue} closing — squared off at ${ltp}.`);
+      await this.close(trade, instrumentId, ltp, 'SQUARE_OFF', now, `Venue ${venue} closing — squared off at ${ltp}.`);
       return 'exited';
     }
     if (!marketOpen) {
@@ -189,13 +196,13 @@ export class AutonomousPositionManagerService {
     const hitStop = direction === 'long' ? ltp <= currentStop : ltp >= currentStop;
     if (hitStop) {
       const reason: AutonomousExitReason = trade.trailActivated ? 'TRAIL' : 'STOP';
-      await this.close(trade, ltp, reason, now, `Price ${ltp} reached the ${reason.toLowerCase()} at ${currentStop}.`);
+      await this.close(trade, instrumentId, ltp, reason, now, `Price ${ltp} reached the ${reason.toLowerCase()} at ${currentStop}.`);
       return 'exited';
     }
 
     const hitTarget = direction === 'long' ? ltp >= target : ltp <= target;
     if (hitTarget) {
-      await this.close(trade, ltp, 'TARGET', now, `Price ${ltp} reached the ${trade.plannedRR}R target at ${target}.`);
+      await this.close(trade, instrumentId, ltp, 'TARGET', now, `Price ${ltp} reached the ${trade.plannedRR}R target at ${target}.`);
       return 'exited';
     }
 
@@ -255,6 +262,8 @@ export class AutonomousPositionManagerService {
    */
   private async close(
     trade: Prisma.AutonomousTradeGetPayload<Record<string, never>>,
+    /** The OMS's own id for the contract — see the position lookup below. */
+    instrumentId: string,
     ltp: number,
     reason: AutonomousExitReason,
     now: Date,
@@ -305,11 +314,19 @@ export class AutonomousPositionManagerService {
         // close a trade. It would OPEN one, in the opposite direction, with
         // unlimited risk. Our own record of the quantity is not evidence of
         // what is still held, so read the book rather than trust the row.
-        const held = await this.prisma.position.findFirst({
+        // Looked up on the SAME composite key `placeOrder` uses, with the id
+        // `manageOne` already resolved. Matching on the symbol string instead
+        // was a silent trap: `resolveInstrument` stores the UPPERCASED symbol
+        // and Prisma compares strings case-sensitively, so any difference in
+        // case would find no row, read as flat, and send every exit down the
+        // unknown-price path while the real long stayed open.
+        const held = await this.prisma.position.findUnique({
           where: {
-            userId: profile.accountUserId,
-            productType: profile.productType,
-            instrument: { symbol: trade.tradedSymbol },
+            userId_instrumentId_productType: {
+              userId: profile.accountUserId,
+              instrumentId,
+              productType: profile.productType,
+            },
           },
           select: { quantity: true },
         });
