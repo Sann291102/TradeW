@@ -38,7 +38,19 @@ export interface PacketHeader {
 }
 
 export type ParsedPacket =
-  | { kind: 'tick'; tick: MarketTick }
+  | {
+      kind: 'tick';
+      tick: MarketTick;
+      /**
+       * The raw last-trade-time this packet carried, before any encoding was
+       * applied, or undefined for a packet type that carries none.
+       *
+       * Surfaced so the connection layer can latch the vendor's encoding
+       * without re-walking the frame, and without this module acquiring state
+       * or a logger of its own. See `LttLatch`.
+       */
+      lttEpochSeconds?: number;
+    }
   | { kind: 'disconnect'; code: number; securityId: string }
   | { kind: 'unknown'; header: PacketHeader };
 
@@ -71,24 +83,204 @@ function refFor(header: PacketHeader): InstrumentRef {
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 
 /**
- * Last-trade-time -> Date. Dhan sends 0 when a trade time is unavailable.
+ * How far ahead of our own clock a last-trade-time may legitimately land.
  *
- * The WebSocket feed's LTT is **not** a UTC epoch, despite the docs labelling
- * it only "EPOCH". It counts seconds from the Unix epoch as though IST wall
- * clock were UTC, so reading it directly lands every tick 5h30m in the future.
- * Measured against the live feed: an MCX contract's final tick of the session
- * decodes to 23:29:59 — which is nonsense as UTC (04:59:59 IST, hours after
- * MCX shuts) and exactly right as IST (the 23:30 IST close). NSE rows land on
- * their own close the same way. Subtracting the offset recovers a true instant.
+ * A trade cannot be printed in the future, so anything meaningfully ahead of
+ * receipt is an encoding artefact rather than an observation. The tolerance
+ * only has to absorb ordinary clock skew and network delay; it is nowhere near
+ * the 5h30m it is used to distinguish.
+ */
+const LTT_FUTURE_SKEW_MS = 60_000;
+
+/**
+ * How Dhan encoded the last-trade-time in a given packet.
+ *
+ * `utc-epoch` is what the documentation says and what the feed is currently
+ * observed to send. `ist-wall-clock` counts seconds from the Unix epoch as
+ * though IST wall clock were UTC, which lands a tick 5h30m in the future when
+ * read directly.
+ */
+export type LttEncoding = 'utc-epoch' | 'ist-wall-clock';
+
+/**
+ * Which encoding this LTT must be in, decided from the packet itself.
+ *
+ * ── THE DEFECT THIS EXISTS TO END ─────────────────────────────────────────
+ *
+ * This decode used to subtract `IST_OFFSET_MS` unconditionally, on the basis
+ * of a reading taken in August against the then-live feed. The feed later sent
+ * true UTC epochs, so every tick was stamped a constant 5h30m in the past. The
+ * execution freshness gate is allowed 15 *seconds*, so it correctly refused
+ * every entry — the gate was right and its input was wrong, which is the worst
+ * shape a data bug can take, because nothing in the system looks broken.
+ *
+ * ── WHY IT STAYED HIDDEN FOR MONTHS, AND SURFACED WITHOUT A CODE CHANGE ───
+ *
+ * The subtraction dates from 2026-08-11 and this file was not touched between
+ * 2026-09-03 and the outage, so nothing here changed when trading stopped.
+ * What changed was upstream, in the bridge that publishes `updatedAt`:
+ *
+ *   BEFORE: each quote was built from a SINGLE tick and replaced wholesale,
+ *           stamping `updatedAt` from whatever packet arrived last. Open-
+ *           interest and previous-close packets carry no trade time, so this
+ *           parser stamps them with RECEIPT time — and indices receive them
+ *           constantly. Every one of them washed the offset straight out, so
+ *           the freshness gate saw a current stamp and passed.
+ *
+ *   AFTER:  `mergeObservation` advances the stored instant only when a valid
+ *           PRICE arrives. The receipt-stamped packets no longer refresh it,
+ *           so only LTT-stamped ticks set it — and those carry the offset, on
+ *           every instrument, permanently.
+ *
+ * That merge rule is correct and fixed a real defect (a closed market reporting
+ * a price of 0.00). It simply removed the accident that had been masking this
+ * one. Worth stating plainly: a latent bug surfaced because an unrelated fix
+ * stopped hiding it, which is why the decode is made self-checking here rather
+ * than merely corrected to the other constant.
+ *
+ * ── WHY A CONSTANT CANNOT BE CORRECT HERE ─────────────────────────────────
+ *
+ * Both readings were accurate when taken. A constant encodes whichever one was
+ * measured last and fails silently when the vendor changes, which is exactly
+ * what happened. So the packet is asked rather than assumed, using the one
+ * constraint that holds for every venue and every instrument: **a trade cannot
+ * have happened in the future.**
+ *
+ *   · raw LTT more than the skew tolerance ahead of receipt
+ *        → only explicable as IST-wall-clock; subtract the offset.
+ *   · raw LTT at or behind receipt
+ *        → a true UTC instant; use it as-is.
+ *
+ * The test is unambiguous for any real staleness short of 5h30m: a genuinely
+ * old trade under `utc-epoch` sits *behind* receipt, while the same trade under
+ * `ist-wall-clock` still sits hours *ahead* of it. An index in session is stale
+ * by milliseconds, and even a thin option leg is stale by minutes, so the two
+ * cases never overlap in practice.
+ *
+ * Deliberately NOT a freshness decision. This function only recovers the
+ * instant the venue reported; whether that instant is recent enough to trade
+ * on belongs to the execution gate, which must keep refusing a genuinely old
+ * tick. Nothing here may substitute receipt time for a populated LTT — that
+ * would convert a stale quote into a fresh-looking one and defeat the gate.
+ *
+ * Returns null when the packet carries no trade time at all (Dhan sends 0),
+ * which is an absence rather than an encoding.
  *
  * Do NOT factor this together with the REST conversion in the historical
  * backfill: `/v2/charts/historical` genuinely is a UTC epoch (09:15 IST opens
- * at 03:45:00Z, verified). The two Dhan surfaces disagree, so one shared helper
- * would necessarily be wrong for one of them.
+ * at 03:45:00Z, verified). Those packets carry no receipt time to test against.
  */
-function tradeTime(epochSeconds: number, fallback: Date): Date {
-  if (epochSeconds <= 0) return fallback;
-  return new Date(epochSeconds * 1000 - IST_OFFSET_MS);
+export function classifyLtt(epochSeconds: number, receivedAt: Date): LttEncoding | null {
+  if (epochSeconds <= 0) return null;
+  const raw = epochSeconds * 1000;
+  return raw > receivedAt.getTime() + LTT_FUTURE_SKEW_MS ? 'ist-wall-clock' : 'utc-epoch';
+}
+
+/**
+ * How close behind receipt a stamp must sit to prove it is a UTC epoch.
+ *
+ * Under IST-wall-clock encoding the raw value is always 5h30m AHEAD of the
+ * instant it describes, so a raw value only lands behind receipt if the trade
+ * itself is more than 5h30m old. Anything within this window of receipt
+ * therefore cannot be IST-encoded, and is decisive.
+ */
+const LTT_RECENT_MS = 5 * 60_000;
+
+/**
+ * Does this packet prove its own encoding, rather than merely permit a reading?
+ *
+ * Decisive in exactly two cases: a stamp ahead of receipt (only IST can do
+ * that) and a stamp close behind receipt (only UTC can do that). A stamp far
+ * behind receipt is ambiguous and proves nothing — though it is old under
+ * either reading, so the freshness gate refuses it either way and no decision
+ * rests on guessing.
+ */
+export function isLttDecisive(epochSeconds: number, receivedAt: Date): boolean {
+  if (epochSeconds <= 0) return false;
+  const raw = epochSeconds * 1000;
+  const now = receivedAt.getTime();
+  return raw > now + LTT_FUTURE_SKEW_MS || raw >= now - LTT_RECENT_MS;
+}
+
+/** Apply a known encoding to a raw LTT. Pure arithmetic; no validation. */
+export function decodeLtt(epochSeconds: number, encoding: LttEncoding): Date {
+  const raw = epochSeconds * 1000;
+  return new Date(encoding === 'ist-wall-clock' ? raw - IST_OFFSET_MS : raw);
+}
+
+/**
+ * Last-trade-time -> Date. Dhan sends 0 when a trade time is unavailable.
+ *
+ * `encoding` lets a caller that has latched the answer for a connection (see
+ * `LttLatch`) impose it, so one freak packet cannot flip the interpretation
+ * mid-session. Without it, every packet is classified on its own, which is the
+ * safe default and is correct for the whole observed range.
+ */
+function tradeTime(epochSeconds: number, fallback: Date, encoding?: LttEncoding): Date {
+  const observed = classifyLtt(epochSeconds, fallback);
+  if (observed === null) return fallback;
+  // A stamp AHEAD of receipt can only be IST-wall-clock — no trade happens in
+  // the future — so it overrides whatever the connection latched. Without this
+  // line a latch that resolved to `utc-epoch` would stamp such a tick 5h30m
+  // into the FUTURE, which reads as permanently fresh and is strictly worse
+  // than the bug this replaces: a stale quote would pass the gate instead of
+  // failing it.
+  if (observed === 'ist-wall-clock') return decodeLtt(epochSeconds, 'ist-wall-clock');
+  return decodeLtt(epochSeconds, encoding ?? observed);
+}
+
+/**
+ * The encoding in force for one connection, latched from the first packet that
+ * carries a trade time.
+ *
+ * Stateful, and deliberately kept out of the parser so `parsePacket` stays
+ * pure: byte-offset arithmetic is the riskiest part of this integration and is
+ * worth being able to verify without a connection.
+ *
+ * Its second job is the one that would have turned this outage into a
+ * five-minute diagnosis: it reports the decision **once per connection**, not
+ * once per tick. A per-tick log is unreadable and so goes unread; a single line
+ * at connect naming the interpretation makes a vendor change visible the first
+ * time anyone opens the log.
+ */
+export class LttLatch {
+  private latched: LttEncoding | null = null;
+  private disagreements = 0;
+
+  /**
+   * The encoding to decode with, after folding in this observation.
+   *
+   * Only a DECISIVE packet may latch. A stamp well behind receipt is genuinely
+   * ambiguous — it is either a UTC stamp of an old trade or an IST stamp of a
+   * trade more than 5h30m old — and latching from one would fix the wrong
+   * interpretation for the whole connection. That is a real case, not a
+   * theoretical one: connect before the open and the first stamp carried is
+   * the previous session's last trade.
+   */
+  observe(epochSeconds: number, receivedAt: Date): LttEncoding | undefined {
+    const observed = classifyLtt(epochSeconds, receivedAt);
+    if (observed === null || !isLttDecisive(epochSeconds, receivedAt)) {
+      return this.latched ?? undefined;
+    }
+    if (this.latched === null) this.latched = observed;
+    else if (observed !== this.latched) this.disagreements += 1;
+    return this.latched;
+  }
+
+  get encoding(): LttEncoding | null {
+    return this.latched;
+  }
+
+  /** How many packets disagreed with the latched reading. Non-zero means the
+   *  feed is mixing encodings and the latch is masking it — worth surfacing. */
+  get disagreementCount(): number {
+    return this.disagreements;
+  }
+
+  reset(): void {
+    this.latched = null;
+    this.disagreements = 0;
+  }
 }
 
 /**
@@ -97,7 +289,12 @@ function tradeTime(epochSeconds: number, fallback: Date): Date {
  * Returns null when the buffer is too short for the declared packet — a normal
  * condition on a stream boundary, not an error.
  */
-export function parsePacket(buf: Buffer, offset = 0, now: Date = new Date()): ParsedPacket | null {
+export function parsePacket(
+  buf: Buffer,
+  offset = 0,
+  now: Date = new Date(),
+  encoding?: LttEncoding,
+): ParsedPacket | null {
   if (buf.length - offset < HEADER_BYTES) return null;
   const header = readHeader(buf, offset);
   const ref = refFor(header);
@@ -107,7 +304,11 @@ export function parsePacket(buf: Buffer, offset = 0, now: Date = new Date()): Pa
       if (buf.length - offset < 16) return null;
       const ltp = buf.readFloatLE(offset + 8);
       const ltt = buf.readInt32LE(offset + 12);
-      return { kind: 'tick', tick: { ref, at: tradeTime(ltt, now), source: 'dhan', ltp: price(ltp) } };
+      return {
+        kind: 'tick',
+        lttEpochSeconds: ltt,
+        tick: { ref, at: tradeTime(ltt, now, encoding), source: 'dhan', ltp: price(ltp) },
+      };
     }
 
     case FEED_CODE.PREV_CLOSE: {
@@ -134,9 +335,10 @@ export function parsePacket(buf: Buffer, offset = 0, now: Date = new Date()): Pa
       const ltt = buf.readInt32LE(offset + 14);
       return {
         kind: 'tick',
+        lttEpochSeconds: ltt,
         tick: {
           ref,
-          at: tradeTime(ltt, now),
+          at: tradeTime(ltt, now, encoding),
           source: 'dhan',
           ltp: price(buf.readFloatLE(offset + 8)),
           lastTradedQuantity: buf.readInt16LE(offset + 12),
@@ -158,9 +360,10 @@ export function parsePacket(buf: Buffer, offset = 0, now: Date = new Date()): Pa
       const depth = readDepth(buf, offset + 62);
       return {
         kind: 'tick',
+        lttEpochSeconds: ltt,
         tick: {
           ref,
-          at: tradeTime(ltt, now),
+          at: tradeTime(ltt, now, encoding),
           source: 'dhan',
           ltp: price(buf.readFloatLE(offset + 8)),
           lastTradedQuantity: buf.readInt16LE(offset + 12),
@@ -218,12 +421,12 @@ function readDepth(buf: Buffer, offset: number): DepthLevel[] {
  * the header's declared length rather than assuming one packet per frame is
  * what keeps multi-packet frames from being silently truncated.
  */
-export function parseFrame(buf: Buffer, now: Date = new Date()): ParsedPacket[] {
+export function parseFrame(buf: Buffer, now: Date = new Date(), encoding?: LttEncoding): ParsedPacket[] {
   const out: ParsedPacket[] = [];
   let offset = 0;
   while (offset + HEADER_BYTES <= buf.length) {
     const header = readHeader(buf, offset);
-    const parsed = parsePacket(buf, offset, now);
+    const parsed = parsePacket(buf, offset, now, encoding);
     if (!parsed) break;
     out.push(parsed);
     // Guard against a zero/negative declared length, which would spin forever.

@@ -53,7 +53,10 @@ console.log('\nTicker packet');
   buf.writeFloatLE(1234.55, 8);
   buf.writeInt32LE(1753100000, 12);
 
-  const tick = tickOf(parsePacket(buf));
+  // Receipt time is now explicit: the parser decides the vendor's LTT encoding
+  // by comparing the stamp against when the packet arrived (see `classifyLtt`),
+  // so a fixture parsed against the real clock asserts nothing stable.
+  const tick = tickOf(parsePacket(buf, 0, new Date((1753100000 - IST_OFFSET_S) * 1000)));
   check('ltp', tick.ltp, 1234.55);
   check('securityId', tick.ref.securityId, '11536');
   check('exchangeSegment', tick.ref.exchangeSegment, 'NSE_EQ');
@@ -176,7 +179,7 @@ console.log('\nLast trade time (IST-based epoch)');
   buf.writeFloatLE(100, 8);
   buf.writeInt32LE(raw, 12);
 
-  const at = tickOf(parsePacket(buf)).at;
+  const at = tickOf(parsePacket(buf, 0, new Date('2025-07-21T06:43:20.000Z'))).at;
   check('decoded IST wall clock matches the raw epoch', wall(at, 'Asia/Kolkata'), wall(new Date(raw * 1000), 'UTC'));
   check('decoded instant is true UTC', at.toISOString(), '2025-07-21T06:43:20.000Z');
 
@@ -185,7 +188,41 @@ console.log('\nLast trade time (IST-based epoch)');
   header(mcx, FEED_CODE.TICKER, 16, 5, 428);
   mcx.writeFloatLE(100, 8);
   mcx.writeInt32LE(Math.floor(Date.UTC(2026, 7, 10, 23, 29, 59) / 1000), 12);
-  check('MCX 23:30 IST close decodes to 18:00Z', tickOf(parsePacket(mcx)).at.toISOString(), '2026-08-10T17:59:59.000Z');
+  check(
+    'MCX 23:30 IST close decodes to 18:00Z',
+    tickOf(parsePacket(mcx, 0, new Date('2026-08-10T17:59:59.000Z'))).at.toISOString(),
+    '2026-08-10T17:59:59.000Z',
+  );
+
+  // THE OTHER ENCODING, which this script used to assert could not happen.
+  //
+  // The feed later sent plain UTC epochs, and the unconditional subtraction
+  // then stamped every tick a constant 5h30m in the PAST. The execution
+  // freshness gate allows 15 seconds, so it refused every entry on data that
+  // was wrong rather than late. Both readings were accurate when measured,
+  // which is why the decode now asks the packet instead of assuming.
+  const utcReceipt = new Date('2026-08-10T06:30:00.000Z');
+  const utcBuf = Buffer.alloc(16);
+  header(utcBuf, FEED_CODE.TICKER, 16, 1, 11536);
+  utcBuf.writeFloatLE(100, 8);
+  utcBuf.writeInt32LE(Math.floor(utcReceipt.getTime() / 1000), 12);
+  check(
+    'a UTC-epoch stamp is left alone',
+    tickOf(parsePacket(utcBuf, 0, utcReceipt)).at.toISOString(),
+    utcReceipt.toISOString(),
+  );
+
+  // And a genuinely old trade stays old: recovering the instant must never
+  // become 'call it fresh', or the fix would widen the gate it exists to feed.
+  const staleBuf = Buffer.alloc(16);
+  header(staleBuf, FEED_CODE.TICKER, 16, 1, 11536);
+  staleBuf.writeFloatLE(100, 8);
+  staleBuf.writeInt32LE(Math.floor(utcReceipt.getTime() / 1000) - 600, 12);
+  check(
+    'a ten-minute-old trade is still ten minutes old',
+    utcReceipt.getTime() - tickOf(parsePacket(staleBuf, 0, utcReceipt)).at.getTime(),
+    600_000,
+  );
 
   // ltt == 0 still means "unavailable" and must take the caller's fallback
   // unshifted — the offset applies to trade times, not to our own clock.
