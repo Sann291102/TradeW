@@ -28,6 +28,15 @@ export interface PlaceOrderInput {
    */
   overrideToken?: string;
   overrideReason?: string;
+  /**
+   * The agent placing this order, by name — omitted for a human placement.
+   *
+   * Carried through to `Order.placedByAgent` so "what did this agent do" is one
+   * indexed query rather than a guess. Both of the autonomous paths set it, on
+   * entries AND exits: an exit is as much the agent's act as the entry, and
+   * attributing only entries under-reports agent activity by half.
+   */
+  placedByAgent?: string;
 }
 
 export interface ModifyOrderInput {
@@ -260,6 +269,7 @@ export class OrderService {
             productType,
             status: 'PENDING',
             quantity: input.quantity,
+            placedByAgent: input.placedByAgent ?? null,
           },
         });
         // Same transaction as the order: the trade counter can never drift
@@ -308,6 +318,7 @@ export class OrderService {
           triggerPrice: input.triggerPrice,
           marginBlocked: margin,
           expiresAt: validity === 'DAY' ? todayIstSessionEnd() : null,
+          placedByAgent: input.placedByAgent ?? null,
         },
       });
       await tx.paperWallet.update({
@@ -344,6 +355,10 @@ export class OrderService {
         price: input.price,
         triggerPrice: input.triggerPrice,
         rejectReason: reason,
+        // A REJECTED order is attributed too. An agent whose orders are being
+        // refused is precisely the case someone needs to see, and dropping the
+        // attribution here would hide it.
+        placedByAgent: input.placedByAgent ?? null,
       },
     });
   }

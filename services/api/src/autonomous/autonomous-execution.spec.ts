@@ -9,7 +9,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { AutonomousExecutionService, MAX_ENTRY_DRIFT_R } from './autonomous-execution.service';
+import { AutonomousExecutionService, MAX_ENTRY_DRIFT_R, AUTONOMOUS_AGENT } from './autonomous-execution.service';
 import type { TradeCandidate } from '@tradew/strategy-core';
 
 const NOW = new Date('2026-09-10T05:00:00.000Z'); // 10:30 IST — session open
@@ -336,6 +336,20 @@ describe('what it writes when it does trade', () => {
     const order = h.placed[0];
     expect(order).toMatchObject({ symbol: 'NIFTY:20260915:23450:CE', side: 'BUY' });
     expect((order.quantity as number) % 65).toBe(0);
+  });
+
+  it('names the agent on the order it places', async () => {
+    // ── WHY THIS IS PINNED ────────────────────────────────────────────────
+    //
+    // The Order model makes "was this agent-generated?" structural through
+    // `executionIntentId` / `exitOfIntentId` — but only for the Sentinel
+    // paper-execution loop, which models a decision as an ExecutionIntent.
+    // This path records an AutonomousTrade instead, so neither link was ever
+    // set, and every order the brain has placed was indistinguishable from one
+    // a human placed. On the only path that has actually been filling orders.
+    const h = harness();
+    await h.service.execute('cand-1', candidate(), NOW);
+    expect(h.placed[0]).toMatchObject({ placedByAgent: AUTONOMOUS_AGENT });
   });
 
   it('seeds the high-water mark at the ACTUAL fill, not the planned entry', async () => {

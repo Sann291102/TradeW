@@ -397,6 +397,12 @@ export class AutonomousExecutionService {
         quantity: sizing.quantity,
         type: profile.orderType,
         productType: profile.productType,
+        // Name the agent on the order itself. Until this existed, the brain's
+        // orders were indistinguishable from manual ones: it records an
+        // AutonomousTrade rather than an ExecutionIntent, so neither of the
+        // Order model's intent links was ever set on the path that has actually
+        // been filling orders.
+        placedByAgent: AUTONOMOUS_AGENT,
       });
 
       const filled = order.status === 'FILLED';

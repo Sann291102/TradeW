@@ -544,6 +544,7 @@ export class PaperExecutionService {
         // profile's `lots` is only ever an upper bound on their answer.
         quantity,
         productType: profile.productType,
+        placedByAgent: profile.agent,
       });
 
       // The link is written in the same statement that advances the intent, so
