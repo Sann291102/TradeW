@@ -75,6 +75,7 @@ export type ExecutionRefusal =
   | 'execution-disabled'
   | 'no-plan'
   | 'already-executed'
+  | 'symbol-already-open'
   | 'no-profile'
   | 'contract-unavailable'
   | 'instrument-unresolvable'
@@ -157,6 +158,49 @@ export class AutonomousExecutionService {
       };
     }
     check('idempotency', true, 'No trade exists for this candidate yet.');
+
+    // ---- 1b. Is this symbol already in a position? -------------------------
+    //
+    // ── THE DEFECT THIS EXISTS TO END ──────────────────────────────────
+    //
+    // On 2026-09-10 two DISTINCT GOLD candidates, 156 ms apart, both became
+    // positions. Every protection in place held, and none of them covered it:
+    //
+    //   · `idempotency` above is per CANDIDATE, and these were two candidates.
+    //   · `maxOpenPositions` is a per-PROFILE TOTAL, not a per-symbol one, and
+    //     it was not reached.
+    //
+    // Two simultaneous positions on one symbol are not a hedge and not
+    // diversification. They are the SAME directional view taken twice, at
+    // twice the risk the plan sized for — the plan's 1R is 1R of ONE position,
+    // and the sizing arithmetic has no idea a sibling exists.
+    //
+    // Deliberately a refusal and not a merge or a resize: the second candidate
+    // carries its own entry, stop and target, and quietly folding it into the
+    // first would execute a plan nobody wrote.
+    //
+    // NOT airtight against two PROCESSES racing. The observer's loop is
+    // sequential and the trade row is written before `execute` returns, so two
+    // candidates in one pass cannot both pass this. Two instances of the API
+    // could, and the honest fix for that is a partial unique index
+    // (`... ON "AutonomousTrade"("symbol") WHERE "positionStatus" = 'OPEN'`),
+    // which Prisma's schema cannot express — so it would drift from the
+    // schema and `migrate dev` would try to drop it. Left as an application
+    // guard with the limit stated rather than a hidden index that lies.
+    const openOnSymbol = await this.prisma.autonomousTrade.findFirst({
+      where: { symbol: candidate.symbol, positionStatus: 'OPEN' },
+      select: { id: true, tradedSymbol: true, entryAt: true },
+    });
+    if (openOnSymbol) {
+      const detail =
+        `${candidate.symbol} already holds an open position (${openOnSymbol.tradedSymbol}, trade ` +
+        `${openOnSymbol.id}, opened ${openOnSymbol.entryAt?.toISOString() ?? 'unknown'}). One ` +
+        `directional view, one position: a second would double the risk the plan sized for ` +
+        `without doubling the thesis.`;
+      check('symbol-concurrency', false, detail);
+      return refuse('symbol-already-open', detail);
+    }
+    check('symbol-concurrency', true, `No open position on ${candidate.symbol}.`);
 
     // ---- 2. The account and its limits -------------------------------------
     const profile = await this.prisma.executionProfile.findFirst({
