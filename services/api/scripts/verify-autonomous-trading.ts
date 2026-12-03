@@ -6,7 +6,7 @@
  * Walks the whole feature against the RUNNING application and reports each
  * stage with an observed result:
  *
- *   scan → setup → exit plan → 1:3 → contract → premium 1:3 → risk gate
+ *   scan → setup → exit plan → 3R index → contract → premium floor → risk gate
  *        → sizing → paper order → fill → position → trailing → exit → journal
  *
  * ## What it does and does not force

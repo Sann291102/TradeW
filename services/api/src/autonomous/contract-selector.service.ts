@@ -16,10 +16,11 @@
  *
  * ## What it does
  *
- *     index plan  →  expiry  →  strike  →  premium projection  →  1:3 in PREMIUM
+ *     index plan  →  expiry  →  strike  →  premium projection  →  PREMIUM floor
  *
  * and refuses at any step it cannot complete honestly. A market whose chain is
- * unavailable, whose strikes are illiquid, or whose contracts cannot pay 1:3 is
+ * unavailable, whose strikes are illiquid, or whose contracts cannot clear
+ * `PREMIUM_RR_FLOOR` is
  * not tradable right now, and saying so is the correct output.
  *
  * ## Directly-traded instruments take the short path

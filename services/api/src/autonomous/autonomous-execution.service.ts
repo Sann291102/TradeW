@@ -215,7 +215,7 @@ export class AutonomousExecutionService {
     }
     check('profile-armed', true, `Trading account ${profile.accountUserId} via profile ${profile.name}.`);
 
-    // ---- 3. The tradable contract, and the 1:3 floor in ITS price space -----
+    // ---- 3. The tradable contract, and the PREMIUM floor in ITS price space -
     const resolved = await this.contracts.resolve(candidate.symbol, candidate.plan, now);
     if (!resolved.ok) {
       // The refusal CODE is shared by outcomes that have nothing to do with one

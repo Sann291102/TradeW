@@ -9,7 +9,7 @@
  *
  * ## What is real and what is arranged
  *
- * REAL: the deriver, the contract selector, the premium 1:3 gate, the risk
+ * REAL: the deriver, the contract selector, the premium floor gate, the risk
  * gate, the sizer, `OrderService.placeOrder`, the paper wallet, the position
  * manager, the trailing engine, and every database row.
  *
