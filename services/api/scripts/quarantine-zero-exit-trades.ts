@@ -28,6 +28,13 @@
  *   · `realizedPnl` -> null   (not computable from an unknown exit)
  *   · `realizedR`   -> null   (same)
  *
+ * The scan also lists rows whose exit price is ALREADY null — both the ones
+ * a previous run quarantined and the ones
+ * `autonomous-position-manager.service.ts` now writes when it finds the
+ * account already flat and refuses to invent an exit price. Both are rows
+ * whose outcome is unknown and which need reconciling against the order book,
+ * which is exactly what this script is for. Re-applying to them is a no-op.
+ *
  * `exitReason` is deliberately left as recorded. It is a closed enum, and
  * inventing a value for it is a schema change that belongs in a migration and
  * a review, not in a correction script. The null exit price already identifies
@@ -57,11 +64,19 @@ const prisma = new PrismaClient();
 const APPLY = process.argv.includes('--apply');
 
 async function main(): Promise<void> {
-  // A CLOSED position whose exit price is zero or null. Zero is the defect;
-  // null is already quarantined and is listed so a re-run is idempotent and
-  // visibly so.
+  // A CLOSED position whose exit price is zero or null. Zero is the original
+  // defect. Null is a row already quarantined, or one the position manager
+  // closed without a price because the account was already flat; listing both
+  // is what makes a re-run idempotent and visibly so.
+  //
+  // The null arm has to be spelled out: Prisma's `lte: 0` does NOT match NULL,
+  // so the comparison alone silently found only the zeros and the claim about
+  // re-finding them was false.
   const affected = await prisma.autonomousTrade.findMany({
-    where: { positionStatus: 'CLOSED', exitPrice: { lte: 0 } },
+    where: {
+      positionStatus: 'CLOSED',
+      OR: [{ exitPrice: { lte: 0 } }, { exitPrice: null }],
+    },
     orderBy: { exitAt: 'asc' },
   });
 

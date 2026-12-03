@@ -88,6 +88,40 @@ describe('RateLimitBreaker', () => {
     expect(breaker.stats.consecutive).toBe(0);
   });
 
+  it('is not cleared by a success on a DIFFERENT endpoint', () => {
+    // This nearly made the whole breaker inert. `/optionchain` is bounded by a
+    // 3.1 s floor gap and succeeds; `/charts/intraday` was unbounded and was
+    // being refused at the same time. An unscoped success therefore cleared
+    // the chart route's 15 s hold-off about three seconds into it.
+    const c = clock();
+    const breaker = new RateLimitBreaker({ cooldownMs: 10_000, now: c.now });
+    breaker.note(limit());
+    breaker.noteSuccess('/optionchain');
+    expect(breaker.isOpen()).not.toBeNull();
+  });
+
+  it('is cleared by a success on the endpoint that was refused', () => {
+    // Only the endpoint that was refused can say the refusal is over.
+    const c = clock();
+    const breaker = new RateLimitBreaker({ cooldownMs: 10_000, now: c.now });
+    breaker.note(limit());
+    breaker.noteSuccess('/charts/intraday');
+    expect(breaker.isOpen()).toBeNull();
+  });
+
+  it('keeps accumulating backoff across an unrelated endpoint’s successes', () => {
+    // Unscoped, `consecutive` was reset every ~3 s, so the exponential backoff
+    // could never reach a second step however long the route kept failing.
+    const c = clock();
+    const breaker = new RateLimitBreaker({ cooldownMs: 1_000, now: c.now });
+    breaker.note(limit());
+    breaker.noteSuccess('/optionchain');
+    breaker.note(limit());
+    breaker.noteSuccess('/optionchain');
+    breaker.note(limit());
+    expect(breaker.stats.openForMs).toBe(4_000);
+  });
+
   it('ignores faults that are not rate limits', () => {
     // An auth fault has its own breaker, and an ordinary upstream error is not
     // evidence about the rate limit. Treating every failure as a rate limit
