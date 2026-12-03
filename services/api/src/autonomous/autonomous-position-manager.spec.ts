@@ -54,7 +54,7 @@ function harness(over: Record<string, unknown> = {}) {
     // What the ORDER BOOK holds, as opposed to what the trade row claims. The
     // default agrees with the row; the tests below are about when it does not.
     position: {
-      findFirst: vi.fn(async () => ({ quantity: over.heldQty ?? 65 })),
+      findUnique: vi.fn(async () => ({ quantity: over.heldQty ?? 65 })),
     },
   };
 
@@ -394,13 +394,19 @@ describe('an exit may never open a position', () => {
     const h = harness({ ltp: 110, marketOpen: true });
     await h.service.manageAll(NOW);
 
-    expect(h.prisma.position.findFirst).toHaveBeenCalledWith(
+    // On the OMS's own composite key, with the instrument id `manageOne`
+    // resolved — NOT on the symbol string. `resolveInstrument` stores the
+    // uppercased symbol and Prisma compares case-sensitively, so a string
+    // match would read as flat and quietly stop closing anything.
+    expect(h.prisma.position.findUnique).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({
-          userId: 'u1',
-          productType: 'NRML',
-          instrument: { symbol: openTrade().tradedSymbol },
-        }),
+        where: {
+          userId_instrumentId_productType: {
+            userId: 'u1',
+            instrumentId: 'i1',
+            productType: 'NRML',
+          },
+        },
       }),
     );
   });
