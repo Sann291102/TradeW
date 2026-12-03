@@ -280,6 +280,9 @@ export class AutonomousPositionManagerService {
     let exitOrderId: string | null = null;
     let realizedPnl: number | null = null;
     let charges: number | null = null;
+    // What we actually SELL, which is not always what we recorded buying. The
+    // reconciliation below can lower it; the P&L is computed from this.
+    let exitQty = trade.filledQuantity ?? trade.quantity;
 
     try {
       const profile = await this.prisma.executionProfile.findFirst({
@@ -287,12 +290,61 @@ export class AutonomousPositionManagerService {
         select: { accountUserId: true, productType: true },
       });
       if (profile) {
+        // ── Never sell what we do not hold ──────────────────────────────────
+        //
+        // The brain's entry is always a BUY, so its exit is always a SELL of a
+        // long. But `OrderService` derives open-vs-close from the position IT
+        // holds and never from the caller (`order.service.ts`), and
+        // `computeOrderIntent` classifies a SELL against a flat book as
+        // `open` — a NAKED SHORT, margined with SPAN. An oversized sell
+        // reaches the same place by flipping: long 1, SELL 2 leaves 1 short.
+        //
+        // So if anything flattened the position without closing this row —
+        // the owner squaring off by hand on the same paper account is the
+        // easy way, and nothing stops it — then the exit below would not
+        // close a trade. It would OPEN one, in the opposite direction, with
+        // unlimited risk. Our own record of the quantity is not evidence of
+        // what is still held, so read the book rather than trust the row.
+        const held = await this.prisma.position.findFirst({
+          where: {
+            userId: profile.accountUserId,
+            productType: profile.productType,
+            instrument: { symbol: trade.tradedSymbol },
+          },
+          select: { quantity: true },
+        });
+        const heldQty = held?.quantity ?? 0;
+        // A short or flat book affords no sale. `Math.max(0, ...)` makes both
+        // cases zero rather than letting a negative become a buy-back size.
+        const sellable = Math.min(exitQty, Math.max(0, heldQty));
+
+        if (sellable <= 0) {
+          this.logger.error(
+            `${trade.tradedSymbol}: recorded OPEN for ${exitQty}, but the account holds ` +
+              `${heldQty}. Something outside the brain closed this position. Placing NO exit ` +
+              `order — a SELL against a flat book opens a naked short rather than closing ` +
+              `anything. Recording the exit with an unknown price and P&L: this row needs ` +
+              `reconciliation against the order book.`,
+          );
+          await this.recordUnknownExit(trade, reason, now);
+          return;
+        }
+
+        if (sellable < exitQty) {
+          this.logger.error(
+            `${trade.tradedSymbol}: recorded OPEN for ${exitQty}, but the account holds ` +
+              `${heldQty}. Selling ${sellable} — the quantity that actually exists. The P&L ` +
+              `recorded below is for that quantity, not the recorded one.`,
+          );
+          exitQty = sellable;
+        }
+
         // A long option is closed by SELLing it — the same ticket a human
         // would use, through the same OMS.
         const order = await this.orders.placeOrder(profile.accountUserId, {
           symbol: trade.tradedSymbol,
           side: 'SELL',
-          quantity: trade.filledQuantity ?? trade.quantity,
+          quantity: exitQty,
           type: 'MARKET',
           productType: profile.productType,
           // The exit is as much the agent's act as the entry; attributing only
@@ -326,7 +378,7 @@ export class AutonomousPositionManagerService {
       );
     }
 
-    const qty = trade.filledQuantity ?? trade.quantity;
+    const qty = exitQty;
     const move = trade.direction === 'long' ? exitPrice - entry : entry - exitPrice;
     realizedPnl = Math.round(move * qty * 100) / 100 - (charges ?? 0);
     // Measured from the ACTUAL fill, never the planned entry — that gap is the
@@ -357,5 +409,42 @@ export class AutonomousPositionManagerService {
     this.logger.log(
       `PAPER EXIT ${trade.tradedSymbol} @ ${exitPrice} (${reason}) — ${realizedR ?? '—'}R, P&L ${realizedPnl}. ${detail}`,
     );
+  }
+
+  /**
+   * Close a row whose position is already gone from the account, without
+   * inventing the numbers.
+   *
+   * There is no honest exit price here: the position left the book somewhere
+   * we cannot see, at a price we never observed. So the figures are written
+   * NULL, which states that they are unknown — true — rather than stating
+   * something false. This is the same choice `quarantine-zero-exit-trades.ts`
+   * makes about the rows the old zero-price defect left behind, and downstream
+   * aggregates already tolerate it.
+   *
+   * The row is CLOSED rather than left OPEN deliberately. Leaving it open
+   * would re-run this decision on every manage pass, for a position that no
+   * longer exists, forever.
+   */
+  private async recordUnknownExit(
+    trade: Prisma.AutonomousTradeGetPayload<Record<string, never>>,
+    reason: AutonomousExitReason,
+    now: Date,
+  ): Promise<void> {
+    await this.prisma.autonomousTrade.update({
+      where: { id: trade.id },
+      data: {
+        positionStatus: 'CLOSED',
+        exitOrderId: null,
+        exitPrice: null,
+        exitAt: now,
+        exitReason: reason,
+        realizedPnl: null,
+        realizedR: null,
+        charges: null,
+        holdingSeconds: trade.entryAt ? Math.round((now.getTime() - trade.entryAt.getTime()) / 1000) : null,
+        lastManagedAt: now,
+      },
+    });
   }
 }
