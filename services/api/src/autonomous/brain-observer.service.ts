@@ -221,6 +221,12 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
             const row = await this.journal.findCandidateId(accepted);
             if (!row) continue;
             const outcome = await this.execution.execute(row, accepted, now);
+            // Persist the gate trace BEFORE logging it. The log line was the
+            // only record of this until now, which is precisely why nobody
+            // could see why the brain was not trading.
+            if (outcome.refusal !== 'already-executed') {
+              await this.journal.recordExecutionOutcome(row, outcome, now);
+            }
             if (outcome.executed) {
               this.logger.log(`autonomous PAPER trade opened for ${accepted.symbol} (${accepted.setupId}).`);
             } else if (outcome.refusal && outcome.refusal !== 'already-executed') {

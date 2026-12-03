@@ -13,8 +13,13 @@
  * provides no controller, exports nothing into the order path, and holds no
  * reference to `OrderService`, a wallet or an execution adapter. Its timers do
  * not start unless `AUTONOMOUS_OBSERVER_ENABLED=true`, and even then the only
- * thing they can do is read market data and write to three tables nothing else
- * reads.
+ * thing they can do is read market data and write to three tables that nothing
+ * on the order path reads.
+ *
+ * Those tables are no longer write-only: the admin console reads
+ * `AutonomousCandidate`'s execution columns to answer "why is the brain not
+ * trading?". That direction is one-way — the console reads the brain, the
+ * brain never reads the console — so it does not widen what the brain can do.
  *
  * Placing an order additionally requires `AUTONOMOUS_ENGINE_ENABLED` — a switch
  * that currently has no reader at all, because no such code path exists.

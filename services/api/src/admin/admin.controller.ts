@@ -3,6 +3,7 @@ import { ApiExcludeEndpoint, ApiProperty, ApiPropertyOptional, ApiSecurity, ApiT
 import { IsArray, IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
 import { AdminAccessGuard } from './admin-access.guard';
 import { AdminService } from './admin.service';
+import { BrainJournalService } from '../autonomous/brain-journal.service';
 import { CognitionService } from '../cognition/cognition.service';
 import { ExecutionAccountService } from '../paper-execution/execution-account.service';
 import { ExecutionCalibrationService } from '../paper-execution/execution-calibration.service';
@@ -347,6 +348,7 @@ export class AdminController {
     private readonly calibration: ExecutionCalibrationService,
     private readonly executionControl: ExecutionControlService,
     private readonly learning: ExecutionLearningService,
+    private readonly brainJournal: BrainJournalService,
   ) {}
 
   // -------------------------------------------------------------- overview
@@ -582,6 +584,21 @@ export class AdminController {
   @Get('execution/rejections')
   executionRejections(@Query('hours') hours?: string) {
     return this.executionQuery.rejections(Number(hours) || 24);
+  }
+
+  /**
+   * Why the BRAIN is not trading — Path B, which `execution/rejections` does
+   * not cover.
+   *
+   * That route reads `ExecutionIntent`/`ExecutionEvaluationLog`, both written
+   * by Path A alone. The brain places its orders down a different path, and
+   * its refusals were a log line and nothing more until `AutonomousCandidate`
+   * gained the execution columns. Two routes because there are genuinely two
+   * executors, not because the data is duplicated.
+   */
+  @Get('execution/brain-refusals')
+  brainRefusals(@Query('hours') hours?: string) {
+    return this.brainJournal.executionSummary(Number(hours) || 24);
   }
 
   /** The full backward+forward provenance of one intent. */

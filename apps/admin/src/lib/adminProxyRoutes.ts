@@ -91,6 +91,8 @@ export const ADMIN_PROXY_ROUTES: RouteRule[] = [
   // do over every intent it could fetch.
   { method: 'GET', segments: ['execution', 'status'] },
   { method: 'GET', segments: ['execution', 'rejections'] },
+  // Path B's refusals. Read-only, like every other row here.
+  { method: 'GET', segments: ['execution', 'brain-refusals'] },
   { method: 'GET', segments: ['execution', 'trace', '*'] },
   { method: 'GET', segments: ['execution', 'trace-by-order', '*'] },
   // The two writes. Arming a profile is the switch that decides whether an
