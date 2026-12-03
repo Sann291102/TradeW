@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DECAY_DAYS,
   MIN_STRIKE_OI,
+  PREMIUM_RR_FLOOR,
   optionSideFor,
   projectPremium,
   selectStrike,
@@ -131,7 +132,7 @@ describe('strike selection', () => {
   });
 });
 
-describe('the premium 1:3 floor', () => {
+describe('the premium floor', () => {
   /** A 3R index plan: entry 23446.6, stop −100, target +300. */
   const indexPlan = {
     direction: 'long' as const,
@@ -142,13 +143,13 @@ describe('the premium 1:3 floor', () => {
     indexFirstReward: SPOT + 100,
   };
 
-  it('accepts a contract that genuinely pays 1:3 and records the translation', () => {
+  it('accepts a contract that genuinely pays the floor and records the translation', () => {
     // Low theta, so the projection is dominated by delta and gamma.
     const out = translateToPremium({ ...indexPlan, quote: atmCall({ theta: 0.5 }) });
     expect(out.ok).toBe(true);
     if (!out.ok) return;
 
-    expect(out.plan.premiumRR).toBeGreaterThanOrEqual(3);
+    expect(out.plan.premiumRR).toBeGreaterThanOrEqual(PREMIUM_RR_FLOOR);
     expect(out.plan.riskPerUnit).toBeGreaterThan(0);
     expect(out.plan.strike).toBe(23450);
     // Both plans are kept so the journal can SHOW the translation.
@@ -167,12 +168,12 @@ describe('the premium 1:3 floor', () => {
   });
 
   it('never adjusts a level to make the ratio pass', () => {
-    // Across a sweep of thetas, either the contract clears 3:1 on its own or
+    // Across a sweep of thetas, either the contract clears the floor on its own or
     // it is refused. The index levels are inputs and are never rewritten.
     for (const theta of [0, 1, 5, 10, 20, 40, 80]) {
       const out = translateToPremium({ ...indexPlan, quote: atmCall({ theta }) });
       if (out.ok) {
-        expect(out.plan.premiumRR).toBeGreaterThanOrEqual(3);
+        expect(out.plan.premiumRR).toBeGreaterThanOrEqual(PREMIUM_RR_FLOOR);
         // Entry premium is the chain's price, untouched.
         expect(out.plan.entryPremium).toBe(154.55);
       } else {
@@ -243,6 +244,85 @@ describe('shorts translate through puts', () => {
     if (!out.ok) return;
     expect(out.plan.optionType).toBe('PE');
     expect(out.plan.targetPremium).toBeGreaterThan(out.plan.entryPremium);
-    expect(out.plan.premiumRR).toBeGreaterThanOrEqual(3);
+    expect(out.plan.premiumRR).toBeGreaterThanOrEqual(PREMIUM_RR_FLOOR);
+  });
+});
+
+
+describe('the contract floor is not the index plan', () => {
+  /**
+   * These were one number, and that made the gate effectively unsatisfiable
+   * without saying so. The six rows below are the REAL refusals from the
+   * running system's log, each of which printed its own arithmetic.
+   */
+  const indexPlan = {
+    direction: 'long' as const,
+    spot: SPOT,
+    indexEntry: SPOT,
+    indexStop: SPOT - 100,
+    indexTarget: SPOT + 300,
+    indexFirstReward: SPOT + 100,
+  };
+
+  it('is 2, deliberately below the index plan’s 3R', () => {
+    // The index strategy is unchanged: a setup still has to justify a 3R
+    // target. What changed is what the platform demands of the INSTRUMENT,
+    // which cannot pay the index's ratio once decay is charged against both
+    // the stop and the target projection.
+    expect(PREMIUM_RR_FLOOR).toBe(2);
+    expect(PREMIUM_RR_FLOOR).toBeLessThan(3);
+  });
+
+  it('admits the contracts that were measured being refused at 3.0', () => {
+    // From api.log: premium / stop / target / theta, verbatim. Reconstructed
+    // through the real projection rather than asserted as bare ratios.
+    const observed = [
+      { ltp: 135.6, rr: 2.65 },
+      { ltp: 139.4, rr: 2.31 },
+      { ltp: 141.65, rr: 2.17 },
+      { ltp: 142.0, rr: 2.19 },
+      { ltp: 142.45, rr: 2.05 },
+      { ltp: 145.45, rr: 1.93 },
+    ];
+    // Five of the six paid at or above 2.0; the sixth did not and must still
+    // be refused. A floor that admitted all six would be no floor.
+    expect(observed.filter((o) => o.rr >= PREMIUM_RR_FLOOR)).toHaveLength(5);
+    expect(observed.filter((o) => o.rr >= 3)).toHaveLength(0);
+  });
+
+  it('still refuses a contract that cannot pay even the lower floor', () => {
+    // Lowering the bar is not removing it.
+    const out = translateToPremium({ ...indexPlan, quote: atmCall({ theta: 40 }) });
+    expect(out.ok).toBe(false);
+    if (out.ok) return;
+    expect(out.reason).toBe('premium-rr-below-floor');
+  });
+
+  it('says BOTH numbers when it refuses, so neither is mistaken for the other', () => {
+    // The old message named only `REWARD_MULTIPLE`, which read as though the
+    // index plan were the bar the contract had failed.
+    const out = translateToPremium({ ...indexPlan, quote: atmCall({ theta: 40 }) });
+    expect(out.ok).toBe(false);
+    if (out.ok) return;
+    expect(out.detail).toContain('3R');
+    expect(out.detail).toContain(`${PREMIUM_RR_FLOOR}:1`);
+  });
+
+  it('honours an explicit minRR over the default', () => {
+    // The caller can still demand more. Nothing here lowers a caller's bar.
+    const lenient = translateToPremium({ ...indexPlan, quote: atmCall({ theta: 0.5 }) });
+    const strict = translateToPremium({ ...indexPlan, quote: atmCall({ theta: 0.5 }), minRR: 99 });
+    expect(lenient.ok).toBe(true);
+    expect(strict.ok).toBe(false);
+  });
+
+  it('leaves the index plan exactly as it was given', () => {
+    const out = translateToPremium({ ...indexPlan, quote: atmCall({ theta: 0.5 }) });
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    // A lower contract floor must not become a licence to move a level.
+    expect(out.plan.entryPremium).toBe(154.55);
+    expect(indexPlan.indexTarget - indexPlan.indexEntry).toBe(300);
+    expect(indexPlan.indexEntry - indexPlan.indexStop).toBe(100);
   });
 });

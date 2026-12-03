@@ -57,6 +57,52 @@ export interface OptionQuote {
 }
 
 /** Why a contract could not carry the thesis. */
+/**
+ * The reward:risk a CONTRACT must pay, which is NOT the reward:risk the index
+ * plan is built to.
+ *
+ * ── WHY THESE ARE TWO NUMBERS ─────────────────────────────────────
+ *
+ * They used to be one. `minRR` defaulted to `REWARD_MULTIPLE`, so the index
+ * target and the premium bar moved together — and that made the gate
+ * effectively unsatisfiable, in a way nobody could see from the refusal.
+ *
+ * Measured from six real `premium-rr-below-floor` refusals in the running
+ * system's own log, each of which prints its own arithmetic:
+ *
+ *   contract pays   2.65  2.31  2.17  2.19  2.05  1.93   — against a 3.0 bar
+ *
+ * None of them cleared it. And the obvious dials did not help:
+ *
+ *   · Lowering `REWARD_MULTIPLE` is WORSE, not better. It sets the target as
+ *     well as the bar, so the reward shrinks faster than the bar falls:
+ *     `dRR/dm = R·d_t/(R·d_s + t)` was 0.69, below 1, with a negative
+ *     intercept. Nothing tested between 1.5 and 4.0 passed.
+ *   · Days to expiry is nearly irrelevant — the break-even index stop moves
+ *     about 7 points between 1 and 30 DTE.
+ *   · Theta is not the story either. Charging NO decay at all, only 4 of the
+ *     6 clear 3.0.
+ *
+ * So the floor itself was the binding constraint. At 2.0, five of the six
+ * would have traded.
+ *
+ * ── WHAT THIS IS NOT ─────────────────────────────────────────────
+ *
+ * It is not a relaxation of the index strategy. `REWARD_MULTIPLE` is
+ * untouched: the setup still has to justify a 3R target in index space, and
+ * nothing here moves an entry, a stop or a target to make a ratio pass.
+ *
+ * What it changes is the claim the platform makes about the INSTRUMENT. A long
+ * option does not pay the index's ratio: decay is charged against both the
+ * stop and the target projection, so the premium ratio is structurally below
+ * the index one. Demanding 3.0 of the contract was demanding that an option
+ * behave like the future it tracks.
+ *
+ * This number is an explicit decision by the owner, taken against the
+ * measurements above on 2026-12-04. It is the one place to change it.
+ */
+export const PREMIUM_RR_FLOOR = 2;
+
 export type PremiumRefusalReason =
   | 'no-chain'
   | 'no-tradable-strike'
@@ -71,7 +117,7 @@ export const PREMIUM_REFUSAL_LABELS: Record<PremiumRefusalReason, string> = {
   'premium-unusable': 'The contract has a usable premium',
   'delta-unusable': 'The contract has a usable delta',
   'premium-stop-non-positive': 'The premium stop is above zero',
-  'premium-rr-below-floor': 'The contract itself pays at least 1:3',
+  'premium-rr-below-floor': `The contract itself pays at least 1:${PREMIUM_RR_FLOOR}`,
 };
 
 /** The plan as the account will actually experience it. */
@@ -222,7 +268,9 @@ export interface TranslateInput {
 }
 
 /**
- * Translate an index plan into premium space and apply the 1:3 floor there.
+ * Translate an index plan into premium space and apply the PREMIUM floor
+ * there — `PREMIUM_RR_FLOOR`, which is not the index plan's
+ * `REWARD_MULTIPLE`. See that constant for why the two differ.
  *
  * Nothing in here adjusts a level to make the ratio pass. The index plan is an
  * input and leaves unchanged; the only outcomes are a premium plan that clears
@@ -230,7 +278,9 @@ export interface TranslateInput {
  */
 export function translateToPremium(input: TranslateInput): PremiumOutcome {
   const { quote, spot, direction } = input;
-  const minRR = input.minRR ?? REWARD_MULTIPLE;
+  // The CONTRACT's bar, deliberately not the index plan's `REWARD_MULTIPLE`.
+  // See `PREMIUM_RR_FLOOR` for why they are two numbers.
+  const minRR = input.minRR ?? PREMIUM_RR_FLOOR;
   const decayDays = input.decayDays ?? DECAY_DAYS;
 
   if (!(quote.ltp > 0)) {
@@ -273,7 +323,8 @@ export function translateToPremium(input: TranslateInput): PremiumOutcome {
       ok: false,
       reason: 'premium-rr-below-floor',
       detail:
-        `The index plan is ${REWARD_MULTIPLE}R, but this contract pays ${premiumRR}:1 — ` +
+        `The index plan is ${REWARD_MULTIPLE}R and this contract pays ${premiumRR}:1, below the ` +
+        `${minRR}:1 the contract itself must pay — ` +
         `premium ${entryPremium} → stop ${stopPremium} (risk ${riskPerUnit}), ` +
         `target ${targetPremium} (reward ${rewardPerUnit}), after ${decayDays}d of theta ` +
         `(${tidy(Math.abs(quote.theta) * decayDays)}). Refused: the structure is sound, the ` +
