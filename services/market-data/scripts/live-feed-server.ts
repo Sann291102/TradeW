@@ -1009,19 +1009,21 @@ async function dhanPost(endpoint: string, body: unknown): Promise<unknown> {
     console.warn(`[dhan] ${endpoint} ${resp.status} (${kind}): ${detail.slice(0, 200)}`);
     const fault = new DhanUpstreamError(kind, resp.status, detail.slice(0, 300), endpoint);
     // Remember a rate-limit refusal so the next caller is turned away here
-    // instead of sending a request Dhan has already said it will reject. Dhan
-    // scopes the limit to the USER ("too many requests on server from single
-    // user"), so one breaker for the whole REST surface is the right shape —
-    // a per-endpoint one would let the chart routes keep spending a budget the
-    // chain route had already exhausted.
+    // instead of sending a request Dhan has already said it will reject. A
+    // refusal pauses the WHOLE REST surface, which is the conservative reading
+    // of a complaint Dhan words as being about the user. Clearing is scoped to
+    // the endpoint that was refused — see `noteSuccess`.
     dhanRateLimit.note(fault);
     throw fault;
   }
 
-  // A 200 proves the limit is not currently breached, whatever it said a
-  // moment ago. Clearing here rather than letting the cooldown run down is
-  // what stops the breaker from holding back headroom that already recovered.
-  dhanRateLimit.noteSuccess();
+  // A 200 proves THIS endpoint's limit is not currently breached, whatever it
+  // said a moment ago. The endpoint matters: `/optionchain` succeeds on its
+  // 3.1 s floor gap while `/charts/intraday` is being refused, so an unscoped
+  // success cancelled the chart route's hold-off within about three seconds
+  // and the backoff never accumulated. Any other endpoint recovers on the
+  // cooldown timer instead.
+  dhanRateLimit.noteSuccess(endpoint);
   return resp.json();
 }
 

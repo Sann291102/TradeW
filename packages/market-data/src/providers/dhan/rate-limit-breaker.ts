@@ -79,6 +79,8 @@ export class RateLimitBreaker {
   private openUntil = 0;
   private consecutive = 0;
   private lastMessage: string | null = null;
+  /** Which endpoint's refusal opened the breaker. See `noteSuccess`. */
+  private openEndpoint: string | null = null;
   /** How many calls were refused locally instead of being sent to Dhan. */
   private shed = 0;
 
@@ -100,6 +102,7 @@ export class RateLimitBreaker {
     if (error instanceof DhanUpstreamError && error.kind === 'rate-limit') {
       this.consecutive += 1;
       this.lastMessage = error.detail;
+      this.openEndpoint = error.endpoint;
       // Exponential, capped. The first refusal is the common case and gets the
       // base wait; a run of them means the budget is genuinely exhausted.
       const wait = Math.min(this.cooldownMs * 2 ** (this.consecutive - 1), this.maxCooldownMs);
@@ -108,14 +111,42 @@ export class RateLimitBreaker {
   }
 
   /**
-   * A successful upstream call. Clears the backoff immediately rather than
-   * decaying it: the limit demonstrably is not breached any more, and making
-   * recovery gradual would waste the headroom that just became available.
+   * A successful upstream call on `endpoint`.
+   *
+   * Clears the backoff immediately rather than decaying it — that endpoint's
+   * limit demonstrably is not breached any more, and making recovery gradual
+   * would waste headroom that just became available.
+   *
+   * ── WHY THIS IS SCOPED TO THE ENDPOINT ────────────────────────────────────
+   *
+   * It did not used to be, and that very nearly made the breaker inert. The
+   * reasoning was that Dhan scopes the limit to the USER ("too many requests
+   * on server from single user"), so any 200 proves the user's budget is no
+   * longer breached.
+   *
+   * The bridge's own behaviour contradicts that. `/optionchain` is bounded by
+   * `queueDhanCall`'s ~3.1 s floor gap and SUCCEEDS; `/charts/intraday` was
+   * unbounded and was being refused with DH-904 at the same time. If one
+   * user-wide budget were the whole story, the chain reads would have been
+   * failing too. They were not, so the refusal that fires on the chart route
+   * is not the budget the chain route is spending successfully.
+   *
+   * Unscoped, a chain success every ~3 s reset `consecutive` to 0 and cleared
+   * `openUntil` outright, so a 15-second hold-off on the chart route lasted
+   * about three seconds and the exponential backoff could never accumulate.
+   *
+   * A refusal still opens the breaker for the WHOLE REST surface, which is
+   * deliberately conservative: once Dhan has complained, slowing everything
+   * is the safe reading. But only the endpoint that was refused can say the
+   * refusal is over. Any other endpoint recovers on the cooldown timer, which
+   * is what a breaker's half-open state is for.
    */
-  noteSuccess(): void {
+  noteSuccess(endpoint?: string): void {
+    if (endpoint != null && this.openEndpoint != null && endpoint !== this.openEndpoint) return;
     this.consecutive = 0;
     this.openUntil = 0;
     this.lastMessage = null;
+    this.openEndpoint = null;
   }
 
   /** The `isOpen` hook `UpstreamGuard` consults. Null means "go ahead". */
