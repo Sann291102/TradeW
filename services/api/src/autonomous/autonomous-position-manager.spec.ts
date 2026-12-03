@@ -260,3 +260,53 @@ describe('it may only execute the plan', () => {
     expect(code).not.toMatch(/deriveLevels\(|scanForCandidates\(/);
   });
 });
+
+
+describe('an ABSENT price must never become an exit price', () => {
+  /**
+   * ── THE DEFECT ──────────────────────────────────────────────────────────
+   *
+   * Dhan encodes "no value in this packet" as 0.0, and `getPrice` surfaces
+   * that as an ordinary `ltp: 0` rather than throwing. The only guard was a
+   * try/catch around the read, so a zero reached every exit comparison — and
+   * for a LONG, `0 <= currentStop` is true. The position was marked out at
+   * zero and the entire premium booked as a loss.
+   *
+   * Two MCX positions closed exactly that way on 2026-09-10, at the same
+   * instant, both with `exitPrice = 0` and `realizedPnl` equal to the negative
+   * of the entry fill. The loss is still carried in the account's realised
+   * P&L. It never happened.
+   *
+   * Nothing about this is venue-specific: any contract whose quote is briefly
+   * absent could be marked out the same way.
+   */
+
+  it('holds rather than stopping out when the quote comes back as zero', async () => {
+    const h = harness({ ltp: 0 });
+    const summary = await h.service.manageAll(NOW);
+    expect(summary.exited).toBe(0);
+    expect(h.updates).toHaveLength(0);
+  });
+
+  it('does not place an exit order on an absent quote', async () => {
+    const h = harness({ ltp: 0 });
+    await h.service.manageAll(NOW);
+    expect(h.placed ?? []).toHaveLength(0);
+  });
+
+  it('holds on a negative or non-finite quote too', async () => {
+    for (const ltp of [-1, Number.NaN]) {
+      const h = harness({ ltp });
+      const summary = await h.service.manageAll(NOW);
+      expect(summary.exited).toBe(0);
+      expect(h.updates).toHaveLength(0);
+    }
+  });
+
+  it('still exits normally on a real price at the stop', async () => {
+    // The guard must not swallow a genuine stop-out: 83 is below the 84 stop.
+    const h = harness({ trades: [openTrade({ currentStop: 84 })], ltp: 83 });
+    const summary = await h.service.manageAll(NOW);
+    expect(summary.exited).toBe(1);
+  });
+});

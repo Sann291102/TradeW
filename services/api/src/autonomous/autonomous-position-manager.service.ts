@@ -121,6 +121,34 @@ export class AutonomousPositionManagerService {
       return 'held';
     }
 
+    // ---- A PRICE OF ZERO IS NOT A PRICE -----------------------------------
+    //
+    // ── THE DEFECT THIS EXISTS TO END ──────────────────────────────────────
+    //
+    // The guard above only catches a read that THREW. Dhan encodes "no value
+    // in this packet" as 0.0, and `getPrice` can surface that as a perfectly
+    // ordinary `ltp: 0` without failing — so a zero reached every comparison
+    // below. For a long, `0 <= currentStop` is true, so an absent price read
+    // as "the stop was hit": the position was marked out at zero and the whole
+    // premium booked as a loss. Two MCX positions closed that way on
+    // 2026-09-10, at the same instant, and the resulting loss is still carried
+    // in the account's realised P&L. It never happened.
+    //
+    // This is NOT specific to one venue or one instrument. Any contract whose
+    // quote is momentarily absent — a thin option leg, a venue between
+    // sessions, a feed hiccup — could be marked out at zero the same way.
+    //
+    // Holding is the safe direction, which is exactly what the docstring above
+    // already argued and what the code then failed to do: an exit at a
+    // made-up price is worse than a late one, and the next tick tries again.
+    if (!Number.isFinite(ltp) || Number(ltp) <= 0) {
+      this.logger.warn(
+        `${trade.tradedSymbol}: quote came back as ${ltp}, which is an ABSENT price and not a ` +
+          `collapse to zero — holding rather than marking the position out at nothing.`,
+      );
+      return 'held';
+    }
+
     const direction = trade.direction === 'long' ? 'long' : 'short';
     const entry = Number(trade.actualFillPrice ?? trade.plannedEntry);
     const initialRisk = Math.abs(entry - Number(trade.initialStop));
@@ -220,6 +248,19 @@ export class AutonomousPositionManagerService {
     const entry = Number(trade.actualFillPrice ?? trade.plannedEntry);
     const initialRisk = Math.abs(entry - Number(trade.initialStop));
 
+    // Belt and braces with the caller's guard. `close` computes realised P&L
+    // from this number, so a non-positive one would write a fabricated loss
+    // into the account. Refusing leaves the position OPEN and the next manage
+    // tick decides again, which is the same "holding is safe" rule the entry
+    // path applies — and far better than a permanent wrong number.
+    if (!Number.isFinite(ltp) || ltp <= 0) {
+      this.logger.error(
+        `${trade.tradedSymbol}: refusing to close at ${ltp}. An absent price is not an exit ` +
+          `price, and booking one would record a loss that did not happen.`,
+      );
+      return;
+    }
+
     let exitPrice = ltp;
     let exitOrderId: string | null = null;
     let realizedPnl: number | null = null;
@@ -244,7 +285,22 @@ export class AutonomousPositionManagerService {
           placedByAgent: AUTONOMOUS_AGENT,
         });
         exitOrderId = order.id;
-        if (order.avgFillPrice != null) exitPrice = Number(order.avgFillPrice);
+        // Only a POSITIVE fill price may replace the quote we decided on. A
+        // zero here is the OMS saying it could not price the fill, and taking
+        // it would book the entire premium as a loss — the same defect as the
+        // guard at the top of `manageOne`, arriving by the other route.
+        if (order.avgFillPrice != null) {
+          const filled = Number(order.avgFillPrice);
+          if (Number.isFinite(filled) && filled > 0) {
+            exitPrice = filled;
+          } else {
+            this.logger.warn(
+              `${trade.tradedSymbol}: exit order ${order.id} reported a fill price of ` +
+                `${order.avgFillPrice}, which is absent rather than zero — keeping the decided ` +
+                `price ${exitPrice} for the exit record.`,
+            );
+          }
+        }
         charges = order.charges == null ? null : Number(order.charges);
       }
     } catch (err) {
