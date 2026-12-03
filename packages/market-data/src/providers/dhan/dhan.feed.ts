@@ -1,7 +1,7 @@
 import { MarketFeed, StatusHandler, TickHandler, TypedEmitter, Unsubscribe } from '../../contracts/feed';
 import { InstrumentRef, isBrokerAddressable, refKey } from '../../contracts/instrument-ref';
 import { FeedMode, FeedStatus, FeedStatusEvent, MarketTick } from '../../contracts/tick';
-import { parseFrame } from './dhan-binary-parser';
+import { LttEncoding, LttLatch, parseFrame } from './dhan-binary-parser';
 
 /**
  * DhanHQ Live Market Feed client.
@@ -109,6 +109,14 @@ export class DhanMarketFeed implements MarketFeed {
   private openedAt: number | null = null;
   /** Set when the last close looked like a rate limit, to lengthen the wait. */
   private rateLimited = false;
+  /**
+   * How this connection encodes last-trade-time, latched from its first packet
+   * that carries one, and reset on every reconnect so a vendor change during a
+   * session is re-read rather than inherited.
+   */
+  private readonly ltt = new LttLatch();
+  /** Whether this connection has already reported its LTT interpretation. */
+  private lttReported = false;
 
   private readonly subscriptions = new Map<string, { ref: InstrumentRef; mode: FeedMode }>();
   private readonly ticks = new TypedEmitter<MarketTick>();
@@ -222,6 +230,10 @@ export class DhanMarketFeed implements MarketFeed {
         // only for a socket that survived `STABLE_CONNECTION_MS`.
         this.openedAt = Date.now();
         this.rateLimited = false;
+        // A new connection re-reads the vendor's encoding rather than inheriting
+        // the last one: a change that happens between sessions must be seen.
+        this.ltt.reset();
+        this.lttReported = false;
         this.setStatus('connected');
         this.resubscribeAll();
       };
@@ -326,8 +338,17 @@ export class DhanMarketFeed implements MarketFeed {
     const buf = toBuffer(data);
     if (!buf) return;
 
-    for (const packet of parseFrame(buf, this.now())) {
+    const receivedAt = this.now();
+    // Decode with the encoding this connection has already latched; the first
+    // frame has none yet and each packet classifies itself, which is correct on
+    // its own (see `classifyLtt`). The latch only stops a freak packet from
+    // flipping the interpretation mid-session.
+    for (const packet of parseFrame(buf, receivedAt, this.ltt.encoding ?? undefined)) {
       if (packet.kind === 'tick') {
+        if (packet.lttEpochSeconds !== undefined) {
+          this.ltt.observe(packet.lttEpochSeconds, receivedAt);
+          this.reportLttOnce(receivedAt);
+        }
         // The wire carries no symbol — only (segment, securityId). The ingestor
         // resolves that against Instrument; emitting as-is keeps this class
         // free of any database concern.
@@ -336,6 +357,40 @@ export class DhanMarketFeed implements MarketFeed {
         this.setStatus('error', { reason: `feed sent disconnect code ${packet.code}`, code: packet.code });
       }
     }
+  }
+
+  /**
+   * How this connection is reading last-trade-time, or null before the first
+   * packet that carries one. Exposed so an operator surface can state the
+   * interpretation rather than leaving it to be inferred from tick ages.
+   */
+  get lttEncoding(): LttEncoding | null {
+    return this.ltt.encoding;
+  }
+
+  /** Packets whose own reading disagreed with the latched one. Non-zero means
+   *  the feed is mixing encodings and the latch is masking it. */
+  get lttDisagreementCount(): number {
+    return this.ltt.disagreementCount;
+  }
+
+  /**
+   * Announce the LTT interpretation exactly once per connection.
+   *
+   * Once, not per tick, is the whole point: a per-tick line is unreadable and
+   * therefore unread, which is how a 5h30m offset survived for months. One line
+   * at the first timestamped packet makes a vendor-side change visible the
+   * first time anyone opens the log.
+   */
+  private reportLttOnce(at: Date): void {
+    if (this.lttReported || !this.ltt.encoding) return;
+    this.lttReported = true;
+    this.statuses.emit({
+      status: this._status,
+      feed: this.name,
+      at,
+      reason: `last-trade-time decoded as ${this.ltt.encoding}`,
+    });
   }
 
   private setStatus(status: FeedStatus, extra: Partial<FeedStatusEvent> = {}): void {
