@@ -728,6 +728,10 @@ function scheduleBroadcast() {
 
 let feedStatus = 'idle';
 let feedReason: string | undefined;
+/** Which last-trade-time encoding the live connection settled on. Published
+ *  on /status: the freshness gate is computed from these stamps, so which
+ *  interpretation is in force is operational information, not trivia. */
+let lttEncoding: string | null = null;
 
 async function startFeed(
   allInstruments: InstrumentMeta[],
@@ -748,6 +752,14 @@ async function startFeed(
     clientId,
     url: process.env.DHAN_FEED_URL,
     webSocketFactory: (url: string): WebSocketLike => new (WebSocket as any)(url) as unknown as WebSocketLike,
+  });
+
+  // Once per connection, not per tick. A vendor change to the last-trade-time
+  // encoding was invisible for months precisely because nothing said which
+  // interpretation was in force; this line is what makes the next one obvious.
+  feed.onLttSettled((encoding) => {
+    lttEncoding = encoding;
+    console.log(`[${new Date().toISOString()}] [dhan] last-trade-time decoded as ${encoding}`);
   });
 
   feed.onStatus((event) => {
@@ -1762,6 +1774,7 @@ async function main(): Promise<void> {
           marketOpen: isMarketOpen(),
           feedStatus,
           feedReason,
+          lttEncoding,
           now: new Date().toISOString(),
           universe: { stocks: stocks.length, etfs: etfs.length, commodities: commodities.length },
           // ── THE FIELD THAT WOULD HAVE ENDED THE 2026-08-17 INCIDENT IN A
