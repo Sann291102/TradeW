@@ -45,7 +45,13 @@ export interface TradeHistoryRow {
 const TRADE_INCLUDE = {
   instrument: true,
   order: {
-    select: { productType: true, executionIntentId: true, exitOfIntentId: true, ...ATTRIBUTION_INCLUDE },
+    select: {
+      productType: true,
+      executionIntentId: true,
+      exitOfIntentId: true,
+      placedByAgent: true,
+      ...ATTRIBUTION_INCLUDE,
+    },
   },
 } satisfies Prisma.TradeInclude;
 
@@ -55,6 +61,7 @@ function pickAttribution(t: ClosingTrade) {
   const a = attributionOf({
     executionIntentId: t.order.executionIntentId,
     exitOfIntentId: t.order.exitOfIntentId,
+    placedByAgent: t.order.placedByAgent,
     executionIntent: t.order.executionIntent,
     exitOfIntent: t.order.exitOfIntent,
   });

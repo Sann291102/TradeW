@@ -653,7 +653,12 @@ export class OrderService {
   async tradeBook(userId: string) {
     const trades = await this.prisma.trade.findMany({
       where: { userId },
-      include: { instrument: true, order: { select: { executionIntentId: true, exitOfIntentId: true, ...ATTRIBUTION_INCLUDE } } },
+      include: {
+        instrument: true,
+        order: {
+          select: { executionIntentId: true, exitOfIntentId: true, placedByAgent: true, ...ATTRIBUTION_INCLUDE },
+        },
+      },
       orderBy: { executedAt: 'desc' },
       take: 200,
     });
@@ -662,6 +667,7 @@ export class OrderService {
       ...attributionOf({
         executionIntentId: order.executionIntentId,
         exitOfIntentId: order.exitOfIntentId,
+        placedByAgent: order.placedByAgent,
         executionIntent: order.executionIntent,
         exitOfIntent: order.exitOfIntent,
       }),
