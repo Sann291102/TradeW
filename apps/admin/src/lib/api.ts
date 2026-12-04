@@ -255,6 +255,27 @@ export interface ExecutionRejections { hours: number; total: number; buckets: Re
 /** One gate the brain's execution path ran, in the order it ran. */
 export interface GateCheck { id: string; passed: boolean; detail: string; }
 /** One reason the brain's accepted candidates did not become orders. */
+/**
+ * Which of the three look-alike feed faults is in force.
+ *
+ * `unreachable` is the bridge process itself; `disconnected` is the bridge
+ * answering that its Dhan socket is down; `silent` is a connected socket with
+ * nothing coming down it. They need three different actions.
+ */
+export type FeedHealth = 'ticking' | 'silent' | 'disconnected' | 'unreachable';
+
+export interface FeedHealthStatus {
+  read: {
+    health: FeedHealth; detail: string; ageMs: number | null; quotedAt: string | null;
+    feedStatus: string | null; credentialSuspect: boolean; at: string;
+  } | null;
+  alerting: FeedHealth | null;
+  alertingSince: string | null;
+  watchMs: number;
+  staleAlertMs: number;
+  sessionOpen: boolean;
+}
+
 export interface BrainRefusalBucket { refusal: string | null; label: string; count: number; lastAt: string | null; lastDetail: string | null; symbols: string[]; }
 /**
  * Why the BRAIN is not trading. Separate from `ExecutionRejections` because
@@ -376,6 +397,7 @@ export const admin = {
     rejections: (hours = 24) => adminApi<ExecutionRejections>(`/execution/rejections?hours=${hours}`),
     // Path B. `rejections` above is Path A only — see the route's own comment.
     brainRefusals: (hours = 24) => adminApi<BrainExecutionSummary>(`/execution/brain-refusals?hours=${hours}`),
+    feedHealth: () => adminApi<FeedHealthStatus>('/execution/feed-health'),
     trace: (intentId: string) => adminApi<ExecutionTrace>(`/execution/trace/${encodeURIComponent(intentId)}`),
     traceByOrder: (orderId: string) => adminApi<ExecutionTrace>(`/execution/trace-by-order/${encodeURIComponent(orderId)}`),
     setEnabled: (id: string, enabled: boolean) => adminApi(`/execution/profiles/${encodeURIComponent(id)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) }),

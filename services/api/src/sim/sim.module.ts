@@ -12,6 +12,7 @@ import { PositionService } from './position.service';
 import { PortfolioService } from './portfolio.service';
 import { SettlementService } from './settlement.service';
 import { SquareOffService } from './square-off.service';
+import { FeedHealthService } from './feed-health.service';
 import { WalletResetService } from './wallet-reset.service';
 import { HoldingsService } from './holdings.service';
 import { TradeHistoryService } from './trade-history.service';
@@ -39,6 +40,7 @@ import { EodSummaryService } from './eod-summary.service';
     PortfolioService,
     SettlementService,
     SquareOffService,
+    FeedHealthService,
     WalletResetService,
     HoldingsService,
     TradeHistoryService,
@@ -54,6 +56,9 @@ import { EodSummaryService } from './eod-summary.service';
   // Exporting does NOT make this module aware of execution. The dependency
   // arrow runs PaperExecutionModule -> SimModule and must never reverse; see
   // that module's docstring.
-  exports: [OrderService, PositionService, MarketPriceService],
+  // `FeedHealthService` is exported for the admin console only. It answers
+  // "is the market feed alive, and if not, why" — a question every surface
+  // asks and none could previously tell apart from "no data".
+  exports: [OrderService, PositionService, MarketPriceService, FeedHealthService],
 })
 export class SimModule {}

@@ -4,6 +4,7 @@ import { IsArray, IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsOptional, IsStrin
 import { AdminAccessGuard } from './admin-access.guard';
 import { AdminService } from './admin.service';
 import { BrainJournalService } from '../autonomous/brain-journal.service';
+import { FeedHealthService } from '../sim/feed-health.service';
 import { CognitionService } from '../cognition/cognition.service';
 import { ExecutionAccountService } from '../paper-execution/execution-account.service';
 import { ExecutionCalibrationService } from '../paper-execution/execution-calibration.service';
@@ -349,6 +350,7 @@ export class AdminController {
     private readonly executionControl: ExecutionControlService,
     private readonly learning: ExecutionLearningService,
     private readonly brainJournal: BrainJournalService,
+    private readonly feedHealth: FeedHealthService,
   ) {}
 
   // -------------------------------------------------------------- overview
@@ -599,6 +601,23 @@ export class AdminController {
   @Get('execution/brain-refusals')
   brainRefusals(@Query('hours') hours?: string) {
     return this.brainJournal.executionSummary(Number(hours) || 24);
+  }
+
+  /**
+   * Is the market feed alive, and if not, WHY?
+   *
+   * Three faults used to present identically as "no market data": the bridge
+   * process is down, the bridge is up but its Dhan socket is not, and the
+   * socket is up with nothing ticking. They need three different actions, and
+   * separating them took two timed `curl`s against the bridge by hand.
+   *
+   * Read from this process's own last health poll, not re-measured per request
+   * — the same reasoning as `ExecutionLoopStatus`: a console that triggers a
+   * measurement to display it cannot show what the watcher actually saw.
+   */
+  @Get('execution/feed-health')
+  executionFeedHealth() {
+    return this.feedHealth.status();
   }
 
   /** The full backward+forward provenance of one intent. */

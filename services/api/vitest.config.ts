@@ -143,6 +143,13 @@ export default defineConfig({
       'src/sim/performance.spec.ts',
       'src/sim/order-attribution.spec.ts',
       'src/sim/square-off-policy.spec.ts',
+      // Telling the three look-alike feed faults apart. The bridge is down, the
+      // bridge is up but its Dhan socket is not, the socket is up and nothing
+      // is ticking — all three presented as "no market data", and separating
+      // them took two timed curls by hand. Also pins that the alert fires once
+      // per episode, only during a session the API's OWN calendar calls open,
+      // and never during the startup grace.
+      'src/sim/feed-health.spec.ts',
       'src/sim/wallet-reset.spec.ts',
       // Position Management "Convert product type" merge math.
       'src/sim/position-convert.spec.ts',

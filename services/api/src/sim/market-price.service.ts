@@ -1,6 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Instrument, InstrumentType } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { classifyFeedHealth, type FeedHealthRead } from './feed-health';
 
 const DHAN_LIVE_URL = process.env.DHAN_LIVE_URL || 'http://localhost:4600';
 /** Snapshot cache — the OMS may need a price for several orders within the
@@ -45,6 +46,21 @@ interface BridgeQuote {
    */
   updatedAt?: string;
 }
+/**
+ * The subset of the bridge's `/status` body this service reads.
+ *
+ * Deliberately NOT the whole thing: `/status` also carries the instrument
+ * universe, upstream guard statistics and the last-price file path, none of
+ * which this is about. `credential` is a state object and carries no token —
+ * see `DhanCredentialState`.
+ */
+interface BridgeStatus {
+  marketOpen?: boolean;
+  feedStatus?: string | null;
+  feedReason?: string | null;
+  credential?: { healthy?: boolean; lastFault?: string | null } | null;
+}
+
 interface BridgeSnapshot {
   marketOpen: boolean;
   indices: BridgeQuote[];
@@ -217,6 +233,65 @@ export class MarketPriceService {
       marketOpen: snapshot.marketOpen,
       instruments: snapshot.indices?.length ?? 0,
     };
+  }
+
+  /**
+   * The bridge's own account of its upstream socket, classified.
+   *
+   * ## Additive, deliberately
+   *
+   * `feedFreshness` above is left exactly as it is. Its `marketOpen: false` on
+   * an unreachable bridge is folded into exit decisions in
+   * `position-manager.service.ts`, and `assessFreshness` gains no third check
+   * because its first failing check id is persisted as a grouping key. So the
+   * new signal is a NEW read rather than a change to the one the gates depend
+   * on — a classification nobody trades on cannot break a trade.
+   *
+   * ## What it adds over tick age alone
+   *
+   * `/quotes` carries tick timestamps and nothing about the socket, so the
+   * API could measure silence and never its cause. `/status` carries
+   * `feedStatus`, `feedReason` and `credential` — which have been published all
+   * along with no reader in the API. This is the reader.
+   *
+   * `credential` is a state object, never a token: `healthy`, `source`,
+   * `lastFault` and timestamps. No secret crosses this boundary.
+   *
+   * Not cached. It is read on a slow health timer, not per tick, and a cached
+   * health reading is a reading that keeps asserting a socket is up after it
+   * has gone.
+   *
+   * `maxQuoteAgeMs` is REQUIRED and has no default here. The trade gate's
+   * allowance answers "may the agent act on this price"; an alert threshold
+   * answers "should a human be told". They are different questions with
+   * different right answers, and defaulting one to the other here would
+   * quietly make them the same. `SimModule` also imports nothing from
+   * `paper-execution` — that arrow runs one way only.
+   */
+  async feedHealth(now: Date, maxQuoteAgeMs: number): Promise<FeedHealthRead> {
+    let status: BridgeStatus | null = null;
+    try {
+      const res = await fetch(`${DHAN_LIVE_URL}/status`);
+      if (!res.ok) throw new Error(`live-feed bridge /status returned ${res.status}`);
+      status = (await res.json()) as BridgeStatus;
+    } catch (err) {
+      this.logger.warn(`feedHealth: live-feed bridge unreachable — ${(err as Error).message}`);
+    }
+
+    // The tick age comes from the same place every gate reads it, so the health
+    // signal and the gate can never disagree about how old a tick is.
+    const freshness = status == null ? { quotedAt: null } : await this.feedFreshness();
+
+    return classifyFeedHealth({
+      now,
+      bridgeReachable: status != null,
+      feedStatus: status?.feedStatus ?? null,
+      feedReason: status?.feedReason ?? null,
+      quotedAt: freshness.quotedAt,
+      maxQuoteAgeMs,
+      credentialHealthy: status?.credential?.healthy ?? null,
+      credentialFault: status?.credential?.lastFault ?? null,
+    });
   }
 
   /** Resolves the Postgres Instrument row for `symbol`, upserting from the

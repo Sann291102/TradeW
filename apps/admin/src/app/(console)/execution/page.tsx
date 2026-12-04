@@ -78,9 +78,11 @@ export default function ExecutionPage() {
   const pathA = usePolling(() => admin.execution.rejections(hours), [hours], 30_000);
   const profiles = usePolling(() => admin.execution.profiles(), [], 30_000);
   const positions = usePolling(() => admin.execution.positions(), [], 10_000);
+  const feed = usePolling(() => admin.execution.feedHealth(), [], 15_000);
 
   const s = status.data;
   const b = brain.data;
+  const f = feed.data;
 
   return (
     <div className="space-y-6">
@@ -92,6 +94,72 @@ export default function ExecutionPage() {
           shown separately below, because a busy rejection list on one says nothing about the other.
         </p>
       </div>
+
+      {/* ----------------------------------------------------- feed health */}
+      {/*
+        Above the loops, deliberately. A dead feed refuses every setup at the
+        freshness gate, so a loop that is ticking perfectly and trading nothing
+        is explained here and nowhere below.
+      */}
+      <SectionTitle right={<span className="text-[11px] text-faint">{feed.error ?? ago(f?.read?.at ?? null)}</span>}>
+        The market feed
+      </SectionTitle>
+
+      {feed.error ? (
+        <Panel><Empty>Could not read the feed health: {feed.error}</Empty></Panel>
+      ) : f == null ? (
+        <Panel><Empty>Reading the feed health…</Empty></Panel>
+      ) : f.read == null ? (
+        <Panel>
+          <Empty>
+            The feed-health watcher has not completed a poll yet. It reads every{' '}
+            {Math.round(f.watchMs / 1000)}s; if this persists, this process is not the leader for that
+            job, or the watcher is disabled.
+          </Empty>
+        </Panel>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <MetricCard
+              label="Feed"
+              value={f.read.health}
+              tone={f.read.health === 'ticking' ? 'good' : f.sessionOpen ? 'bad' : 'warn'}
+              sub={
+                f.read.health === 'ticking'
+                  ? 'connected and ticking'
+                  : f.sessionOpen
+                    ? 'the session is OPEN — this is a fault'
+                    : 'the session is shut, so this is expected'
+              }
+              live={f.read.health === 'ticking'}
+            />
+            <MetricCard
+              label="Newest index tick"
+              value={f.read.ageMs == null ? 'unknown' : `${(f.read.ageMs / 1000).toFixed(1)}s`}
+              tone={f.read.ageMs == null ? 'warn' : f.read.ageMs <= f.staleAlertMs ? 'neutral' : 'bad'}
+              sub={`alert threshold ${Math.round(f.staleAlertMs / 1000)}s`}
+            />
+            <MetricCard
+              label="Bridge socket"
+              value={f.read.feedStatus ?? 'no answer'}
+              tone={f.read.feedStatus === 'connected' ? 'good' : 'bad'}
+              sub={f.read.feedStatus == null ? 'the bridge itself did not answer' : 'as the bridge reports it'}
+            />
+            <MetricCard
+              label="Broker token"
+              value={f.read.credentialSuspect ? 'not usable' : f.read.feedStatus == null ? 'unknown' : 'held'}
+              tone={f.read.credentialSuspect ? 'bad' : f.read.feedStatus == null ? 'warn' : 'good'}
+              sub={f.read.credentialSuspect ? 'very likely the cause' : 'the bridge holds a token it believes good'}
+            />
+          </div>
+          <Panel
+            title={f.alerting ? `Reporting ${f.alerting} since ${ago(f.alertingSince)}` : 'No fault being reported'}
+            subtitle="The three faults below used to look identical. `unreachable` is the bridge process; `disconnected` is the bridge saying its own Dhan socket is down; `silent` is a connected socket with nothing coming down it. They need three different fixes."
+          >
+            <div className="px-4 py-3 text-[12px] leading-relaxed text-faint">{f.read.detail}</div>
+          </Panel>
+        </>
+      )}
 
       {/* ----------------------------------------------------- loop status */}
       <SectionTitle right={<span className="text-[11px] text-faint">{status.error ?? ago(s?.startedAt ?? null)}</span>}>
