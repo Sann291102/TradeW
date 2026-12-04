@@ -8,7 +8,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { AutonomousPositionManagerService } from './autonomous-position-manager.service';
+import { AutonomousPositionManagerService, contractExpired } from './autonomous-position-manager.service';
 
 const NOW = new Date('2026-09-10T05:00:00.000Z'); // 10:30 IST — NSE open
 
@@ -56,6 +56,22 @@ function harness(over: Record<string, unknown> = {}) {
     position: {
       findUnique: vi.fn(async () => ({ quantity: over.heldQty ?? 65 })),
     },
+    // The LOCAL contract row. An expired contract is gone from the bridge but
+    // its instrument row survives, which is why the expiry path reads here
+    // rather than through `resolveInstrument`.
+    instrument: {
+      findUnique: vi.fn(async () => (over.noInstrumentRow ? null : { id: 'i1' })),
+    },
+    // The closing fill the OMS already recorded — a cash settlement, a 15:15
+    // square-off or a manual exit. The expiry path reads its price from here
+    // and never from a quote.
+    order: {
+      findFirst: vi.fn(async (_args: { where: Record<string, unknown>; orderBy: unknown; select: unknown }) =>
+        over.closingOrder === null
+          ? null
+          : (over.closingOrder ?? { id: 'settle-1', avgFillPrice: 41.5, charges: 7, filledQuantity: 65 }),
+      ),
+    },
   };
 
   const orders = {
@@ -79,7 +95,14 @@ function harness(over: Record<string, unknown> = {}) {
   };
 
   const service = new AutonomousPositionManagerService(prisma as never, orders as never, marketPrice as never);
-  return { service, prisma, orders, updates, placed };
+
+  const errors: string[] = [];
+  Object.defineProperty(service, 'logger', {
+    value: { log: () => {}, warn: () => {}, error: (m: string) => errors.push(m) },
+    configurable: true,
+  });
+
+  return { service, prisma, orders, marketPrice, updates, placed, errors };
 }
 
 beforeEach(() => vi.clearAllMocks());
@@ -409,5 +432,171 @@ describe('an exit may never open a position', () => {
         },
       }),
     );
+  });
+});
+
+describe('contractExpired', () => {
+  // `AutonomousTrade.expiry` is UTC midnight of the expiry DATE, while a
+  // session close is IST wall-clock. Comparing instants is how a live contract
+  // gets declared dead on the morning of its real expiry, so this compares
+  // calendar days and nothing else.
+  const expiry = new Date('2026-09-15T00:00:00.000Z');
+
+  it('is false with no expiry recorded', () => {
+    expect(contractExpired(null, NOW)).toBe(false);
+    expect(contractExpired(undefined, NOW)).toBe(false);
+  });
+
+  it('is false before the expiry date', () => {
+    expect(contractExpired(expiry, new Date('2026-09-10T05:00:00.000Z'))).toBe(false);
+  });
+
+  it('is false ON the expiry date, at every hour', () => {
+    // The contract still trades today, and the venue square-off closes it.
+    // 03:45Z is 09:15 IST (the open); 10:00Z is 15:30 IST (the close);
+    // 18:30Z is midnight IST, which is already the NEXT IST day.
+    expect(contractExpired(expiry, new Date('2026-09-15T03:45:00.000Z'))).toBe(false);
+    expect(contractExpired(expiry, new Date('2026-09-15T10:00:00.000Z'))).toBe(false);
+    expect(contractExpired(expiry, new Date('2026-09-15T18:25:00.000Z'))).toBe(false);
+  });
+
+  it('is true from the next IST day onward', () => {
+    expect(contractExpired(expiry, new Date('2026-09-16T03:45:00.000Z'))).toBe(true);
+    expect(contractExpired(expiry, new Date('2026-12-04T00:00:00.000Z'))).toBe(true);
+  });
+
+  it('turns true at IST midnight, not UTC midnight', () => {
+    // 18:30Z on the 15th IS 00:00 IST on the 16th. A UTC-day comparison would
+    // still read the 15th here and hold the row for another five and a half
+    // hours.
+    expect(contractExpired(expiry, new Date('2026-09-15T18:30:00.000Z'))).toBe(true);
+  });
+});
+
+/**
+ * An OPEN row whose contract has expired.
+ *
+ * This is not an exit decision — the contract no longer exists, so there is no
+ * price to decide with. It is a reconciliation against what the OMS already
+ * did, and since the per-symbol concurrency guard it is urgent: one stranded
+ * row refuses every new candidate on its symbol, forever.
+ */
+describe('a row that outlived its contract', () => {
+  const EXPIRED = { expiry: new Date('2026-09-05T00:00:00.000Z') };
+  const expired = (over: Record<string, unknown> = {}) =>
+    harness({ trades: [openTrade(EXPIRED)], ...over });
+
+  it('never prices an expired contract — the chain is gone', async () => {
+    const h = expired();
+    await h.service.manageAll(NOW);
+
+    // `resolveInstrument` reaches the live BRIDGE, which no longer lists the
+    // contract, so the read throws and `manageOne` holds. Calling it at all is
+    // what kept these rows OPEN on every tick for ever; the expiry path reads
+    // the local instrument row instead.
+    expect(h.marketPrice.resolveInstrument).not.toHaveBeenCalled();
+    expect(h.marketPrice.getPrice).not.toHaveBeenCalled();
+    expect(h.prisma.instrument.findUnique).toHaveBeenCalled();
+  });
+
+  it('places no order: there is nothing left to sell', async () => {
+    const h = expired();
+    await h.service.manageAll(NOW);
+
+    expect(h.placed).toHaveLength(0);
+  });
+
+  it('closes the row from the OMS’s own settlement fill', async () => {
+    const h = expired({ heldQty: 0 });
+    const summary = await h.service.manageAll(NOW);
+
+    expect(summary.exited).toBe(1);
+    expect(h.updates).toHaveLength(1);
+    expect(h.updates[0].positionStatus).toBe('CLOSED');
+    expect(Number(h.updates[0].exitPrice)).toBe(41.5);
+    expect(h.updates[0].exitReason).toBe('EXPIRY');
+    expect(h.updates[0].exitOrderId).toBe('settle-1');
+  });
+
+  it('computes P&L from that real fill, not from a quote', async () => {
+    // Entry 79, settled 41.5, 65 held, charges 7.
+    const h = expired({ heldQty: 0 });
+    await h.service.manageAll(NOW);
+
+    expect(Number(h.updates[0].realizedPnl)).toBe((41.5 - 79) * 65 - 7);
+  });
+
+  it('looks for the closing fill on the right side and after this entry', async () => {
+    // A SELL closes a long. Without the entry bound, a previous round-trip on
+    // the same contract could be mistaken for this trade's exit.
+    const h = expired({ heldQty: 0 });
+    await h.service.manageAll(NOW);
+
+    const where = vi.mocked(h.prisma.order.findFirst).mock.calls[0]![0]!.where as Record<string, unknown>;
+    expect(where.side).toBe('SELL');
+    expect(where.status).toBe('FILLED');
+    expect(where.instrumentId).toBe('i1');
+    expect(where.placedAt).toEqual({ gte: openTrade().entryAt });
+  });
+
+  it('records an unknown exit when no closing fill exists', async () => {
+    const h = expired({ heldQty: 0, closingOrder: null });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].positionStatus).toBe('CLOSED');
+    expect(h.updates[0].exitPrice).toBeNull();
+    expect(h.updates[0].realizedPnl).toBeNull();
+    expect(h.updates[0].realizedR).toBeNull();
+    expect(h.errors[0]).toContain('no FILLED closing order');
+  });
+
+  it('treats a zero fill price as unknown, never as a settlement at nothing', async () => {
+    // The defect this file guards twice already, arriving by a third route: a
+    // zero would book the entire premium as a loss.
+    const h = expired({ heldQty: 0, closingOrder: { id: 'o', avgFillPrice: 0, charges: 0, filledQuantity: 65 } });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].exitPrice).toBeNull();
+    expect(h.updates[0].realizedPnl).toBeNull();
+  });
+
+  it('closes the row even with no instrument row to reconcile against', async () => {
+    // No instrument row means no position can exist against it, so nothing is
+    // stranded — and the row must not go on blocking the symbol.
+    const h = expired({ noInstrumentRow: true });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].positionStatus).toBe('CLOSED');
+    expect(h.updates[0].exitPrice).toBeNull();
+    expect(h.errors[0]).toContain('no instrument row');
+  });
+
+  it('LEAVES the row open while the account still holds the contract', async () => {
+    // Deliberate. A position that exists must keep blocking new trades on its
+    // symbol, and closing the row would strand the position and its margin.
+    const h = expired({ heldQty: 65 });
+    const summary = await h.service.manageAll(NOW);
+
+    expect(summary.held).toBe(1);
+    expect(summary.exited).toBe(0);
+    expect(h.updates).toHaveLength(0);
+    expect(h.errors[0]).toContain('still holds');
+  });
+
+  it('tells the operator which sweep should have settled it', async () => {
+    const h = expired({ heldQty: 65 });
+    await h.service.manageAll(NOW);
+
+    expect(h.errors[0]).toContain('SquareOffService');
+    expect(h.errors[0]).toContain('needs an operator');
+  });
+
+  it('leaves a live contract entirely alone', async () => {
+    // The guard must not touch the ordinary path. 89 is 1R; the stop trails.
+    const h = harness({ trades: [openTrade({ expiry: new Date('2026-09-15T00:00:00.000Z') })], ltp: 89 });
+    const summary = await h.service.manageAll(NOW);
+
+    expect(summary.trailed).toBe(1);
+    expect(Number(h.updates[0].currentStop)).toBe(84);
   });
 });
