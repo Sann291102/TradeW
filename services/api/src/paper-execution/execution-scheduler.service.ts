@@ -4,6 +4,7 @@ import { isTradingDay } from '../discipline/market-calendar';
 import { ExecutionLearningService } from './execution-learning.service';
 import { ExecutionLifecycleService } from './execution-lifecycle.service';
 import { istParts } from './execution-identity';
+import { LearningEventService } from './learning-event.service';
 import { PaperExecutionService } from './paper-execution.service';
 import { PositionManagerService } from './position-manager.service';
 
@@ -130,6 +131,7 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
     private readonly positions: PositionManagerService,
     private readonly leader: LeaderElectionService,
     private readonly learning: ExecutionLearningService,
+    private readonly events: LearningEventService,
   ) {}
 
   private get enabled(): boolean {
@@ -213,12 +215,30 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
     if (minuteOfDay < LEARN_AFTER_MINUTE) return;
 
     this.learning_ = true;
+    // Emitted here, below every guard, so a skipped tick writes nothing. The
+    // timer fires every five minutes; a `started` row per tick would be ~288 a
+    // day of "nothing happened" and would bury the one that matters.
+    const startedAt = Date.now();
     try {
+      // Inside the try, so the `finally` below always clears the in-flight
+      // flag. `LearningEventService` cannot throw, but a flag left set would
+      // disable learning until the next process restart, and that is too
+      // expensive a failure mode to rest on another class's good behaviour.
+      await this.events.cycleStarted(dayKey);
       const cycle = await this.learning.runDailyCycle({ sessionDate: dayKey, now });
       const validation = await this.learning.validatePending();
       // Stamped only on success, so a failed run is retried on the next poll
       // rather than silently skipping the day.
       this.lastLearnedDate = dayKey;
+      await this.events.cycleSucceeded({
+        sessionDate: dayKey,
+        profilesReviewed: cycle.cycles.length,
+        candidatesCreated: cycle.cycles.reduce((sum, c) => sum + c.candidates, 0),
+        validated: validation.validated,
+        rejected: validation.rejected,
+        inconclusive: validation.inconclusive,
+        durationMs: Date.now() - startedAt,
+      });
       this.logger.log(
         `daily learning cycle ${dayKey}: ${cycle.cycles.length} profile(s) reviewed; ` +
           `validation ${validation.validated} supported / ${validation.rejected} refuted / ${validation.inconclusive} inconclusive. ` +
@@ -226,6 +246,14 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
       );
     } catch (err) {
       this.logger.error('daily learning cycle failed', err as Error);
+      // After the log, and it cannot change control flow: `lastLearnedDate` is
+      // already left unstamped above, so the next tick retries the day either
+      // way. The write itself can never throw — see `LearningEventService`.
+      await this.events.cycleFailed({
+        sessionDate: dayKey,
+        error: err,
+        durationMs: Date.now() - startedAt,
+      });
     } finally {
       this.learning_ = false;
     }

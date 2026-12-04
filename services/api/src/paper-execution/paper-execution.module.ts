@@ -7,6 +7,7 @@ import { ExecutionCalibrationService } from './execution-calibration.service';
 import { ExecutionControlService } from './execution-control.service';
 import { ExecutionJournalService } from './execution-journal.service';
 import { ExecutionLearningService } from './execution-learning.service';
+import { LearningEventService } from './learning-event.service';
 import { ExecutionLifecycleService } from './execution-lifecycle.service';
 import { ExecutionProfileService } from './execution-profile.service';
 import { ExecutionQueryService } from './execution-query.service';
@@ -65,6 +66,7 @@ import { SentinelExecutionClient } from './sentinel-execution.client';
     // own: it reads the journal this module writes, and nothing outside the
     // console needs it.
     ExecutionLearningService,
+    LearningEventService,
     // The chart's strategy-annotation reader. A pure read over the evaluation
     // log, the intents and their outcomes — it writes nothing, and it is in
     // THIS module rather than the console's because the records it reads are
