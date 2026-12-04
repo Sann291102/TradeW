@@ -126,7 +126,7 @@ export default function ExecutionPage() {
               tone={f.read.health === 'ticking' ? 'good' : f.sessionOpen ? 'bad' : 'warn'}
               sub={
                 f.read.health === 'ticking'
-                  ? 'connected and ticking'
+                  ? 'alive — not the same as fresh enough to trade'
                   : f.sessionOpen
                     ? 'the session is OPEN — this is a fault'
                     : 'the session is shut, so this is expected'
@@ -154,7 +154,7 @@ export default function ExecutionPage() {
           </div>
           <Panel
             title={f.alerting ? `Reporting ${f.alerting} since ${ago(f.alertingSince)}` : 'No fault being reported'}
-            subtitle="The three faults below used to look identical. `unreachable` is the bridge process; `disconnected` is the bridge saying its own Dhan socket is down; `silent` is a connected socket with nothing coming down it. They need three different fixes."
+            subtitle="The three faults below used to look identical. `unreachable` is the bridge process; `disconnected` is the bridge saying its own Dhan socket is down; `silent` is a connected socket with nothing coming down it. They need three different fixes. NOTE: this state is measured against the ALERT threshold above, which is deliberately looser than the trade gate — each profile refuses on its own `maxQuoteAgeMs` (15s by default), so a feed reading `ticking` here can still be refusing every setup at the freshness gate. Path B's refusal list below is where that shows."
           >
             <div className="px-4 py-3 text-[12px] leading-relaxed text-faint">{f.read.detail}</div>
           </Panel>
