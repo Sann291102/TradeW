@@ -44,7 +44,12 @@ import { resolve } from 'node:path';
 loadEnv({ path: resolve(__dirname, '../../../.env') });
 
 import { PrismaClient } from '@prisma/client';
-import { splitForReport, summariseExecuted } from '../src/paper-execution/executed-trade-report';
+import {
+  exclusionReason,
+  splitForReport,
+  summariseExecuted,
+  NON_STRATEGY_SETUP_IDS,
+} from '../src/paper-execution/executed-trade-report';
 
 const DIM = '\x1b[2m';
 const RESET = '\x1b[0m';
@@ -258,23 +263,26 @@ async function main(): Promise<void> {
     if (split.unmeasured.length > 0) {
       console.log('');
       console.log(
-        `  ${YELLOW}${split.unmeasured.length} closed trade(s) EXCLUDED from every figure below${RESET} — ` +
-          `their outcome was never measured,`,
+        `  ${YELLOW}${split.unmeasured.length} closed trade(s) EXCLUDED from the figures below${RESET} ` +
+          `${DIM}— each for its own reason, which is not the same reason:${RESET}`,
       );
-      console.log(
-        `  ${DIM}so nobody knows what they did. Averaging them in reports a loss that was never observed.${RESET}`,
-      );
-      // Named, because an exclusion whose members are invisible cannot be
-      // checked. These rows are not deleted and must not be: they are the
-      // evidence that something went wrong.
+      // Named with the reason that applies to THAT row. A blanket "nobody
+      // measured these" would be false for a not-long row, which has a
+      // perfectly good outcome and is excluded for a reason belonging to the
+      // learning cycle's arithmetic rather than to the market. An exclusion
+      // whose members are invisible cannot be checked, and these rows must
+      // not be deleted: they are the evidence that something went wrong.
       for (const { trade, population } of split.unmeasured) {
         console.log(
           `    ${DIM}${trade.row.tradedSymbol.padEnd(26)} exit ${String(trade.exitPrice)} ` +
-            `reason ${trade.exitReason ?? '—'} (${population}), ` +
-            `nominally ${Number(trade.row.realizedR ?? 0).toFixed(2)}R${RESET}`,
+            `reason ${trade.exitReason ?? '—'}, nominally ${Number(trade.row.realizedR ?? 0).toFixed(2)}R${RESET}`,
         );
+        console.log(`      ${DIM}${population}: ${exclusionReason(population)}${RESET}`);
       }
-      console.log(`  ${DIM}Reconcile with scripts/quarantine-zero-exit-trades.ts. Do not delete them.${RESET}`);
+      console.log(
+        `  ${DIM}An unpriced exit is reconciled with scripts/quarantine-zero-exit-trades.ts. ` +
+          `Do not delete any of them.${RESET}`,
+      );
     }
 
     for (const t of open) {
@@ -303,15 +311,50 @@ async function main(): Promise<void> {
           sampleNote(n),
       );
 
+      // Rows a verification script wrote are measured — real fill, priced
+      // exit — and so the classifier is right to keep them. They are still
+      // not evidence about a strategy, and with so few trades one of them
+      // moves the headline. Named rather than filtered: dropping rows on a
+      // name is how a dataset quietly becomes the one you wanted.
+      const fromScripts = measured.filter((t) => NON_STRATEGY_SETUP_IDS.includes(t.candidate.setupId));
+      if (fromScripts.length > 0) {
+        const strategyOnly = summariseExecuted(
+          measured
+            .filter((t) => !NON_STRATEGY_SETUP_IDS.includes(t.candidate.setupId))
+            .map((t) => Number(t.realizedR ?? 0)),
+        );
+        console.log(
+          `  ${YELLOW}${fromScripts.length} of those ${n} were written by a verification script${RESET} ` +
+            `${DIM}(${[...new Set(fromScripts.map((t) => t.candidate.setupId))].join(', ')}), not by a ` +
+            `strategy.${RESET}`,
+        );
+        console.log(
+          `  ${DIM}The agents' own trades alone: ${
+            strategyOnly == null
+              ? 'none measured'
+              : `${strategyOnly.expectancy.toFixed(2)}R over ${strategyOnly.n}`
+          }. Whether a verify script should write into this dataset is a separate question.${RESET}`,
+        );
+      }
+
       // Slippage: planned versus what the OMS actually filled at. This is the
       // number a backtest cannot produce and the reason paper trades are
       // better evidence than shadow outcomes.
-      const slip = measured
+      //
+      // Measured over EVERY row that has a fill, not over `measured`. A row
+      // excluded for an unpriced EXIT still has a real, observed ENTRY, and
+      // execution quality is a question about fills rather than about
+      // outcomes — so restricting it to analysable rows would throw away
+      // evidence that is perfectly good for the question being asked.
+      const slip = trades
         .filter((t) => t.actualFillPrice != null)
         .map((t) => Number(t.actualFillPrice) - Number(t.plannedEntry));
       if (slip.length) {
         const avg = slip.reduce((a, b) => a + b, 0) / slip.length;
-        console.log(`  ${DIM}execution quality: mean entry slippage ${avg.toFixed(3)} points over ${slip.length} fill(s)${RESET}`);
+        console.log(
+          `  ${DIM}execution quality: mean entry slippage ${avg.toFixed(3)} points over ${slip.length} ` +
+            `fill(s) — every fill, including rows excluded above, since their ENTRY was real${RESET}`,
+        );
       }
 
       // Grouped evidence — by setup, by market, by exit reason.

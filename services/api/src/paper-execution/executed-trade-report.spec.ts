@@ -15,7 +15,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { splitForReport, summariseExecuted } from './executed-trade-report';
+import { exclusionReason, splitForReport, summariseExecuted } from './executed-trade-report';
 import type { ClassifiableTrade } from './autonomous-journal';
 
 /** A closed, long, properly-priced trade — the only kind that may be averaged. */
@@ -168,11 +168,34 @@ describe('the populations a report must keep apart', () => {
   });
 });
 
+describe('why a row was excluded', () => {
+  it('does NOT claim a not-long row was never measured, because it was', () => {
+    // The row this guards against is real: a lifecycle-proof PUT, closed at
+    // 97.9 with a recorded P&L, direction 'short'. Its outcome is perfectly
+    // well known. It is excluded because the excursion helpers the learning
+    // cycle reuses are long-only — a fact about the arithmetic, not about the
+    // market — and reporting it as unmeasured would be its own small lie.
+    expect(exclusionReason('not-long')).not.toContain('never');
+    expect(exclusionReason('not-long')).toContain('long-only');
+  });
+
+  it('says an unpriced exit is unknown, because that one really is', () => {
+    expect(exclusionReason('exit-not-priced')).toContain('never priced');
+  });
+
+  it('gives every population its own sentence', () => {
+    const populations = ['exit-not-priced', 'not-long', 'not-closed'] as const;
+    const reasons = populations.map(exclusionReason);
+    expect(new Set(reasons).size).toBe(populations.length);
+    for (const r of reasons) expect(r.length).toBeGreaterThan(0);
+  });
+});
+
 describe('summariseExecuted', () => {
-  it('reports no profit factor rather than 0.00 when nothing lost', () => {
-    // The old inline expression printed `—` for this, but computed the ratio
-    // as 0 when gross loss was 0 — and 0.00 is the opposite of the truth for
-    // a run that never lost.
+  it('has no profit factor to report when nothing lost', () => {
+    // Not a behaviour change: the caller already printed a dash for this by
+    // re-deriving `grossLoss > 0` itself. The null moves that decision into
+    // the function so the rule has one home. Printed output is unchanged.
     expect(summariseExecuted([1, 2, 3])?.profitFactor).toBeNull();
   });
 

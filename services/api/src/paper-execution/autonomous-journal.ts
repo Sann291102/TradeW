@@ -252,7 +252,6 @@ export function classifyAutonomousTrade(trade: ClassifiableTrade): TradePopulati
   // Checked BEFORE the CLOSED gate, because a failed order is a terminal state
   // and must not be reported as "not yet closed".
   if (isExecutionFailure(trade)) return 'execution-failed';
- (fix(learning): report the expectancy that was measured, not the one booked)
   if (trade.positionStatus !== 'CLOSED') return 'not-closed';
   // The excursion helpers assume a long position. Every option trade is long
   // (a bearish read is a long PUT), so in practice this should never fire —

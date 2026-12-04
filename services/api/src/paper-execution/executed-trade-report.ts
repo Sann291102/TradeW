@@ -11,10 +11,9 @@
  * one.
  *
  * Two unmeasured rows were enough to make that report print an expectancy of
- * -74.49R over a population whose measured expectancy was +0.05R; to show one
- * strategy at -55.43R over seven trades of which six were near flat; to give a
- * verdict at all to a strategy whose only trade never really happened; and to
- * overstate mean entry slippage by a factor of seven.
+ * -74.49R over a population measuring +0.02R; to show one strategy at -55.43R
+ * over seven trades of which six were near flat; and to give a verdict at all
+ * to a strategy whose only trade never really happened.
  *
  * A script cannot be unit-tested while it is a script. The rule and the
  * arithmetic live here so that a test can assert the property that matters —
@@ -87,6 +86,49 @@ export function splitForReport<T extends ClassifiableTrade>(trades: readonly T[]
   return { open, measured, unmeasured, neither };
 }
 
+/**
+ * Why a row is out, in the report's own words.
+ *
+ * One sentence per population, because they are NOT the same fact and saying
+ * "its outcome was never measured" about all of them is its own small lie: a
+ * `not-long` row has a perfectly good measured outcome and is excluded for a
+ * reason that belongs to the learning cycle's maths, not to the market.
+ */
+export function exclusionReason(population: TradePopulation): string {
+  switch (population) {
+    case 'exit-not-priced':
+      return 'the exit was never priced, so nobody knows what it did';
+    case 'not-long':
+      return 'not a long position — the excursion helpers it would feed are long-only';
+    case 'not-closed':
+      return 'not closed, so there is no outcome yet';
+    case 'analysable':
+      // Reachable only if a caller asks for the reason a measured row was
+      // excluded, which would be a bug in the caller rather than here.
+      return 'not excluded';
+    default:
+      return `excluded as ${String(population)}`;
+  }
+}
+
+/**
+ * Setup ids that are NOT strategies.
+ *
+ * `verify-trade-lifecycle.ts` writes real `AutonomousTrade` rows with
+ * `setupId: 'lifecycle-proof'` to prove the lifecycle works. Those rows carry
+ * genuine fills and priced exits, so they are correctly "measured" — the
+ * classifier is right to keep them — but they are not evidence about any
+ * strategy, and they move the headline: the population reads +0.05R over ten
+ * trades with one of them in it and +0.02R over nine without.
+ *
+ * They are NOT filtered out here. Dropping rows on a name is how a dataset
+ * quietly becomes the one you wanted; the report names them instead and prints
+ * both figures, so a reader can decide. Whether a verification script should
+ * be writing into the live learning dataset at all is a separate question, and
+ * the owner's.
+ */
+export const NON_STRATEGY_SETUP_IDS: readonly string[] = ['lifecycle-proof'];
+
 export interface ExecutedSummary {
   /** How many trades the figures below are computed from. */
   n: number;
@@ -119,9 +161,11 @@ export function summariseExecuted(rMultiples: readonly number[]): ExecutedSummar
     wins: rs.filter((r) => r > 0).length,
     expectancy: rs.reduce((a, b) => a + b, 0) / rs.length,
     median: sorted[Math.floor(sorted.length / 2)] ?? 0,
-    // Not Infinity, and not 0. A run with no losses has no ratio to report,
-    // and printing 0.00 for it — which is what the old inline expression did
-    // when grossLoss was 0 — says the opposite of the truth.
+    // `null`, not Infinity and not 0: a run with no losses has no ratio to
+    // report. The caller used to re-derive the `grossLoss > 0` condition to
+    // decide whether to print a dash, which is a second place for the same
+    // rule to live; returning null moves that decision here. The printed
+    // output is unchanged.
     profitFactor: grossLoss > 0 ? grossWin / grossLoss : null,
   };
 }
