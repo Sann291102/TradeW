@@ -115,13 +115,72 @@ describe('which trades may be learned from', () => {
     expect(classifyAutonomousTrade(trade({ realizedPnl: null }))).toBe('exit-not-priced');
   });
 
-  it.each(['OPEN', 'PENDING', 'FAILED'])('treats %s as not-closed, not as an unknown exit', (status) => {
+  it.each(['OPEN', 'PENDING'])('treats %s as not-closed, not as an unknown exit', (status) => {
     // A third population. An open trade has no outcome YET, which is a
     // different fact from an outcome nobody measured, and merging the two
     // would overstate how much data was thrown away.
     expect(classifyAutonomousTrade(trade({ positionStatus: status, exitPrice: null, realizedPnl: null }))).toBe(
       'not-closed',
     );
+  });
+
+  it('separates an order that NEVER HAPPENED from a trade that has not finished', () => {
+    // The distinction this whole population exists for. On 2026-12-04 six
+    // rows reached `positionStatus: 'FAILED'` because the OMS rejected the
+    // order — the `placedByAgent` column was missing from the database — and
+    // the executor writes the row before it places the order. Bucketed with
+    // OPEN, the only thing the cycle could say about that day was "6 trade(s)
+    // not yet closed", on a day with zero open positions and six dead rows
+    // that will never close.
+    //
+    // A rejected order says nothing about the setup that proposed it. Counted
+    // as a loss it would train the brain away from a strategy that has never
+    // traded; counted as pending it hides an infrastructure fault behind a
+    // sentence about patience.
+    const row = trade({
+      positionStatus: 'FAILED',
+      actualFillPrice: null,
+      filledQuantity: null,
+      exitPrice: null,
+      realizedPnl: null,
+      exitReason: 'order rejected: The column placedByAgent does not exist in the current database.',
+    });
+    expect(classifyAutonomousTrade(row)).toBe('execution-failed');
+  });
+
+  it('keeps a FAILED row that carries a fill OUT of the execution-failure bucket', () => {
+    // Money moved while the status says it did not. That is a bug in the
+    // writer, and labelling it "the order never happened" would hide a real
+    // position behind a reassuring word.
+    //
+    // It therefore lands in 'not-closed', and this test PINS A KNOWN WRONG
+    // ANSWER: the report will call it a trade that has not finished yet. That
+    // is deliberate, not satisfactory. Inventing a third verdict for a row
+    // that contradicts itself is how a fabricated outcome reaches a learning
+    // set, so it is left where somebody must come and look. Only
+    // scripts/trade-failure-forensics.ts names it, as INCONSISTENT. If this
+    // assertion is ever changed to a bucket of its own, that is an
+    // improvement and not a regression.
+    const row = trade({
+      positionStatus: 'FAILED',
+      actualFillPrice: 100,
+      filledQuantity: 50,
+      exitPrice: null,
+      realizedPnl: null,
+    });
+    expect(classifyAutonomousTrade(row)).toBe('not-closed');
+    expect(buildAutonomousJournal([row]).note).toContain('not yet closed');
+  });
+
+  it.each([
+    ['a price with no quantity', { actualFillPrice: 100, filledQuantity: null }],
+    ['a quantity with no price', { actualFillPrice: null, filledQuantity: 50 }],
+    ['a zero quantity', { actualFillPrice: 100, filledQuantity: 0 }],
+  ])('treats %s on a FAILED row as no fill at all', (_label, fill) => {
+    // Either column alone is satisfiable without a trade: the quantity is
+    // written before the fill is known on some paths, and a price can sit
+    // beside a zero quantity. Only both together mean a position exists.
+    expect(classifyAutonomousTrade(trade({ positionStatus: 'FAILED', ...fill }))).toBe('execution-failed');
   });
 
   it('excludes a non-finite P&L', () => {
@@ -224,6 +283,22 @@ describe('buildAutonomousJournal', () => {
     const journal = buildAutonomousJournal([trade({ positionStatus: 'OPEN' })]);
     expect(journal.note).toContain('not yet closed');
     expect(journal.note).toContain('not the same as an unknown one');
+  });
+
+  it('counts a rejected order apart, and names it as an order that never happened', () => {
+    const journal = buildAutonomousJournal([
+      trade({ id: 'good' }),
+      trade({ id: 'rejected', positionStatus: 'FAILED', actualFillPrice: null, filledQuantity: null }),
+      trade({ id: 'open', positionStatus: 'OPEN', exitPrice: null, realizedPnl: null }),
+    ]);
+    // The point of the separation: the rejected row is NOT in notClosed, so
+    // the report cannot describe a dead row as one that has not finished yet.
+    expect(journal.executionFailed).toBe(1);
+    expect(journal.notClosed).toBe(1);
+    expect(journal.records.map((r) => r.id)).toEqual(['good']);
+    expect(journal.note).toContain('never reached the market');
+    expect(journal.note).toContain('not evidence about the setup');
+    expect(journal.note).toContain('trade-failure-forensics');
   });
 
   it('says nothing when every row was usable', () => {
