@@ -1,4 +1,10 @@
-import { BadRequestException, HttpException, HttpStatus, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  HttpException,
+  HttpStatus,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { AllExceptionsFilter, classify, describe as describeError, sanitiseRequestId } from './all-exceptions.filter';
@@ -201,5 +207,43 @@ describe('AllExceptionsFilter', () => {
     filter.catch(new HttpException('upstream is down', 502), args);
     expect(res.statusCode).toBe(502);
     expect(res.body.requestId).toBeTruthy();
+  });
+});
+
+describe('a structured error body survives to the browser', () => {
+  it('keeps every field an exception put on a 5xx body', () => {
+    // The Sentinel empty state branches on `code` to tell "Sentinel answered
+    // and has no market data" from "Sentinel never answered" — two faults
+    // that were reported with one sentence, naming the wrong component. If
+    // this filter rebuilt 5xx bodies the way it rebuilds unrecognised
+    // exceptions below, the code would be dropped here and nothing would
+    // fail: the screen would quietly fall back to its vaguest wording. That
+    // is a silent regression, so it gets a test that is not silent.
+    const h = host();
+    new AllExceptionsFilter().catch(
+      new ServiceUnavailableException({
+        statusCode: 503,
+        message: 'No real market data available for SENSEX (15m candles).',
+        code: 'NO_MARKET_DATA',
+        needsOperator: true,
+      }),
+      h.args,
+    );
+
+    expect(h.res.statusCode).toBe(503);
+    expect(h.res.body).toMatchObject({
+      statusCode: 503,
+      message: 'No real market data available for SENSEX (15m candles).',
+      code: 'NO_MARKET_DATA',
+      needsOperator: true,
+    });
+    // And the filter's own contribution is still there.
+    expect(typeof h.res.body.requestId).toBe('string');
+  });
+
+  it('still wraps a plain-string exception body', () => {
+    const h = host();
+    new AllExceptionsFilter().catch(new ServiceUnavailableException('just a sentence'), h.args);
+    expect(h.res.body).toMatchObject({ statusCode: 503, message: 'just a sentence' });
   });
 });

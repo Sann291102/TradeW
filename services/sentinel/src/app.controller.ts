@@ -13,6 +13,43 @@ import {
 } from '@nestjs/common';
 import { timingSafeEqual } from 'node:crypto';
 import { MarketDataUnavailableError } from './market-data/candle-market-data.provider';
+
+/**
+ * The body a 503 from this controller carries.
+ *
+ * ## Why the status code was not enough
+ *
+ * The workspace read 503 as "Sentinel service not connected" and told the
+ * reader to check that this service was running on port 4010. Both halves
+ * were wrong, and provably so from the message printed directly beneath
+ * them: a service that is not connected cannot answer with a three-clause
+ * diagnosis of its own data sources. The real fault on the day was a Dhan
+ * rate limit plus an empty candle history, and the card sent its reader to
+ * the one component that was working.
+ *
+ * That is the same mistake `MarketDataUnavailableError`'s own docstring was
+ * written about after 2026-08-17 — a hardcoded diagnosis pointing at innocent
+ * components. The error class was fixed then. The sentence a user actually
+ * reads was not, because nothing but the status code crossed the wire.
+ *
+ * So the reason travels with it. `NO_MARKET_DATA` means Sentinel ran, reached
+ * for its sources and found nothing real to serve — a different event from
+ * Sentinel being unreachable, which only the API can observe and which it
+ * names with its own code (see `sentinel.service.ts`).
+ *
+ * `needsOperator` is the one bit no reader can derive from the prose: it
+ * separates a fault that clears by itself, such as a rate-limit breaker
+ * counting down, from one where a human must renew a broker credential.
+ * Nothing waits on the first. Everything waits on the second.
+ */
+function noMarketDataBody(err: MarketDataUnavailableError) {
+  return {
+    statusCode: 503,
+    message: err.message,
+    code: 'NO_MARKET_DATA',
+    needsOperator: err.diagnosis.needsOperator === true,
+  };
+}
 import { KnowledgeCenterService } from './brain/knowledge-center.service';
 import { StrategyIntelligenceService } from './brain/strategy-intelligence.service';
 import { ComplianceService } from './compliance/compliance.service';
@@ -102,7 +139,7 @@ export class AppController {
       // disconnected from its data source" from "Sentinel crashed", and the
       // message reaches the workspace verbatim instead of a generic error.
       if (err instanceof MarketDataUnavailableError) {
-        throw new ServiceUnavailableException(err.message);
+        throw new ServiceUnavailableException(noMarketDataBody(err));
       }
       throw err;
     }
@@ -161,7 +198,7 @@ export class AppController {
       // real data for this symbol" is an answer, not a crash, and the assistant
       // has to be able to say which it hit rather than inventing a number.
       if (err instanceof MarketDataUnavailableError) {
-        throw new ServiceUnavailableException(err.message);
+        throw new ServiceUnavailableException(noMarketDataBody(err));
       }
       throw err;
     }
@@ -222,7 +259,7 @@ export class AppController {
       // "Sentinel crashed", and the execution loop must treat only the second
       // as a fault worth alerting on.
       if (err instanceof MarketDataUnavailableError) {
-        throw new ServiceUnavailableException(err.message);
+        throw new ServiceUnavailableException(noMarketDataBody(err));
       }
       throw err;
     }

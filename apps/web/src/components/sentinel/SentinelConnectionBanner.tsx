@@ -61,9 +61,13 @@ function reason(fault: SentinelUnavailable): string {
     case 'api-unreachable':
       return 'The TradeW API is not answering. Retrying automatically.';
     case 'service-error':
-      return fault.status === 429
-        ? 'Rate limited — backing off and retrying automatically.'
-        : `Sentinel answered HTTP ${fault.status}. Retrying automatically.`;
+      if (fault.status === 429) return 'Rate limited — backing off and retrying automatically.';
+      // The inline banner has a working screen behind it, so it stays to one
+      // line — but it must still not blame the wrong component. These two say
+      // opposite things about the same 5xx range.
+      if (fault.code === 'NO_MARKET_DATA') return 'Sentinel has no live market data to read. Retrying automatically.';
+      if (fault.code === 'SENTINEL_UNREACHABLE') return 'The Sentinel service is not answering. Retrying automatically.';
+      return `Sentinel answered HTTP ${fault.status}. Retrying automatically.`;
     // Neither of these reaches the banner (both are terminal by construction —
     // see the transient/terminal split in useSentinel). Handled anyway so the
     // switch stays exhaustive if that ever changes.

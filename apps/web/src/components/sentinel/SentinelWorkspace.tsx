@@ -2,7 +2,8 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
-import { useSentinel, type SentinelUnavailable } from '@/lib/sentinel/useSentinel';
+import { useSentinel } from '@/lib/sentinel/useSentinel';
+import { describeFault } from '@/lib/sentinel/faultCopy';
 import { useSessionStore } from '@/lib/store/sessionStore';
 import { buildDashboardModel } from '@/lib/sentinel/dashboardModel';
 import { findMarket } from '@/lib/sentinel/markets';
@@ -157,57 +158,6 @@ function SentinelWorkspaceInner() {
       </main>
     </div>
   );
-}
-
-interface FaultCopy {
-  title: string;
-  detail: string;
-  action?: { href: string; label: string };
-}
-
-/**
- * What the empty state says. Every branch names the service that actually
- * failed rather than collapsing four different faults into one sentence —
- * see `lib/sentinel/faults.ts` for why 401 and 403 in particular are never
- * merged.
- *
- * Note what these no longer say: "and reload". Nothing here requires one. By
- * the time this card is on screen the retries behind it are exhausted, the
- * poll has backed off to a slower cadence, and it is still running — a service
- * that comes back replaces this card by itself.
- */
-function describeFault(fault: SentinelUnavailable, marketName: string): FaultCopy {
-  switch (fault.kind) {
-    case 'unauthenticated':
-      return {
-        title: 'Not signed in',
-        detail:
-          'Sentinel runs its observation against your account. Sign in to get a live read — no sample analysis is shown in the meantime.',
-      };
-    case 'entitlement-required':
-      // Reachable despite the entitlement gate on the page: a subscription can
-      // lapse between the session load and this request. The page-level check
-      // will flip to the pricing view on the next session refresh; until then,
-      // say what is actually blocking the observation.
-      return {
-        title: 'Sentinel Pro required',
-        detail:
-          "You're signed in, but this account doesn't have an active Sentinel Pro subscription — that's what's blocking the observation, not your session.",
-      };
-    case 'api-unreachable':
-      return {
-        title: 'API not connected',
-        detail: `The TradeW API could not be reached, so no observation could be run for ${marketName}. Sentinel keeps retrying in the background and will pick up on its own once services/api (port 4000) is answering.`,
-      };
-    case 'service-error':
-      return {
-        title: fault.status === 429 ? 'Sentinel is rate limited' : 'Sentinel service not connected',
-        detail:
-          fault.status === 429
-            ? `Too many observation requests reached Sentinel from this network, so it is refusing new ones for a moment. Retries are already backing off and will resume automatically — nothing needs to be done here.`
-            : `The API answered but Sentinel could not complete the observation (HTTP ${fault.status}: ${fault.message}). Retries continue in the background; check that services/sentinel is running on port 4010.`,
-      };
-  }
 }
 
 /** IST-aware greeting with the trader's first name from their email local part. */

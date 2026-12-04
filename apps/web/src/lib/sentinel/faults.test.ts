@@ -26,7 +26,16 @@ describe('splitFault — banner or empty state', () => {
     // seconds of backoff — in which the old code said nothing at all and the
     // user reached for the reload button.
     const split = splitFault(null, new ApiError('too many requests', 429), nothingCached);
-    expect(split.transient).toEqual({ kind: 'service-error', status: 429, message: 'too many requests' });
+    // `code`/`needsOperator` are null and false here because a bare ApiError
+    // carries neither — which is the point of asserting the whole object: the
+    // classifier must not invent a reason the API did not send.
+    expect(split.transient).toEqual({
+      kind: 'service-error',
+      status: 429,
+      message: 'too many requests',
+      code: null,
+      needsOperator: false,
+    });
     expect(split.terminal).toBeNull();
   });
 
@@ -41,8 +50,54 @@ describe('splitFault — banner or empty state', () => {
 
   it('becomes the empty state only when retries are exhausted AND nothing is cached', () => {
     const split = splitFault(new ApiError('bad gateway', 502), null, nothingCached);
-    expect(split.terminal).toEqual({ kind: 'service-error', status: 502, message: 'bad gateway' });
+    expect(split.terminal).toEqual({
+      kind: 'service-error',
+      status: 502,
+      message: 'bad gateway',
+      code: null,
+      needsOperator: false,
+    });
     expect(split.transient).toBeNull();
+  });
+
+  it('calls a dead API a dead API, not a Sentinel fault', () => {
+    // `/api/*` is a Next rewrite. With services/api down, Next answers the
+    // browser itself with an HTML 500 — so the fetch SUCCEEDS and this arrives
+    // as a 5xx ApiError with no API body behind it. Classified as a service
+    // error, the empty state reports that the API answered and Sentinel
+    // failed: wrong about both components, in the one state the owner's
+    // launcher reaches on every restart, because it force-kills the API.
+    const err = new ApiError('proxy error', 500, null, null, true);
+    const split = splitFault(err, null, nothingCached);
+    expect(split.terminal).toEqual({ kind: 'api-unreachable' });
+  });
+
+  it('still reads a REAL API 500 as a service error', () => {
+    // The guard above must key on the proxy tell, not on the status — or a
+    // genuine API fault starts reporting itself as the API being absent.
+    const err = new ApiError('internal error', 500, null, 'req-1', false);
+    const split = splitFault(err, null, nothingCached);
+    expect(split.terminal).toMatchObject({ kind: 'service-error', status: 500 });
+  });
+
+  it('carries a Sentinel fault code through to the screen', () => {
+    // Without this the workspace cannot tell "Sentinel answered, and has no
+    // market data" from "Sentinel did not answer" — the two 5xx faults that
+    // were reported with the same sentence, naming the wrong component.
+    const err = new ApiError('no real market data', 503);
+    err.code = 'NO_MARKET_DATA';
+    err.needsOperator = true;
+    const split = splitFault(err, null, nothingCached);
+    expect(split.terminal).toMatchObject({ code: 'NO_MARKET_DATA', needsOperator: true });
+  });
+
+  it('drops a code it does not recognise rather than passing it on', () => {
+    // An unknown code must degrade to the wording that is true of every
+    // service error, not reach a reader as a raw identifier.
+    const err = new ApiError('something new', 503);
+    err.code = 'SOME_FUTURE_CODE';
+    const split = splitFault(err, null, nothingCached);
+    expect(split.terminal).toMatchObject({ code: null });
   });
 
   it('never hides "not signed in" behind a reconnecting banner', () => {

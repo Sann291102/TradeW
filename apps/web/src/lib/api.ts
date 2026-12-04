@@ -215,6 +215,15 @@ export class ApiError extends Error {
   code: string | null = null;
   /** Per-field validation messages, when the API sent them (address forms). */
   fields: Record<string, string> | null = null;
+  /**
+   * True when the API says a human has to act before this can clear.
+   *
+   * Sentinel's data faults carry it: a rate-limit breaker counting down and an
+   * expired broker credential produce the same empty screen, and only this
+   * separates "it will come back" from "it will not come back until someone
+   * renews a token". Null when the body did not say.
+   */
+  needsOperator: boolean | null = null;
   constructor(
     message: string,
     status: number,
@@ -302,7 +311,7 @@ export function describeApiFailure(
 }
 
 function apiError(res: Response, path: string, data: unknown): ApiError {
-  const body = (data ?? {}) as { requestId?: string; code?: unknown; fields?: unknown };
+  const body = (data ?? {}) as { requestId?: string; code?: unknown; fields?: unknown; needsOperator?: unknown };
   const err = new ApiError(
     describeApiFailure(res.status, res.statusText, path, data),
     res.status,
@@ -311,6 +320,7 @@ function apiError(res: Response, path: string, data: unknown): ApiError {
     isUpstreamUnreachable(res.status, data),
   );
   if (typeof body.code === 'string') err.code = body.code;
+  if (typeof body.needsOperator === 'boolean') err.needsOperator = body.needsOperator;
   if (body.fields && typeof body.fields === 'object') err.fields = body.fields as Record<string, string>;
   return err;
 }
