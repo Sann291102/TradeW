@@ -36,6 +36,11 @@ export default defineConfig({
       // adapters against the response shapes their vendors document.
       'src/universe/currency-policy.spec.ts',
       'src/universe/universe-catalogue.spec.ts',
+      // What `lotSize` means on the MCX gold contracts. The comment above
+      // those specs called it grams for months while the numbers counted 10 g
+      // quote units — right numbers, wrong prose, nothing failing, and a
+      // tenfold error for anyone reading the file to pick a contract.
+      'src/universe/gold-contract-size.spec.ts',
       // The market-closed price invariant: real Dhan bytes -> parser -> last-
       // price store -> the projection the browser receives. Cover for the
       // defect where a closed exchange rendered every index card at 0.00,

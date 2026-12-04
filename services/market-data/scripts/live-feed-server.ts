@@ -306,6 +306,20 @@ const LEGACY_STOCK_ALIASES: Array<{ symbol: string; displayName: string; dhanTra
  *  more hand-maintained, silently-expiring security ids. */
 const COMMODITY_UNDERLYINGS: Array<{ symbol: string; displayName: string }> = [
   { symbol: 'GOLD', displayName: 'Gold' },
+  // GOLDTEN is here for one reason: GOLD's trading unit is 1 kg, quoted per
+  // 10 g, so a single lot is ~100x the quoted price — on the order of a crore
+  // of notional. No paper wallet in this system can hold one, and the sizer
+  // correctly returns zero lots, which is indistinguishable from "found no
+  // setup". GOLDTEN is the same metal at 10 g, so its lot is a hundredth of
+  // GOLD's and roughly a tenth of GOLDM's.
+  //
+  // Safe to add before anyone can confirm Dhan's exact `symbolName`: an
+  // unresolved underlying logs `no unexpired FUTCOM contract found` and is
+  // skipped, and the `resolved N/M commodities` line below counts it. Nothing
+  // fabricates an id, and nothing downstream sees a symbol with no feed —
+  // which is why the spec entry stays `tradeable: false` until that log is
+  // read.
+  { symbol: 'GOLDTEN', displayName: 'Gold Ten' },
   { symbol: 'SILVER', displayName: 'Silver' },
   { symbol: 'CRUDEOIL', displayName: 'Crude Oil' },
   { symbol: 'NATURALGAS', displayName: 'Natural Gas' },
