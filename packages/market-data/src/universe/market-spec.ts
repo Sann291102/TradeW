@@ -237,9 +237,26 @@ const SPECS: readonly TradableSpec[] = [
   //   · Sovereign gold bonds — rejected. Illiquid; the fill model would be
   //     fiction.
   //
-  // `lotSize: 100` is grams, and it is the known problem with this choice:
-  // one GOLD lot is a multi-lakh notional. GOLDM (10 g) is listed below as the
-  // sizing-friendly alternative for when the wallet cannot carry a full lot.
+  // SIZE, AND WHY `lotSize` IS NOT A NUMBER OF GRAMS.
+  //
+  // An earlier version of this comment said "`lotSize: 100` is grams" and
+  // called GOLDM "(10 g)". Both were wrong, and wrong in the direction that
+  // makes the contract sound affordable. The real MCX units are:
+  //
+  //   GOLD      1 kg,  quoted per 10 g  -> 100 quote units a lot
+  //   GOLDM     100 g, quoted per 10 g  ->  10 quote units a lot
+  //   GOLDTEN   10 g,  quoted per 10 g  ->   1 quote unit  a lot
+  //
+  // So `lotSize` counts QUOTE UNITS, not grams, and the numbers below were
+  // right while the prose was not. At a gold price around Rs 1.5 lakh per
+  // 10 g that makes one GOLD lot roughly a CRORE of notional, not
+  // "multi-lakh" — and `autonomous-sizing.ts` caps a position at
+  // `capitalAllocationPct` of wallet equity, so GOLD sizes to zero lots on
+  // any paper wallet this system has. Zero lots is the silent failure
+  // `markets/market-isolation.spec.ts` names: it reads exactly like an agent
+  // that found no setup.
+  //
+  // GOLDTEN, below, is the contract a paper wallet can actually hold.
   {
     symbol: 'GOLD',
     displayName: 'Gold (MCX front-month)',
@@ -266,6 +283,7 @@ const SPECS: readonly TradableSpec[] = [
     quoteSource: 'dhan',
     candleSource: 'dhan',
     fractionalQuantity: false,
+    // 10 quote units of 10 g = 100 g, NOT 10 g. See the unit table above.
     lotSize: 10,
     // Not yet in `COMMODITY_UNDERLYINGS`, so the bridge does not resolve or
     // subscribe it. `tradeable: false` states that honestly rather than
@@ -274,6 +292,46 @@ const SPECS: readonly TradableSpec[] = [
     // web catalog. Flip this together with adding it to the bridge.
     tradeable: false,
     aliases: ['gold mini', 'goldm', 'mcx gold mini'],
+  },
+  {
+    // Gold at a size a paper wallet can hold.
+    //
+    // 10 g, quoted per 10 g, so `lotSize: 1`: one lot costs about the quoted
+    // price itself — roughly Rs 1.5 lakh rather than GOLD's crore. That is the
+    // whole point of adding it. MCX trades in WHOLE lots (there is no 0.01 lot
+    // on an Indian exchange; that is an MT4/CFD micro-lot convention), so the
+    // way to trade gold smaller here is a smaller contract, not a fraction of
+    // a bigger one — and `autonomous-sizing.ts` enforces that by requiring an
+    // integer `lotSize` and flooring the lot count.
+    //
+    // 999 fineness against GOLD/GOLDM's 995, and futures only — no options
+    // chain. Neither matters to this path: `executionStyle: 'futures'` sends
+    // it down `ContractSelectorService.direct()`, which trades the analysed
+    // instrument itself and never reads a chain.
+    symbol: 'GOLDTEN',
+    displayName: 'Gold Ten (MCX front-month)',
+    market: 'GOLD',
+    venue: 'MCX',
+    kind: 'futures',
+    executionStyle: 'futures',
+    quoteCurrency: 'INR',
+    quoteSource: 'dhan',
+    candleSource: 'dhan',
+    fractionalQuantity: false,
+    lotSize: 1,
+    // Added to `COMMODITY_UNDERLYINGS` in the same change, but NOT flipped
+    // true yet, and deliberately so. Whether Dhan's FUTCOM scrip master uses
+    // exactly `GOLDTEN` as its `symbolName` has not been observed — the stack
+    // was stopped when this was written — and the bridge matches on that
+    // string exactly. An unresolved underlying is skipped with
+    // `[scrip-master] no unexpired FUTCOM contract found for GOLDTEN` and
+    // counted in the `resolved N/M commodities` line.
+    //
+    // Flip this to true once that log shows it resolved. Same discipline as
+    // GOLDM above: never point an agent at a symbol with no feed, because a
+    // missing feed and a quiet market look identical from the agent's side.
+    tradeable: false,
+    aliases: ['gold ten', 'goldten', 'mcx gold ten'],
   },
 ];
 
