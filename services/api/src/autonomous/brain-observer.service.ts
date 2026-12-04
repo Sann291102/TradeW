@@ -287,12 +287,21 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
           // that reached the brain before it decided would make this a filter on
           // Sentinel rather than an independent brain.
           if (write.scanId) {
-            await this.benchmark.attach(
-              write.scanId,
-              result.symbol,
-              now,
-              result.candidates.filter((c) => c.accepted).length,
-            );
+            // A benchmark failure is a loss of a comparison column, never a
+            // reason to stop the pass: it used to propagate, abort the loop and
+            // starve every symbol after this one (GOLD is last).
+            try {
+              await this.benchmark.attach(
+                write.scanId,
+                result.symbol,
+                now,
+                result.candidates.filter((c) => c.accepted).length,
+              );
+            } catch (err) {
+              this.logger.warn(
+                `benchmark attach failed for ${result.symbol}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
           }
 
           // Execution is attempted only for candidates that were both ACCEPTED

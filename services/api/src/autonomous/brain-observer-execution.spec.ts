@@ -45,6 +45,7 @@ function harness(over: {
   rowFor?: (c: { symbol: string }) => string | null;
   execute?: (id: string, c: { symbol: string }) => Promise<unknown>;
   persist?: (id: string) => Promise<boolean>;
+  attach?: (symbol: string) => Promise<void>;
 }) {
   const warn = vi.fn();
   const error = vi.fn();
@@ -66,7 +67,7 @@ function harness(over: {
     { scanAll: vi.fn(async () => over.results) } as never,
     journal as never,
     { resolveDue: vi.fn() } as never,
-    { attach: vi.fn(async () => {}) } as never,
+    { attach: vi.fn(async (_scan: string, symbol: string) => over.attach?.(symbol)) } as never,
     execution as never,
     { manageAll: vi.fn(async () => ({ evaluated: 0, trailed: 0, exited: 0, held: 0, errors: 0 })) } as never,
     { register: vi.fn(), isLeader: () => true } as never,
@@ -172,6 +173,22 @@ describe('an outcome that could not be persisted is counted, not just warned abo
       unjournalled: 0,
     });
     expect(h.error).not.toHaveBeenCalled();
+  });
+});
+
+describe('a benchmark failure does not end the pass', () => {
+  it('still executes later symbols when the benchmark attach throws', async () => {
+    const h = harness({
+      results: [scanned('NIFTY'), scanned('GOLD')],
+      attach: async (symbol) => {
+        if (symbol === 'NIFTY') throw new Error('benchmark down');
+      },
+    });
+    await h.service.observeTick(NOW);
+
+    const reached = h.execution.execute.mock.calls.map((c) => (c[1] as { symbol: string }).symbol);
+    expect(reached).toEqual(['NIFTY', 'GOLD']);
+    expect(h.warn).toHaveBeenCalledWith(expect.stringContaining('benchmark attach failed'));
   });
 });
 
