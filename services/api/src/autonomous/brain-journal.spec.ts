@@ -279,7 +279,17 @@ describe('why the brain is not trading', () => {
 
     await expect(
       h.service.recordExecutionOutcome('cand-1', { refusal: null, detail: null, checks: [] }, new Date(CHECKED)),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(false);
+  });
+
+  it('says so when the record WAS persisted, so a dropped one can be counted', async () => {
+    // A missing column once turned every one of these writes into a warn line
+    // and left `executionCheckedAt` null on every candidate. Returning nothing
+    // meant the caller could not tell the answer had been thrown away.
+    const h = harness();
+    await expect(
+      h.service.recordExecutionOutcome('cand-1', { refusal: null, detail: null, checks: [] }, new Date(CHECKED)),
+    ).resolves.toBe(true);
   });
 
   it('groups the refusals and counts them', async () => {

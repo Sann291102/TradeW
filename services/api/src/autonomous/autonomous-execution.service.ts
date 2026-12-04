@@ -92,7 +92,16 @@ export type ExecutionRefusal =
   | 'entry-missed'
   | 'sizing-refused'
   | 'risk-gate-refused'
-  | 'order-failed';
+  | 'order-failed'
+  /**
+   * `execute` THREW instead of returning a refusal. Written by the observer, not
+   * by `execute` itself: a throw by definition never reached a `refuse(...)`.
+   * It is NOT a claim that no order was placed — a throw after the OMS call
+   * (for instance while marking a failed claim) leaves that undetermined here.
+   * The candidate's `AutonomousTrade` row, if any, is the authority on that, and
+   * the idempotency gate stops the next tick placing a second order either way.
+   */
+  | 'execution-error';
 
 export interface ExecutionResult {
   executed: boolean;

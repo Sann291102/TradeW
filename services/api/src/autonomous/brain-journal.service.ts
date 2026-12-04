@@ -324,12 +324,18 @@ export class BrainJournalService {
    *
    * A write failure here must never fail the trade: by the time this runs the
    * order has either been placed or refused, and that already happened.
+   *
+   * Returns whether the record was persisted. It used to return nothing, which
+   * is how a missing column turned every one of these writes into a `warn` line
+   * and left `executionCheckedAt` null on every candidate for a day: the caller
+   * had no way to know the answer it just computed had been thrown away, so
+   * nothing could count it or surface it.
    */
   async recordExecutionOutcome(
     candidateId: string,
     outcome: { refusal: string | null; detail: string | null; checks: { id: string; passed: boolean; detail: string }[] },
     at: Date,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await this.prisma.autonomousCandidate.update({
         where: { id: candidateId },
@@ -340,11 +346,13 @@ export class BrainJournalService {
           executionCheckedAt: at,
         },
       });
+      return true;
     } catch (err) {
       this.logger.warn(
         `could not record the execution outcome for candidate ${candidateId} ` +
           `(${err instanceof Error ? err.message : String(err)}). The order itself is unaffected.`,
       );
+      return false;
     }
   }
 

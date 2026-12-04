@@ -128,7 +128,18 @@ export interface ObserverStatus {
   startedAt: string | null;
   lastObserveAt: string | null;
   lastResolveAt: string | null;
-  lastObserve: { symbols: number; scanned: number; candidates: number; accepted: number } | null;
+  lastObserve: {
+    symbols: number;
+    scanned: number;
+    candidates: number;
+    accepted: number;
+    /** Accepted candidates that had no journalled row, so execution could not even be attempted. */
+    unjournalled: number;
+    /** Candidates whose `execute` THREW (recorded as `execution-error`, and the pass went on). */
+    executionErrors: number;
+    /** Outcomes computed but not persisted — `executionCheckedAt` stays null for these. */
+    outcomeWriteFailures: number;
+  } | null;
   lastResolve: { examined: number; resolved: number; stillOpen: number } | null;
   symbols: string[];
 }
@@ -265,6 +276,9 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
         let accepted = 0;
         let scanned = 0;
         let traded = 0;
+        let unjournalled = 0;
+        let executionErrors = 0;
+        let outcomeWriteFailures = 0;
 
         for (const result of results) {
           const venue = tradableSpec(result.symbol)?.venue ?? 'UNKNOWN';
@@ -273,12 +287,21 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
           // that reached the brain before it decided would make this a filter on
           // Sentinel rather than an independent brain.
           if (write.scanId) {
-            await this.benchmark.attach(
-              write.scanId,
-              result.symbol,
-              now,
-              result.candidates.filter((c) => c.accepted).length,
-            );
+            // A benchmark failure is a loss of a comparison column, never a
+            // reason to stop the pass: it used to propagate, abort the loop and
+            // starve every symbol after this one (GOLD is last).
+            try {
+              await this.benchmark.attach(
+                write.scanId,
+                result.symbol,
+                now,
+                result.candidates.filter((c) => c.accepted).length,
+              );
+            } catch (err) {
+              this.logger.warn(
+                `benchmark attach failed for ${result.symbol}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
           }
 
           // Execution is attempted only for candidates that were both ACCEPTED
@@ -290,16 +313,48 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
             // the body below is a mistake waiting to be made.
             for (const candidate of result.candidates.filter((c) => c.accepted)) {
               const row = await this.journal.findCandidateId(candidate);
-              if (!row) continue;
+              if (!row) {
+                // Nothing to hang an outcome on, so this one cannot be recorded
+                // against the candidate — but it must not vanish. It used to be
+                // a bare `continue`: an accepted decision that never reached a
+                // gate and left no trace anywhere.
+                unjournalled += 1;
+                this.logger.warn(
+                  `accepted ${candidate.symbol} ${candidate.setupId} (bar ${String(candidate.signalBarAt)}) has no ` +
+                    `journalled row, so execution was NOT attempted and no outcome can be recorded.`,
+                );
+                continue;
+              }
               emitAgentActivity(AUTONOMOUS_AGENT, 'thinking', {
                 detail: `${candidate.symbol} ${candidate.setupId} — running the execution gates`,
               });
-              const outcome = await this.execution.execute(row, candidate, now);
+              // One candidate's failure must not end the pass. Symbols are walked
+              // in registry order and GOLD is the LAST of them, so a throw from
+              // any earlier symbol used to abort the loop before GOLD was ever
+              // reached — and the outer catch recorded nothing against it.
+              let outcome: Awaited<ReturnType<AutonomousExecutionService['execute']>>;
+              try {
+                outcome = await this.execution.execute(row, candidate, now);
+              } catch (err) {
+                executionErrors += 1;
+                const detail = `execute() threw: ${err instanceof Error ? err.message : String(err)}`;
+                this.logger.error(`execution errored for ${candidate.symbol} ${candidate.setupId}: ${detail}`);
+                outcome = {
+                  executed: false,
+                  tradeId: null,
+                  orderId: null,
+                  refusal: 'execution-error',
+                  detail,
+                  checks: [{ id: 'execution', passed: false, detail }],
+                };
+              }
               // Persist the gate trace BEFORE logging it. The log line was the
               // only record of this until now, which is precisely why nobody
               // could see why the brain was not trading.
               if (outcome.refusal !== 'already-executed') {
-                await this.journal.recordExecutionOutcome(row, outcome, now);
+                const persisted = await this.journal.recordExecutionOutcome(row, outcome, now);
+                // `=== false`, not `!persisted`: only an explicit failure counts.
+                if (persisted === false) outcomeWriteFailures += 1;
               }
               if (outcome.executed) {
                 traded += 1;
@@ -329,7 +384,25 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
         });
 
         this.lastObserveAt = now;
-        this.lastObserve = { symbols: symbols.length, scanned, candidates, accepted };
+        this.lastObserve = {
+          symbols: symbols.length,
+          scanned,
+          candidates,
+          accepted,
+          unjournalled,
+          executionErrors,
+          outcomeWriteFailures,
+        };
+        if (outcomeWriteFailures > 0) {
+          // The decision was made and the answer thrown away. Left as one
+          // `warn` per candidate this was invisible in aggregate: a missing
+          // column dropped all of them for a day and the only symptom was a
+          // field that stayed null.
+          this.logger.error(
+            `${outcomeWriteFailures} execution outcome(s) were NOT persisted this pass — the console will show those ` +
+              `candidates as never checked. Check the database schema is migrated.`,
+          );
+        }
         if (accepted > 0) {
           this.logger.log(`brain accepted ${accepted} candidate(s) across ${scanned} scanned market(s) — journalled, not traded.`);
         }

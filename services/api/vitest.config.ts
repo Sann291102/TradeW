@@ -51,6 +51,7 @@ export default defineConfig({
       // through the REAL telemetry bus, because the bus drops activity with no
       // ambient run and a test around it would pass on code writing nothing.
       'src/autonomous/brain-telemetry.spec.ts',
+      'src/autonomous/brain-observer-execution.spec.ts',
       // Sizing from the STOP DISTANCE. Distinct from `planRisk`, which risks
       // the whole premium — sizing off the full premium when a stop exists
       // systematically under-sizes and makes every realised R a fraction of
