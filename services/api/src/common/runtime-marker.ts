@@ -27,12 +27,21 @@
  * A missing stop row therefore means almost nothing. What answers the question
  * is **when the previous run was last demonstrably alive**, and that already
  * exists: `JobLease.renewedAt` is rewritten every 10 seconds by whichever
- * process holds each job, and four of the registered jobs — the matching
- * engine, settlement, the performance sweep and telemetry retention — register
- * unconditionally, so the heartbeat survives every trading flag being off.
- * `LeaderElectionService` reads it once at boot, before it registers anything,
- * because its own upsert sets `renewedAt = NOW()` on takeover and would
- * destroy the very value being read.
+ * process holds a job. This service registers `RUNTIME_HEARTBEAT_JOB`
+ * unconditionally for exactly that purpose, so the heartbeat survives every
+ * trading flag being off — a liveness check gated on a trading flag cannot
+ * tell you why trading is not happening.
+ *
+ * It is ONE DEDICATED ROW and not a maximum across the table, because the API
+ * is not the only writer: `services/sentinel-py/app/core/lease.py` is a port
+ * of the same mechanism running in a separate Python process. A maximum would
+ * read sentinel-py's heartbeat whenever it outlived the API, so an API that
+ * had been down for days would report an off-interval of seconds — worse than
+ * reporting nothing.
+ *
+ * `LeaderElectionService` reads that row once at boot, before it registers
+ * anything, because its own upsert sets `renewedAt = NOW()` on takeover and
+ * would destroy the very value being read.
  *
  * Each run therefore records, at boot, when the *previous* run was last alive.
  * That makes the trail self-contained in `AuditEvent`: the lease row is read
@@ -196,7 +205,13 @@ export function buildRuns(
     const previous = runs[i - 1];
     if (previous == null) continue;
     if (previous.ending.kind === 'no-stop-recorded') {
-      previous.ending.lastSeenAt = asDate(starts[i]!.meta.previousRunLastSeenAt);
+      const reported = asDate(starts[i]!.meta.previousRunLastSeenAt);
+      // A last-seen instant BEFORE the run even started is evidence about
+      // some other run — a stale heartbeat row, or a reading taken while a
+      // different process held the lease. Discarding it keeps the ending
+      // honestly unknown instead of claiming a run died before it began.
+      previous.ending.lastSeenAt =
+        reported != null && reported.getTime() >= previous.startedAt.getTime() ? reported : null;
     }
     const end = endOf(previous);
     if (end != null) {

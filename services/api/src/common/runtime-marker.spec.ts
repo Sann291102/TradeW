@@ -21,7 +21,7 @@ import {
 import { isDeploymentEvent, isSecurityEvent } from '../graph/graph.projection';
 import { RuntimeMarkerService } from './runtime-marker.service';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { LeaderElectionService } from './leader-election';
+import { LeaderElectionService, RUNTIME_HEARTBEAT_JOB } from './leader-election';
 
 const T = (iso: string) => new Date(iso);
 
@@ -112,6 +112,23 @@ describe('buildRuns', () => {
   it('leaves last-seen null when the next run could not read the heartbeat', () => {
     const runs = buildRuns(
       [start('2026-12-01T09:00:00Z', 'A'), start('2026-12-02T09:00:00Z', 'B')],
+      null,
+    );
+    expect(runs.find((r) => r.bootId === 'A')!.ending).toEqual({
+      kind: 'no-stop-recorded',
+      lastSeenAt: null,
+    });
+  });
+
+  it('discards a last-seen instant from before the run even started', () => {
+    // Evidence about some OTHER run — a stale heartbeat row, or a reading
+    // taken while a different process held the lease. Claiming a run died
+    // before it began would be worse than admitting the ending is unknown.
+    const runs = buildRuns(
+      [
+        start('2026-12-02T09:00:00Z', 'A'),
+        start('2026-12-02T10:00:00Z', 'B', { previousRunLastSeenAt: '2026-12-01T08:00:00Z' }),
+      ],
       null,
     );
     expect(runs.find((r) => r.bootId === 'A')!.ending).toEqual({
@@ -255,6 +272,111 @@ describe('classifyGap — is this silence a fault?', () => {
     const read = classifyGap(T('2026-12-01T09:00:00Z'), T('2026-12-01T12:00:00Z'), runs, NOW);
     expect(read.coveredMs).toBe(3 * 3_600_000);
     expect(read.coveredMs).toBeLessThanOrEqual(read.windowMs);
+  });
+});
+
+describe('the heartbeat read that the whole mechanism rests on', () => {
+  /**
+   * Records every statement this service issues, in order, so the ONE
+   * ordering property the design depends on can be asserted rather than
+   * reasoned about.
+   */
+  function leaderHarness(existing: Array<{ renewedAt: Date | null }> = []) {
+    const sql: string[] = [];
+    /**
+     * The read is made DELIBERATELY SLOW and every step is logged, because
+     * the property under test is completion order, not issue order. A
+     * snapshot that is issued first but never awaited still issues first —
+     * so an assertion about issue order passes on the broken code, which was
+     * the first version of this test.
+     */
+    const steps: string[] = [];
+    const prisma = {
+      $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+        const text = Array.from(strings).join('?');
+        sql.push(text);
+        if (/SELECT/i.test(text)) {
+          steps.push('read-issued');
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          steps.push('read-resolved');
+          return existing;
+        }
+        steps.push('write-issued');
+        return [{ expiresAt: new Date(Date.now() + 30_000) }];
+      }),
+      $executeRaw: vi.fn(async () => 0),
+    } as unknown as PrismaService;
+    const service = new LeaderElectionService(prisma);
+    Object.defineProperty(service, 'logger', {
+      value: { log: () => {}, warn: () => {}, error: () => {} },
+      configurable: true,
+    });
+    return { service, sql, steps };
+  }
+
+  it('has FINISHED reading the heartbeat before it issues the first write', async () => {
+    // The load-bearing order, and the whole mechanism rests on it:
+    // `acquireOrRenew` sets `renewedAt = NOW()` on takeover, so a write that
+    // reached the database first would destroy the previous run's last-seen
+    // instant and every gap would then read as zero.
+    //
+    // Asserted on COMPLETION order. The first version of this test compared
+    // issue order and passed even with the snapshot un-awaited, which is
+    // exactly the regression it is here to catch.
+    const h = leaderHarness([{ renewedAt: new Date('2026-12-03T15:31:40Z') }]);
+    await h.service.onModuleInit();
+    await Promise.resolve();
+    try {
+      expect(h.steps.indexOf('read-resolved')).toBeGreaterThanOrEqual(0);
+      expect(h.steps.indexOf('write-issued')).toBeGreaterThanOrEqual(0);
+      expect(h.steps.indexOf('read-resolved')).toBeLessThan(h.steps.indexOf('write-issued'));
+      // And the value actually reached the service.
+      expect(h.service.previousRunLastSeenAt()?.toISOString()).toBe('2026-12-03T15:31:40.000Z');
+    } finally {
+      await h.service.onModuleDestroy();
+    }
+  });
+
+  it('reads one dedicated row, not a maximum over the table', async () => {
+    // `services/sentinel-py/app/core/lease.py` writes this table from another
+    // process. A MAX would read ITS heartbeat whenever it outlived the API,
+    // so an API down for days would report an off-interval of seconds.
+    const h = leaderHarness();
+    await h.service.onModuleInit();
+    try {
+      const select = h.sql.find((q) => /SELECT/i.test(q))!;
+      expect(select).toMatch(/WHERE "name" =/);
+      expect(select).not.toMatch(/MAX/i);
+    } finally {
+      await h.service.onModuleDestroy();
+    }
+  });
+
+  it('registers the heartbeat job, so there is something to read next time', async () => {
+    const h = leaderHarness();
+    await h.service.onModuleInit();
+    await Promise.resolve();
+    try {
+      expect(h.sql.some((q) => /INSERT/i.test(q))).toBe(true);
+      expect(RUNTIME_HEARTBEAT_JOB).toBe('api-runtime-heartbeat');
+    } finally {
+      await h.service.onModuleDestroy();
+    }
+  });
+
+  it('reports unknown rather than failing to boot when the read throws', async () => {
+    const prisma = {
+      $queryRaw: vi.fn(async () => { throw new Error('database is gone'); }),
+      $executeRaw: vi.fn(async () => 0),
+    } as unknown as PrismaService;
+    const service = new LeaderElectionService(prisma);
+    Object.defineProperty(service, 'logger', {
+      value: { log: () => {}, warn: () => {}, error: () => {} },
+      configurable: true,
+    });
+    await expect(service.onModuleInit()).resolves.toBeUndefined();
+    expect(service.previousRunLastSeenAt()).toBeNull();
+    await service.onModuleDestroy();
   });
 });
 

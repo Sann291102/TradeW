@@ -65,6 +65,24 @@ const ACQUIRE_INTERVAL_MS = RENEW_INTERVAL_MS;
 
 export type JobName = string;
 
+/**
+ * This service's own liveness heartbeat, read at boot to answer "when was the
+ * previous run last alive?".
+ *
+ * A DEDICATED name rather than `MAX("renewedAt")` across the table, because
+ * the API is not the only writer: `services/sentinel-py/app/core/lease.py` is
+ * a port of this file running in a separate Python process, and it holds
+ * `sentinel-py-watch-sweep`. A maximum over every row would therefore read
+ * sentinel-py's heartbeat whenever it outlived the API — and an API that had
+ * been down for three days would report an off-interval of seconds, which is
+ * worse than reporting nothing.
+ *
+ * With one row that only this service writes, the answer is unambiguous. It
+ * reads "the API service was last alive at", and on the very first boot after
+ * this ships there is no row, so the answer is honestly unknown.
+ */
+export const RUNTIME_HEARTBEAT_JOB = 'api-runtime-heartbeat';
+
 @Injectable()
 export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LeaderElectionService.name);
@@ -127,6 +145,9 @@ export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     // BEFORE the first tick, for the reason given on `previousRunLastSeen`.
     await this.snapshotPreviousRun();
+    // Only AFTER the read, because the tick this registration feeds is what
+    // overwrites the value just read.
+    this.register(RUNTIME_HEARTBEAT_JOB);
     this.timer = setInterval(() => void this.tick(), Math.min(RENEW_INTERVAL_MS, ACQUIRE_INTERVAL_MS));
     // Election must never be the reason the process refuses to exit.
     this.timer.unref?.();
@@ -163,13 +184,15 @@ export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * The last instant the previous run of this stack renewed any lease.
+   * The last instant the previous run of THIS service was alive.
    *
-   * Four of the registered jobs — the matching engine, settlement, the
-   * performance sweep and telemetry retention — register unconditionally, so
-   * this heartbeat keeps ticking with every trading flag turned off. That is
-   * what makes it usable as a liveness signal: a check that only runs when
-   * trading is enabled cannot tell you why trading is not happening.
+   * Measured from `RUNTIME_HEARTBEAT_JOB`, which this service registers
+   * unconditionally — so it keeps ticking with every trading flag turned off.
+   * That is what makes it usable: a liveness check gated on a trading flag
+   * cannot tell you why trading is not happening.
+   *
+   * With more than one replica this reads "the service was alive", since only
+   * the leader renews. On a single instance the two are the same thing.
    */
   previousRunLastSeenAt(): Date | null {
     return this.previousRunLastSeen;
@@ -192,7 +215,7 @@ export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
   private async snapshotPreviousRun(): Promise<void> {
     try {
       const rows = await this.prisma.$queryRaw<Array<{ renewedAt: Date | null }>>`
-        SELECT MAX("renewedAt") AS "renewedAt" FROM "JobLease"
+        SELECT "renewedAt" FROM "JobLease" WHERE "name" = ${RUNTIME_HEARTBEAT_JOB}
       `;
       const seen = rows[0]?.renewedAt ?? null;
       this.previousRunLastSeen = seen instanceof Date && !Number.isNaN(seen.getTime()) ? seen : null;
