@@ -72,6 +72,13 @@ export default function AdminAiPage() {
           <select value={system} onChange={(e) => setSystem(e.target.value)}
             className="rounded-md border border-white/10 bg-black/40 px-2 py-1 text-[11.5px] outline-none focus:border-teal">
             <option value="sentinel">Sentinel</option>
+            {/*
+              The parallel brain. Listed because it is the only system here
+              whose agents actually place orders — and until its loops wrote
+              AgentActivity, both of its tables were empty and this orbit had
+              nothing to draw for them.
+            */}
+            <option value="autonomous">Autonomous Brain</option>
             <option value="tradew-ai">TradeW AI</option>
           </select>
           <WindowPicker hours={hours} onChange={setHours} />

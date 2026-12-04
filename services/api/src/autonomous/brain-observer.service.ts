@@ -57,19 +57,49 @@
 
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { tradableSpec, TRADABLE_SPECS } from '@tradew/market-data';
+// The in-process telemetry bus, and nothing else from ai-core: no model, no
+// provider, no prompt. See `observeTick`.
+import { emitAgentActivity, runAgentRun } from '@tradew/ai-core';
 import { LeaderElectionService } from '../common/leader-election';
 import { BrainJournalService } from './brain-journal.service';
 import { OutcomeResolverService } from './outcome-resolver.service';
 import { SentinelBenchmarkService } from './sentinel-benchmark.service';
-import { AutonomousExecutionService } from './autonomous-execution.service';
+import { AutonomousExecutionService, AUTONOMOUS_AGENT } from './autonomous-execution.service';
 import { AutonomousPositionManagerService } from './autonomous-position-manager.service';
 import { autonomousExecutionEnabled } from './setup-scanner.service';
 import { SetupScannerService } from './setup-scanner.service';
 
+/**
+ * The `system` every row from this loop carries.
+ *
+ * `AgentRun.system` is what the console groups the orbit by, and the chat
+ * orchestrator writes `'sentinel'`. The brain is a SECOND system running
+ * beside it on the same market — the whole point of the parallel-brain design
+ * — so mixing the two under one name would draw one orbit out of two
+ * independent sets of agents and make neither readable.
+ */
+const AUTONOMOUS_SYSTEM = 'autonomous';
+
+/**
+ * The agent names this loop reports under.
+ *
+ * Each is a real, separable unit of work with a service behind it, not a label
+ * invented to fill a node: the position manager advances money already
+ * committed, the scanner looks for setups, and `AUTONOMOUS_AGENT` is the
+ * identity that actually places the order and is stamped on
+ * `Order.placedByAgent`. That last one matters — it is the same string the
+ * orders table attributes a trade to, so the orbit and the blotter name the
+ * same actor.
+ */
+const POSITION_AGENT = 'autonomous-position-manager';
+const SCANNER_AGENT = 'autonomous-setup-scanner';
+
 const OBSERVE_JOB = 'autonomous-observe';
 const RESOLVE_JOB = 'autonomous-resolve';
 
-const OBSERVE_MS = 60_000;
+/** Exported so the console's recency window can be asserted against it.
+ *  See `RECENCY_SECONDS` in `admin.service.ts`. */
+export const OBSERVE_MS = 60_000;
 const RESOLVE_MS = 300_000;
 
 /** May the brain watch, decide and journal? Independent of execution. */
@@ -174,7 +204,29 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  /** One observation pass over every watched instrument. */
+  /**
+   * One observation pass over every watched instrument.
+   *
+   * ## Why this pass writes `AgentRun` / `AgentActivity`
+   *
+   * Both tables were purpose-built for the admin timeline and both were EMPTY,
+   * because their only writer was the request-driven chat orchestrator. So the
+   * orbit — the console's picture of which agents are alive and what they are
+   * doing — had nothing to draw for the only agents that actually trade. A
+   * screen whose whole job is "is it cooking?" was showing a system that had
+   * never run.
+   *
+   * The instrumentation is `runAgentRun` and `emitAgentActivity` from
+   * `@tradew/ai-core`. What is imported is the in-process TELEMETRY BUS and
+   * nothing else — no model, no provider, no prompt. No agent on this path
+   * uses an LLM and this does not change that; writing the lifecycle by hand
+   * instead would only duplicate the run's error path and duration accounting,
+   * which is the part that is easy to get wrong.
+   *
+   * Emission is deliberately total but cheap: the helpers swallow their own
+   * failures (`safely`), the sink buffers in memory and flushes on its own
+   * timer, and the buffers are capped. Observability cannot fail a trade.
+   */
   async observeTick(now: Date = new Date()): Promise<void> {
     // A pass still running when the next fires means a provider is slow;
     // stacking them would multiply the load on exactly the thing struggling.
@@ -183,67 +235,116 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
 
     this.observing = true;
     try {
-      // Open positions first. A stop that needs advancing matters more than a
-      // setup that has not happened yet, and a slow provider on the scan must
-      // never delay management of money already committed.
-      const managed = await this.positions.manageAll(now);
-      if (managed.trailed || managed.exited) {
-        this.logger.log(`managed ${managed.evaluated} position(s): ${managed.trailed} trailed, ${managed.exited} exited.`);
-      }
-
-      const symbols = observedSymbols();
-      const results = await this.scanner.scanAll(symbols, now);
-
-      let candidates = 0;
-      let accepted = 0;
-      let scanned = 0;
-
-      for (const result of results) {
-        const venue = tradableSpec(result.symbol)?.venue ?? 'UNKNOWN';
-        const write = await this.journal.record(result, venue, now);
-        // AFTER the decision is journalled, never before — a benchmark value
-        // that reached the brain before it decided would make this a filter on
-        // Sentinel rather than an independent brain.
-        if (write.scanId) {
-          await this.benchmark.attach(
-            write.scanId,
-            result.symbol,
-            now,
-            result.candidates.filter((c) => c.accepted).length,
-          );
+      // One run per PASS, not per symbol. The pass is the unit of work that
+      // either happened or did not; a run per symbol would multiply the rows
+      // by six and still not say whether the loop itself ticked.
+      //
+      // `symbol` is left unset for the same reason. `runAgentRun` closes the
+      // run on the throw path too, which is the row that matters most and the
+      // one a naive emit at the end of the happy path never writes.
+      await runAgentRun({ system: AUTONOMOUS_SYSTEM, trigger: 'observe' }, async () => {
+        // Open positions first. A stop that needs advancing matters more than a
+        // setup that has not happened yet, and a slow provider on the scan must
+        // never delay management of money already committed.
+        emitAgentActivity(POSITION_AGENT, 'thinking', { detail: 'advancing open positions' });
+        const managed = await this.positions.manageAll(now);
+        emitAgentActivity(POSITION_AGENT, 'done', {
+          detail:
+            `${managed.evaluated} open: ${managed.trailed} trailed, ${managed.exited} exited, ` +
+            `${managed.held} held, ${managed.errors} errored`,
+        });
+        if (managed.trailed || managed.exited) {
+          this.logger.log(`managed ${managed.evaluated} position(s): ${managed.trailed} trailed, ${managed.exited} exited.`);
         }
 
-        // Execution is attempted only for candidates that were both ACCEPTED
-        // and journalled — the persisted row's id is what makes the attempt
-        // idempotent, so an unjournalled decision is deliberately unexecutable.
-        if (autonomousExecutionEnabled()) {
-          for (const accepted of result.candidates.filter((c) => c.accepted)) {
-            const row = await this.journal.findCandidateId(accepted);
-            if (!row) continue;
-            const outcome = await this.execution.execute(row, accepted, now);
-            // Persist the gate trace BEFORE logging it. The log line was the
-            // only record of this until now, which is precisely why nobody
-            // could see why the brain was not trading.
-            if (outcome.refusal !== 'already-executed') {
-              await this.journal.recordExecutionOutcome(row, outcome, now);
-            }
-            if (outcome.executed) {
-              this.logger.log(`autonomous PAPER trade opened for ${accepted.symbol} (${accepted.setupId}).`);
-            } else if (outcome.refusal && outcome.refusal !== 'already-executed') {
-              this.logger.log(`execution refused for ${accepted.symbol}: [${outcome.refusal}] ${outcome.detail}`);
+        const symbols = observedSymbols();
+        emitAgentActivity(SCANNER_AGENT, 'thinking', { detail: `scanning ${symbols.join(', ')}` });
+        const results = await this.scanner.scanAll(symbols, now);
+
+        let candidates = 0;
+        let accepted = 0;
+        let scanned = 0;
+        let traded = 0;
+
+        for (const result of results) {
+          const venue = tradableSpec(result.symbol)?.venue ?? 'UNKNOWN';
+          const write = await this.journal.record(result, venue, now);
+          // AFTER the decision is journalled, never before — a benchmark value
+          // that reached the brain before it decided would make this a filter on
+          // Sentinel rather than an independent brain.
+          if (write.scanId) {
+            await this.benchmark.attach(
+              write.scanId,
+              result.symbol,
+              now,
+              result.candidates.filter((c) => c.accepted).length,
+            );
+          }
+
+          // Execution is attempted only for candidates that were both ACCEPTED
+          // and journalled — the persisted row's id is what makes the attempt
+          // idempotent, so an unjournalled decision is deliberately unexecutable.
+          if (autonomousExecutionEnabled()) {
+            // Named `candidate`, not `accepted`: the outer counter is called
+            // `accepted` too, and one of them silently shadowing the other in
+            // the body below is a mistake waiting to be made.
+            for (const candidate of result.candidates.filter((c) => c.accepted)) {
+              const row = await this.journal.findCandidateId(candidate);
+              if (!row) continue;
+              emitAgentActivity(AUTONOMOUS_AGENT, 'thinking', {
+                detail: `${candidate.symbol} ${candidate.setupId} — running the execution gates`,
+              });
+              const outcome = await this.execution.execute(row, candidate, now);
+              // Persist the gate trace BEFORE logging it. The log line was the
+              // only record of this until now, which is precisely why nobody
+              // could see why the brain was not trading.
+              if (outcome.refusal !== 'already-executed') {
+                await this.journal.recordExecutionOutcome(row, outcome, now);
+              }
+              if (outcome.executed) {
+                traded += 1;
+                // `sending` rather than `done`: an order LEFT the brain for the
+                // OMS, and the orbit draws that as a pulse along the connector.
+                // A refusal travels nowhere, so it is `idle`.
+                emitAgentActivity(AUTONOMOUS_AGENT, 'sending', {
+                  peer: 'order-service',
+                  detail: `PAPER entry placed for ${candidate.symbol} (${candidate.setupId})`,
+                });
+                this.logger.log(`autonomous PAPER trade opened for ${candidate.symbol} (${candidate.setupId}).`);
+              } else if (outcome.refusal && outcome.refusal !== 'already-executed') {
+                emitAgentActivity(AUTONOMOUS_AGENT, 'idle', {
+                  detail: `refused [${outcome.refusal}] ${candidate.symbol}`,
+                });
+                this.logger.log(`execution refused for ${candidate.symbol}: [${outcome.refusal}] ${outcome.detail}`);
+              }
             }
           }
+          if (result.status === 'scanned') scanned += 1;
+          candidates += result.candidates.length;
+          accepted += result.candidates.filter((c) => c.accepted).length;
         }
-        if (result.status === 'scanned') scanned += 1;
-        candidates += result.candidates.length;
-        accepted += result.candidates.filter((c) => c.accepted).length;
-      }
 
-      this.lastObserveAt = now;
-      this.lastObserve = { symbols: symbols.length, scanned, candidates, accepted };
-      if (accepted > 0) {
-        this.logger.log(`brain accepted ${accepted} candidate(s) across ${scanned} scanned market(s) — journalled, not traded.`);
-      }
+        emitAgentActivity(SCANNER_AGENT, 'done', {
+          detail: `${scanned}/${symbols.length} scanned, ${candidates} candidate(s), ${accepted} accepted`,
+        });
+
+        this.lastObserveAt = now;
+        this.lastObserve = { symbols: symbols.length, scanned, candidates, accepted };
+        if (accepted > 0) {
+          this.logger.log(`brain accepted ${accepted} candidate(s) across ${scanned} scanned market(s) — journalled, not traded.`);
+        }
+
+        // `surfaced` means "this run produced its output". For the chat
+        // orchestrator that is user-facing copy; for the brain it is a TRADE.
+        // Reading it as "accepted a candidate" would be the wrong question —
+        // the whole point of this work is that accepting and trading are two
+        // different things and the gap between them is where the fault was.
+        //
+        // No `confidence`. The brain decides by rule confirmation and carries
+        // no confidence score, and putting a number here would mean inventing
+        // one.
+        return { surfaced: traded > 0 };
+      });
     } catch (err) {
       this.logger.error(`observe tick failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {

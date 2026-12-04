@@ -20,6 +20,8 @@
     "verify:agent-lab": "ts-node --transpile-only -P tsconfig.json scripts/verify-agent-lab.ts",
     "verify:backtest": "ts-node --transpile-only -P tsconfig.json scripts/verify-backtest.ts",
     "verify:admin-routes": "ts-node --transpile-only -P tsconfig.json scripts/verify-admin-routes.ts",
+    "//verify:di-graph": "Can the API build its own Nest provider graph? tsc does not check injection and every spec builds its subject by hand, so an unregistered provider or an unexported one passes both and fails at boot. Needs no database: resolution happens before any lifecycle hook.",
+    "verify:di-graph": "ts-node --transpile-only -P tsconfig.json scripts/verify-di-graph.ts",
     "agents:risk-bounds": "ts-node --transpile-only -P tsconfig.json scripts/set-agent-risk-bounds.ts",
     "verify:execution-path": "ts-node --transpile-only -P tsconfig.json scripts/verify-execution-path.ts",
     "//verify:autonomous-scan": "Proves India, BTC and Gold all reach the SAME decision layer through their own data source, against live data, with no Sentinel constructed. Reads only; the engine flag is set for that process alone and nothing is written to .env.",
