@@ -41,12 +41,45 @@ import { isVenueOpen, tradableSpec, venueMinutesToClose } from '@tradew/market-d
 import { PrismaService } from '../prisma/prisma.service';
 import { OrderService } from '../sim/order.service';
 import { MarketPriceService } from '../sim/market-price.service';
+import { istParts } from '../paper-execution/execution-identity';
 import { AUTONOMOUS_AGENT } from './autonomous-execution.service';
 
 /** Minutes before the venue close at which an open position is squared off. */
 export const SQUARE_OFF_MINUTES_BEFORE_CLOSE = 20;
 
-export type AutonomousExitReason = 'STOP' | 'TARGET' | 'TRAIL' | 'SQUARE_OFF' | 'MARKET_UNAVAILABLE';
+export type AutonomousExitReason =
+  | 'STOP'
+  | 'TARGET'
+  | 'TRAIL'
+  | 'SQUARE_OFF'
+  | 'MARKET_UNAVAILABLE'
+  // The contract reached its expiry with this row still OPEN. Not an exit the
+  // brain decided — it is the reconciliation of a row against a position the
+  // platform's own square-off sweep had already settled. See
+  // `closeExpiredContract`.
+  | 'EXPIRY';
+
+/**
+ * Has this contract outlived its expiry?
+ *
+ * ## Why the comparison is between DATES and not instants
+ *
+ * `AutonomousTrade.expiry` is written from the contract's expiry date as UTC
+ * midnight (`market-price.service.ts`), while a session close is an IST
+ * wall-clock time. Comparing the two as instants invites exactly the error
+ * `SquareOffService` warns about — reading the stored timestamp a day out and
+ * declaring a live contract dead on the morning of its real expiry.
+ *
+ * So this asks a question no timezone can distort: is the IST calendar day
+ * STRICTLY LATER than the expiry date? On expiry day itself the answer is no
+ * and the ordinary management path runs, which is correct — the contract still
+ * trades, and the venue square-off closes it. From the next day onward the
+ * contract definitively does not exist, whatever the hour.
+ */
+export function contractExpired(expiry: Date | null | undefined, now: Date): boolean {
+  if (expiry == null) return false;
+  return istParts(now).dayKey > expiry.toISOString().slice(0, 10);
+}
 
 export interface ManageSummary {
   evaluated: number;
@@ -102,6 +135,32 @@ export class AutonomousPositionManagerService {
     trade: Prisma.AutonomousTradeGetPayload<Record<string, never>>,
     now: Date,
   ): Promise<'held' | 'trailed' | 'exited'> {
+    // ---- Has this row outlived its contract? ------------------------------
+    //
+    // Checked FIRST, ahead of pricing, because pricing is exactly what fails:
+    // the exchange drops an expired chain, so `getPrice` throws, `manageOne`
+    // holds, and the row stays OPEN on every tick for the rest of time.
+    //
+    // ── WHY THAT IS NOW MUCH WORSE THAN A LEAKED SLOT ──────────────────────
+    //
+    // It used to cost one `maxOpenPositions` slot. Since the per-symbol
+    // concurrency guard, an OPEN row refuses every new candidate on its symbol
+    // (`symbol-already-open`), so one stranded row stops the brain trading
+    // that index AT ALL — permanently, and with no trade to show for it.
+    //
+    // ── HOW A ROW GETS STRANDED ────────────────────────────────────────────
+    //
+    // The brain squares off `SQUARE_OFF_MINUTES_BEFORE_CLOSE` (20) minutes
+    // before the venue close. `SquareOffService` sweeps the same account at
+    // 15:15 IST and on expiry — it filters by nothing but the position, so the
+    // brain's positions are in its scope too. So whenever the brain cannot
+    // price the contract at 15:10 and correctly holds, the platform sweep
+    // closes or cash-settles the position five minutes later and nothing
+    // writes that back here. The position is gone; the row is not.
+    if (contractExpired(trade.expiry, now)) {
+      return this.closeExpiredContract(trade, now);
+    }
+
     const spec = tradableSpec(trade.symbol);
     const venue = spec?.venue ?? 'NSE';
 
@@ -269,9 +328,6 @@ export class AutonomousPositionManagerService {
     now: Date,
     detail: string,
   ): Promise<void> {
-    const entry = Number(trade.actualFillPrice ?? trade.plannedEntry);
-    const initialRisk = Math.abs(entry - Number(trade.initialStop));
-
     // Belt and braces with the caller's guard. `close` computes realised P&L
     // from this number, so a non-positive one would write a fabricated loss
     // into the account. Refusing leaves the position OPEN and the next manage
@@ -287,7 +343,6 @@ export class AutonomousPositionManagerService {
 
     let exitPrice = ltp;
     let exitOrderId: string | null = null;
-    let realizedPnl: number | null = null;
     let charges: number | null = null;
     // What we actually SELL, which is not always what we recorded buying. The
     // reconciliation below can lower it; the P&L is computed from this.
@@ -395,9 +450,36 @@ export class AutonomousPositionManagerService {
       );
     }
 
-    const qty = exitQty;
+    await this.finalizeClose(trade, { exitPrice, exitQty, charges, exitOrderId, reason, now, detail });
+  }
+
+  /**
+   * Write the realised result, from numbers that were MEASURED.
+   *
+   * Extracted so there is exactly one place that computes realised P&L. Both
+   * callers — the ordinary exit and the expiry reconciliation — arrive here
+   * with a real fill price and a real quantity, and neither may compute the
+   * money a second way. Two copies of this arithmetic is two things that can
+   * disagree about what an account is worth.
+   */
+  private async finalizeClose(
+    trade: Prisma.AutonomousTradeGetPayload<Record<string, never>>,
+    opts: {
+      exitPrice: number;
+      exitQty: number;
+      charges: number | null;
+      exitOrderId: string | null;
+      reason: AutonomousExitReason;
+      now: Date;
+      detail: string;
+    },
+  ): Promise<void> {
+    const { exitPrice, exitQty, charges, exitOrderId, reason, now, detail } = opts;
+    const entry = Number(trade.actualFillPrice ?? trade.plannedEntry);
+    const initialRisk = Math.abs(entry - Number(trade.initialStop));
+
     const move = trade.direction === 'long' ? exitPrice - entry : entry - exitPrice;
-    realizedPnl = Math.round(move * qty * 100) / 100 - (charges ?? 0);
+    const realizedPnl = Math.round(move * exitQty * 100) / 100 - (charges ?? 0);
     // Measured from the ACTUAL fill, never the planned entry — that gap is the
     // slippage, and folding it away would flatter every result.
     const realizedR = initialRisk > 0 ? Math.round((move / initialRisk) * 1000) / 1000 : null;
@@ -426,6 +508,141 @@ export class AutonomousPositionManagerService {
     this.logger.log(
       `PAPER EXIT ${trade.tradedSymbol} @ ${exitPrice} (${reason}) — ${realizedR ?? '—'}R, P&L ${realizedPnl}. ${detail}`,
     );
+  }
+
+  /**
+   * Reconcile a row whose contract has expired against what the OMS actually
+   * did with the position.
+   *
+   * ## This is NOT an exit decision, and it invents nothing
+   *
+   * By the time this runs the contract does not exist: the exchange has
+   * dropped the chain and cash-settled the option. There is no price to
+   * decide with and no order to place. The only honest question is what
+   * ALREADY happened to the position, and the OMS has the answer — either
+   * `SquareOffService` cash-settled it at real intrinsic value through
+   * `OrderService.settleExpiredPosition`, or it was squared off at 15:15, or
+   * the owner closed it by hand. All three leave a FILLED closing order with
+   * a real average fill price, and that is the number used here.
+   *
+   * Nothing is derived from a quote, a model or a guess. Where no closing
+   * order can be found, the figures are written NULL rather than invented —
+   * the same choice the already-flat path makes.
+   *
+   * ## When it refuses to close the row
+   *
+   * If the account still HOLDS the contract, the row is left OPEN. That looks
+   * like the wrong answer, because an OPEN row is what blocks the symbol, but
+   * it is the right one: a position that genuinely exists should block another
+   * on the same symbol, and closing the row would strand the position and the
+   * margin it blocks with nothing left pointing at them. The operator is told
+   * instead — loudly, and naming the sweep that is supposed to have settled it.
+   *
+   * Returns `'exited'` when the row was reconciled, `'held'` when it was not.
+   */
+  private async closeExpiredContract(
+    trade: Prisma.AutonomousTradeGetPayload<Record<string, never>>,
+    now: Date,
+  ): Promise<'held' | 'exited'> {
+    const expiredOn = trade.expiry?.toISOString().slice(0, 10) ?? 'an unknown date';
+    const detail = `Contract expired on ${expiredOn}; reconciled from the order book.`;
+
+    // The LOCAL instrument row, never `resolveInstrument` — that reaches the
+    // live bridge, and the bridge is precisely what no longer lists this
+    // contract. The row exists because the entry created it, and it carries
+    // the UPPERCASED symbol (`MarketPriceService.resolveInstrument`), which
+    // Prisma compares case-sensitively.
+    const instrument = await this.prisma.instrument.findUnique({
+      where: { symbol: trade.tradedSymbol.toUpperCase() },
+      select: { id: true },
+    });
+    const profile = await this.prisma.executionProfile.findFirst({
+      where: { agent: AUTONOMOUS_AGENT, symbol: trade.symbol },
+      select: { accountUserId: true, productType: true },
+    });
+
+    if (instrument == null || profile == null) {
+      // No instrument row means no position can exist against it, so there is
+      // nothing stranded — but there is also nothing to read a price from.
+      this.logger.error(
+        `${trade.tradedSymbol}: contract expired on ${expiredOn} and this row was still OPEN, but ` +
+          `${instrument == null ? 'no instrument row' : 'no execution profile'} could be found to ` +
+          'reconcile it against. Closing with an unknown price and P&L rather than leaving it to ' +
+          'block every new trade on ' + trade.symbol + ' forever.',
+      );
+      await this.recordUnknownExit(trade, 'EXPIRY', now);
+      return 'exited';
+    }
+
+    const held = await this.prisma.position.findUnique({
+      where: {
+        userId_instrumentId_productType: {
+          userId: profile.accountUserId,
+          instrumentId: instrument.id,
+          productType: profile.productType,
+        },
+      },
+      select: { quantity: true },
+    });
+
+    if ((held?.quantity ?? 0) !== 0) {
+      this.logger.error(
+        `${trade.tradedSymbol}: contract expired on ${expiredOn} but the account still holds ` +
+          `${held?.quantity}. SquareOffService should have cash-settled this at intrinsic value; it ` +
+          'has not. Leaving the row OPEN deliberately — a position that exists must keep blocking ' +
+          `new trades on ${trade.symbol}, and closing the row would strand the position and its ` +
+          'margin. This needs an operator.',
+      );
+      return 'held';
+    }
+
+    // The real closing fill. A long is closed by a SELL, a short by a BUY —
+    // the same relation `close()` relies on. Newest first, and never earlier
+    // than this trade's own entry, so a previous round-trip on the same
+    // contract cannot be mistaken for this one's exit.
+    const closing = await this.prisma.order.findFirst({
+      where: {
+        userId: profile.accountUserId,
+        instrumentId: instrument.id,
+        status: 'FILLED',
+        side: trade.direction === 'long' ? 'SELL' : 'BUY',
+        ...(trade.entryAt ? { placedAt: { gte: trade.entryAt } } : {}),
+      },
+      orderBy: { placedAt: 'desc' },
+      select: { id: true, avgFillPrice: true, charges: true, filledQuantity: true },
+    });
+
+    const filled = closing?.avgFillPrice == null ? null : Number(closing.avgFillPrice);
+    // A zero is the OMS saying it could not price the fill, not a settlement at
+    // nothing. Taking it would book the whole premium as a loss — the defect
+    // this file already guards twice, arriving by a third route. An intrinsic
+    // settlement of a worthless option is a real zero, but it is recorded as
+    // `avgFillPrice: 0` indistinguishably from the absent case, so it is
+    // treated as unknown rather than guessed at.
+    if (closing == null || filled == null || !Number.isFinite(filled) || filled <= 0) {
+      this.logger.error(
+        `${trade.tradedSymbol}: contract expired on ${expiredOn}, the account is flat, and no ` +
+          `closing fill with a usable price was found (${closing == null ? 'no FILLED closing order' : `fill price ${closing.avgFillPrice}`}). ` +
+          'Closing with an unknown price and P&L — this row needs reconciliation against the order book.',
+      );
+      await this.recordUnknownExit(trade, 'EXPIRY', now);
+      return 'exited';
+    }
+
+    // What was SOLD, not what was recorded as bought. The settlement order
+    // closes whatever the account actually held, which the earlier naked-short
+    // guard may already have reduced.
+    const exitQty = closing.filledQuantity > 0 ? closing.filledQuantity : (trade.filledQuantity ?? trade.quantity);
+    await this.finalizeClose(trade, {
+      exitPrice: filled,
+      exitQty,
+      charges: closing.charges == null ? null : Number(closing.charges),
+      exitOrderId: closing.id,
+      reason: 'EXPIRY',
+      now,
+      detail,
+    });
+    return 'exited';
   }
 
   /**
