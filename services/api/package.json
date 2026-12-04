@@ -29,6 +29,7 @@
     "verify:autonomous-scan": "ts-node --transpile-only -P tsconfig.json scripts/verify-autonomous-scan.ts",
     "//brain:report": "Read-only view of the autonomous brain's learning dataset: coverage, why it refused, whether the predictions paid, whether the refusals were right, and the Sentinel benchmark. Proposes nothing and writes nothing.",
     "brain:report": "ts-node --transpile-only -P tsconfig.json scripts/brain-report.ts",
+    "trades:forensics": "ts-node --transpile-only -P tsconfig.json scripts/trade-failure-forensics.ts",
     "//verify:autonomous-trading": "End-to-end proof of the autonomous PAPER trading feature against the running app: coverage, armed accounts, the trailing contract on the brief's own example, the live decision pipeline, contract selection and the premium 1:3 gate against the live chain, sizing, the paper order lifecycle, and the learning dataset.",
     "verify:autonomous-trading": "ts-node --transpile-only -P tsconfig.json scripts/verify-autonomous-trading.ts",
     "//verify:trade-lifecycle": "Opens ONE real paper trade through the real gates and proves the whole lifecycle: order, fill, position, sizing, idempotency, management and the ratchet. The setup is arranged; no gate is bypassed.",

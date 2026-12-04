@@ -123,8 +123,36 @@ export type TradePopulation =
   | 'analysable'
   /** Closed, but nobody knows at what. Excluded and counted. */
   | 'exit-not-priced'
-  /** Open, pending, or never filled. Not an outcome yet. */
+  /**
+   * Open or pending. Not an outcome YET — it still might be one.
+   *
+   * Narrower than it used to be. This bucket also held rows that had
+   * terminally FAILED with no fill, described as "never filled … not an
+   * outcome yet", and that conflation is the bug `execution-failed` below
+   * fixes.
+   */
   | 'not-closed'
+  /**
+   * The order never happened: terminally FAILED with no fill recorded.
+   *
+   * SEPARATE FROM `not-closed`, and the distinction is the point. A pending
+   * trade may still become an outcome; a rejected order never will. Holding
+   * both in one bucket made "6 not yet closed" the only thing the cycle could
+   * say about a day on which the brain held zero open positions and six dead
+   * rows — a number an operator reads as "six trades running".
+   *
+   * It matters more than tidiness. On 2026-12-04 all six of the day's rows
+   * failed at `tx.order.create()` on a column the database did not have, and
+   * `gatherFacts` counts rows rather than fills, so those six spent the entire
+   * `maxOrdersPerDay` budget and 62 later candidates were refused. Nothing in
+   * the learning report could have said so.
+   *
+   * Excluded from the metrics exactly as before — an order that was never
+   * placed is not evidence about a setup, and counting it as a loss would
+   * teach the cycle to abandon a strategy because of a migration. The change
+   * is that it is now counted and named as what it is.
+   */
+  | 'execution-failed'
   /**
    * Not a long position, and the excursion helpers are long-only. Excluded
    * and counted rather than run through them with inverted signs.
@@ -165,7 +193,32 @@ function isMeasuredZeroExpiry(trade: AutonomousTradeRead): boolean {
   );
 }
 
+/**
+ * A row whose order never happened, as opposed to one still waiting.
+ *
+ * Deliberately requires BOTH a terminal failure status AND the absence of a
+ * fill. A row marked FAILED that nevertheless carries a fill is a row where
+ * money moved while the status says it did not: that is a bug, and sending it
+ * down this path would hide a real position behind an "execution failure"
+ * label. Such a row is left to the ordinary buckets, where an unpriced exit
+ * gets reported as one.
+ *
+ * `filledQuantity` AND `actualFillPrice` are both checked because either alone
+ * is satisfiable without a trade: the quantity column is written before the
+ * fill is known on some paths, and a price can be present with a zero
+ * quantity.
+ */
+function isExecutionFailure(trade: AutonomousTradeRead): boolean {
+  if (trade.positionStatus !== 'FAILED') return false;
+  const filled =
+    trade.filledQuantity != null && trade.filledQuantity > 0 && trade.actualFillPrice != null;
+  return !filled;
+}
+
 export function classifyAutonomousTrade(trade: AutonomousTradeRead): TradePopulation {
+  // Checked BEFORE the CLOSED gate, because a failed order is a terminal state
+  // and must not be reported as "not yet closed".
+  if (isExecutionFailure(trade)) return 'execution-failed';
   if (trade.positionStatus !== 'CLOSED') return 'not-closed';
   // The excursion helpers assume a long position. Every option trade is long
   // (a bearish read is a long PUT), so in practice this should never fire —
@@ -268,6 +321,8 @@ export interface AutonomousJournal {
   exitNotPriced: number;
   notClosed: number;
   notLong: number;
+  /** Orders that never happened. Counted so the report can say so. */
+  executionFailed: number;
   /**
    * One line for the cycle's report when anything was left out. Empty when
    * every row was analysable, so a clean session says nothing.
@@ -276,7 +331,7 @@ export interface AutonomousJournal {
 }
 
 /**
- * Split the brain's trades into the three populations and map the usable ones.
+ * Split the brain's trades by population and map the usable ones.
  *
  * Rows are sorted by `entryAt` because `splitHoldout` takes the chronology
  * from the array order — an out-of-sample holdout built from an unordered
@@ -287,12 +342,17 @@ export function buildAutonomousJournal(trades: readonly AutonomousTradeRead[]): 
   let exitNotPriced = 0;
   let notClosed = 0;
   let notLong = 0;
+  let executionFailed = 0;
 
+  // Every population is matched by name, with no `else` fallback: a new member
+  // of `TradePopulation` must then be handled here deliberately rather than
+  // silently joining whichever bucket the `else` happened to be.
   for (const trade of trades) {
     const population = classifyAutonomousTrade(trade);
     if (population === 'analysable') analysable.push(trade);
     else if (population === 'exit-not-priced') exitNotPriced += 1;
     else if (population === 'not-long') notLong += 1;
+    else if (population === 'execution-failed') executionFailed += 1;
     else notClosed += 1;
   }
 
@@ -309,6 +369,15 @@ export function buildAutonomousJournal(trades: readonly AutonomousTradeRead[]): 
   if (notClosed > 0) {
     parts.push(`${notClosed} trade(s) not yet closed — no outcome to learn from, which is not the same as an unknown one.`);
   }
+  if (executionFailed > 0) {
+    parts.push(
+      `${executionFailed} order(s) EXCLUDED because they never reached the market — the OMS rejected them, ` +
+        'so there is no fill, no exit and nothing the market decided. An order that did not happen is not ' +
+        'evidence about the setup that proposed it, and counting it as a loss would train this cycle away ' +
+        'from a strategy that has never traded. Diagnose with scripts/trade-failure-forensics.ts; the cause ' +
+        'is recorded in the exitReason column, and it is an infrastructure fault, not a trading one.',
+    );
+  }
   if (notLong > 0) {
     parts.push(
       `${notLong} trade(s) EXCLUDED for not being long positions — the excursion helpers this reuses are ` +
@@ -323,6 +392,7 @@ export function buildAutonomousJournal(trades: readonly AutonomousTradeRead[]): 
     exitNotPriced,
     notClosed,
     notLong,
+    executionFailed,
     note: parts.join(' '),
   };
 }
