@@ -92,6 +92,23 @@ export const REJECT_CHECK_LABELS: Record<string, string> = {
   'risk-plan': 'Risk plan is sizeable',
   'allocation-ceiling': 'Capital allocation',
   'risk-budget': 'Risk budget',
+  // ---- The autonomous brain's own refusal codes (2026-12-04) ----
+  //
+  // `rejectCheckLabel` falls back to the raw id, which is readable, but these
+  // now appear in learning reports an operator reads, so they get real names.
+  // `already-executed` is deliberately absent: it is the idempotency guard
+  // working, not a refusal, and counting it would inflate every report.
+  'no-plan': 'No confirmed setup',
+  'stale-data': 'Live quote is current',
+  'market-closed': 'Market open (brain)',
+  'contract-unavailable': 'A tradable contract exists',
+  'instrument-unresolvable': 'Instrument resolvable',
+  'entry-missed': 'Entry still available',
+  'sizing-refused': 'Position sizeable',
+  'risk-gate-refused': 'Risk gate',
+  'symbol-already-open': 'No open position on this symbol',
+  'execution-disabled': 'Execution armed',
+  'no-profile': 'An armed profile exists',
   // ---- Give-back and concentration bounds (2026-09-07) ----
   'daily-drawdown': 'Daily drawdown limit',
   'portfolio-exposure': 'Portfolio exposure limit',

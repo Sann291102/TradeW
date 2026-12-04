@@ -11,6 +11,8 @@ import {
   type RejectionRecord,
 } from './learning-cycle';
 import { splitHoldout, validateCandidate } from './learning-validation';
+import { AUTONOMOUS_AGENT, classifyAgentOwnership } from './execution-ownership';
+import { buildAutonomousJournal, type AutonomousTradeRead } from './autonomous-journal';
 
 /**
  * The staged learning pipeline:
@@ -48,6 +50,136 @@ export class ExecutionLearningService {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
+   * Every completed trade for a profile, from WHICHEVER executor owns it.
+   *
+   * One loader, used by `runDailyCycle` and `validatePending` both. They used
+   * to query `executionJournal` separately, and `validatePending` still would:
+   * a brain candidate would then be validated against an empty table and sit
+   * PROPOSED for ever, which looks like caution and is actually blindness.
+   * Routing both through here means a source added once is read everywhere.
+   *
+   * Ownership comes from `execution-ownership.ts`, the module PR #64 made the
+   * single source of truth for "whose profile is this". Path A's profiles read
+   * `ExecutionJournal` and `ExecutionIntent`; the brain's read
+   * `AutonomousTrade` and `AutonomousCandidate`.
+   */
+  private async loadJournal(
+    profile: { id: string; agent: string; symbol: string },
+    window?: { from: Date; to: Date },
+  ): Promise<{ today: JournalRecord[]; history: JournalRecord[]; rejections: RejectionRecord[]; note: string }> {
+    const brain = classifyAgentOwnership(profile.agent).claimedBy === AUTONOMOUS_AGENT;
+    if (!brain) {
+      const [today, history, rejections] = await Promise.all([
+        window == null
+          ? Promise.resolve([])
+          : this.prisma.executionJournal.findMany({
+              where: { profileId: profile.id, entryAt: { gte: window.from, lt: window.to } },
+              orderBy: { entryAt: 'asc' },
+            }),
+        this.prisma.executionJournal.findMany({
+          where: { profileId: profile.id },
+          orderBy: { entryAt: 'asc' },
+        }),
+        window == null
+          ? Promise.resolve([])
+          : this.prisma.executionIntent.groupBy({
+              by: ['rejectCheckId'],
+              where: { profileId: profile.id, decidedAt: { gte: window.from, lt: window.to }, status: 'REJECTED' },
+              _count: { _all: true },
+            }),
+      ]);
+      return {
+        today: today.map(toRecord),
+        history: history.map(toRecord),
+        rejections: rejections.map((r) => ({
+          checkId: r.rejectCheckId,
+          label: rejectCheckLabel(r.rejectCheckId),
+          count: r._count._all,
+        })),
+        note: '',
+      };
+    }
+
+    // ---- Path B ----------------------------------------------------------
+    //
+    // Scoped by SYMBOL, because that is how the executor finds its profile:
+    // `{ agent: 'autonomous-brain', symbol: candidate.symbol, enabled: true }`.
+    // `AutonomousTrade` records no `profileId` (adding one needs a migration),
+    // so the symbol is the link, and `runDailyCycle` refuses to analyse a
+    // symbol that has more than one armed brain profile rather than guess.
+    const rows = await this.prisma.autonomousTrade.findMany({
+      where: { symbol: profile.symbol },
+      orderBy: { entryAt: 'asc' },
+      include: {
+        candidate: {
+          select: { setupId: true, setupName: true, setupVersion: true, regime: true, bias: true, quality: true },
+        },
+      },
+    });
+    const reads: AutonomousTradeRead[] = rows.map((t) => ({
+      id: t.id,
+      positionStatus: t.positionStatus,
+      plannedEntry: Number(t.plannedEntry),
+      initialStop: t.initialStop == null ? null : Number(t.initialStop),
+      initialTarget: t.initialTarget == null ? null : Number(t.initialTarget),
+      initialRisk: Number(t.initialRisk),
+      initialReward: t.initialReward == null ? null : Number(t.initialReward),
+      actualFillPrice: t.actualFillPrice == null ? null : Number(t.actualFillPrice),
+      filledQuantity: t.filledQuantity,
+      quantity: t.quantity,
+      exitPrice: t.exitPrice == null ? null : Number(t.exitPrice),
+      exitReason: t.exitReason,
+      realizedPnl: t.realizedPnl == null ? null : Number(t.realizedPnl),
+      realizedR: t.realizedR == null ? null : Number(t.realizedR),
+      mfePrice: t.mfePrice == null ? null : Number(t.mfePrice),
+      maePrice: t.maePrice == null ? null : Number(t.maePrice),
+      holdingSeconds: t.holdingSeconds,
+      entryAt: t.entryAt,
+      candidate: t.candidate,
+    }));
+
+    const journal = buildAutonomousJournal(reads);
+    // The day's slice is built by filtering the ROWS and classifying again,
+    // not by indexing into the mapped records — the two arrays have different
+    // lengths, because the excluded populations are dropped from one of them.
+    const todayJournal =
+      window == null
+        ? null
+        : buildAutonomousJournal(
+            reads.filter((r) => r.entryAt != null && r.entryAt >= window.from && r.entryAt < window.to),
+          );
+
+    const refusals =
+      window == null
+        ? []
+        : await this.prisma.autonomousCandidate.groupBy({
+            by: ['executionRefusal'],
+            where: {
+              symbol: profile.symbol,
+              executionCheckedAt: { gte: window.from, lt: window.to },
+              executionRefusal: { not: null },
+            },
+            _count: { _all: true },
+          });
+
+    return {
+      today: todayJournal?.records ?? [],
+      history: journal.records,
+      // `already-executed` is dropped: it is the idempotency guard re-seeing a
+      // candidate it has already acted on, not a refusal, and counting it
+      // would make every report look gated when nothing was.
+      rejections: refusals
+        .filter((r) => r.executionRefusal !== 'already-executed')
+        .map((r) => ({
+          checkId: r.executionRefusal,
+          label: rejectCheckLabel(r.executionRefusal),
+          count: r._count._all,
+        })),
+      note: journal.note,
+    };
+  }
+
+  /**
    * Run the end-of-session cycle for every profile that traded, or for one.
    *
    * Idempotent per (sessionDate, profileId): re-running replaces the cycle's
@@ -63,10 +195,35 @@ export class ExecutionLearningService {
     const profiles = await this.prisma.executionProfile.findMany({
       where: { ...(args.profileId ? { id: args.profileId } : {}) },
       select: {
-        id: true, name: true, agent: true, minConfidence: true,
+        id: true, name: true, agent: true, symbol: true, enabled: true, minConfidence: true,
         trailStepPoints: true, strategyIds: true,
       },
     });
+
+    /**
+     * How many ARMED brain profiles each symbol has.
+     *
+     * `ExecutionProfile` has no unique constraint on (agent, symbol), and the
+     * executor picks its profile with `findFirst({ enabled: true })` — which
+     * has no `orderBy`, so with two armed profiles on one symbol even the
+     * executor's own choice is not deterministic. The brain's trades carry no
+     * `profileId`, so they cannot be attributed to one of them.
+     *
+     * Analysing both would mean two cycles over the same trades and two
+     * identical proposals, and picking one would be a guess presented as a
+     * measurement. So such a symbol is skipped and said out loud.
+     */
+    const armedBrainProfilesBySymbol = new Map<string, number>();
+    for (const candidateProfile of await this.prisma.executionProfile.findMany({
+      where: { enabled: true },
+      select: { agent: true, symbol: true },
+    })) {
+      if (classifyAgentOwnership(candidateProfile.agent).claimedBy !== AUTONOMOUS_AGENT) continue;
+      armedBrainProfilesBySymbol.set(
+        candidateProfile.symbol,
+        (armedBrainProfilesBySymbol.get(candidateProfile.symbol) ?? 0) + 1,
+      );
+    }
 
     const cycles: { profileId: string; agent: string; trades: number; candidates: number; report: string }[] = [];
 
@@ -74,23 +231,23 @@ export class ExecutionLearningService {
       const dayStart = new Date(`${sessionDate}T00:00:00+05:30`);
       const dayEnd = new Date(dayStart.getTime() + 24 * 3_600_000);
 
-      const [todayRows, historyRows, rejections] = await Promise.all([
-        this.prisma.executionJournal.findMany({
-          where: { profileId: profile.id, entryAt: { gte: dayStart, lt: dayEnd } },
-          orderBy: { entryAt: 'asc' },
-        }),
-        // EVERY trade this profile has ever completed. Candidates come from
-        // here, never from the day — see `runLearningCycle`'s doc comment.
-        this.prisma.executionJournal.findMany({
-          where: { profileId: profile.id },
-          orderBy: { entryAt: 'asc' },
-        }),
-        this.prisma.executionIntent.groupBy({
-          by: ['rejectCheckId'],
-          where: { profileId: profile.id, decidedAt: { gte: dayStart, lt: dayEnd }, status: 'REJECTED' },
-          _count: { _all: true },
-        }),
-      ]);
+      const isBrain = classifyAgentOwnership(profile.agent).claimedBy === AUTONOMOUS_AGENT;
+      if (isBrain && (armedBrainProfilesBySymbol.get(profile.symbol) ?? 0) > 1) {
+        this.logger.error(
+          `learning cycle SKIPPED for ${profile.name} (${profile.symbol}): ${armedBrainProfilesBySymbol.get(profile.symbol)} ` +
+            `armed ${AUTONOMOUS_AGENT} profiles exist for this symbol, and AutonomousTrade records no profile, so its ` +
+            'trades cannot be attributed to one of them. Disable the duplicates and this resumes by itself.',
+        );
+        continue;
+      }
+
+      // EVERY trade this profile has ever completed goes into `history`;
+      // candidates come from there, never from the day alone — see
+      // `runLearningCycle`'s doc comment.
+      const journal = await this.loadJournal(profile, { from: dayStart, to: dayEnd });
+      const todayRows = journal.today;
+      const historyRows = journal.history;
+      const rejections = journal.rejections;
 
       // A profile that has never traded produces no cycle at all. Writing an
       // empty row every night for every profile would bury the sessions that
@@ -100,21 +257,22 @@ export class ExecutionLearningService {
       const result = runLearningCycle({
         sessionDate,
         agent: profile.agent,
-        today: todayRows.map(toRecord),
-        history: historyRows.map(toRecord),
-        rejections: rejections.map(
-          (r): RejectionRecord => ({
-            checkId: r.rejectCheckId,
-            label: rejectCheckLabel(r.rejectCheckId),
-            count: r._count._all,
-          }),
-        ),
+        today: todayRows,
+        history: historyRows,
+        rejections,
         current: {
           minConfidence: profile.minConfidence,
           trailStepPoints: Number(profile.trailStepPoints),
           strategyIds: profile.strategyIds,
         },
       });
+
+      // The excluded populations are named IN the report, not just counted in
+      // a log line. A reader who cannot see what was left out cannot judge
+      // what the metrics are worth.
+      const report = journal.note === '' ? result.report : `${result.report}
+
+EXCLUDED: ${journal.note}`;
 
       const cycle = await this.prisma.executionLearningCycle.upsert({
         where: { sessionDate_profileId: { sessionDate, profileId: profile.id } },
@@ -128,7 +286,7 @@ export class ExecutionLearningService {
           rejectedSetups: result.rejectedSetups,
           metrics: result.metrics as unknown as Prisma.InputJsonValue,
           observations: result.observations as unknown as Prisma.InputJsonValue,
-          report: result.report,
+          report,
         },
         update: {
           tradesAnalysed: result.tradesAnalysed,
@@ -137,7 +295,7 @@ export class ExecutionLearningService {
           rejectedSetups: result.rejectedSetups,
           metrics: result.metrics as unknown as Prisma.InputJsonValue,
           observations: result.observations as unknown as Prisma.InputJsonValue,
-          report: result.report,
+          report,
         },
         select: { id: true },
       });
@@ -152,6 +310,30 @@ export class ExecutionLearningService {
       // supported. It is re-proposed and re-validated on the new evidence.
       let created = 0;
       for (const candidate of result.candidates) {
+        /**
+         * A proposal whose promotion would change nothing is worse than no
+         * proposal: an operator promotes it believing they have tightened
+         * something, and nothing moves.
+         *
+         * `TRAIL_STEP_TIGHTEN` writes `ExecutionProfile.trailStepPoints`, and
+         * nothing in `src/autonomous` reads that column — the brain's
+         * position manager trails on its own rules and records only a step
+         * COUNT on the trade. So the kind is not offered for a brain profile.
+         *
+         * The other two are fine here: `CONFIDENCE_FLOOR_RAISE` writes
+         * `minConfidence`, which `evaluatePolicy`'s `confidence-floor` check
+         * applies to the brain's `candidate.quality` on every decision, and
+         * `STRATEGY_REGIME_DISABLE` is recorded rather than applied for
+         * either path.
+         */
+        if (isBrain && candidate.kind === IMPROVEMENT_KINDS.TRAIL_STEP_TIGHTEN) {
+          this.logger.log(
+            `learning cycle ${sessionDate} ${profile.name}: ${candidate.kind} not proposed — no code on the ` +
+              'autonomous path reads trailStepPoints, so promoting it would change nothing.',
+          );
+          continue;
+        }
+
         const existing = await this.prisma.executionImprovement.findFirst({
           where: {
             profileId: profile.id,
@@ -190,7 +372,7 @@ export class ExecutionLearningService {
         agent: profile.agent,
         trades: result.tradesAnalysed,
         candidates: created,
-        report: result.report,
+        report,
       });
     }
 
@@ -214,14 +396,38 @@ export class ExecutionLearningService {
     let inconclusive = 0;
 
     for (const candidate of pending) {
-      const history = await this.prisma.executionJournal.findMany({
-        where: { ...(candidate.profileId ? { profileId: candidate.profileId } : { agent: candidate.agent }) },
-        orderBy: { entryAt: 'asc' },
-      });
+      /**
+       * Through the SHARED loader, so a brain candidate is validated against
+       * the brain's own trades.
+       *
+       * This read used to go straight to `executionJournal`, which is Path A's
+       * and empty — so every autonomous candidate would have been validated
+       * against no history at all and left PROPOSED for ever. That looks like
+       * caution and is actually blindness: the pipeline would have proposed
+       * changes it could never assess.
+       */
+      const profile = candidate.profileId
+        ? await this.prisma.executionProfile.findUnique({
+            where: { id: candidate.profileId },
+            select: { id: true, agent: true, symbol: true },
+          })
+        : null;
 
-      // The query above orders by `entryAt`, so the array is already the
-      // chronology the split needs.
-      const { holdout } = splitHoldout(history.map(toRecord));
+      const history = profile
+        ? (await this.loadJournal(profile)).history
+        : // No profile named, so there is no symbol to scope Path B by. Fall
+          // back to the agent's Path A journal, as before.
+          (
+            await this.prisma.executionJournal.findMany({
+              where: { agent: candidate.agent },
+              orderBy: { entryAt: 'asc' },
+            })
+          ).map(toRecord);
+
+      // Both sources order by `entryAt`, so the array is already the
+      // chronology the split needs — an out-of-sample holdout taken from an
+      // unordered array is not out of sample.
+      const { holdout } = splitHoldout(history);
 
       const result = validateCandidate({
         kind: candidate.kind,

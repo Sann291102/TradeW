@@ -159,6 +159,8 @@ export default defineConfig({
       'src/sim/feed-health.spec.ts',
       // Phase 4.2 — telling "the stack was off" from "the stack was broken".
       'src/common/runtime-marker.spec.ts',
+      // Phase 6.5 — the learning cycle reading the brain's real trades.
+      'src/paper-execution/autonomous-journal.spec.ts',
       'src/sim/wallet-reset.spec.ts',
       // Position Management "Convert product type" merge math.
       'src/sim/position-convert.spec.ts',

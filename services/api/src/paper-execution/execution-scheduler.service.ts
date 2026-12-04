@@ -137,14 +137,33 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
   }
 
   onModuleInit(): void {
+    /**
+     * The learning cycle starts whether or not THIS loop is enabled.
+     *
+     * It used to sit behind the `PAPER_EXECUTION_ENABLED` gate below, which
+     * made it unreachable on the configuration that actually trades: the
+     * autonomous brain runs on `AUTONOMOUS_OBSERVER_ENABLED`, so with Path A
+     * off nothing ever ran a cycle over the brain's trades — and once
+     * `loadJournal` can read them, that gate would be the only thing stopping
+     * it.
+     *
+     * Safe to start unconditionally because the cycle only ever READS and
+     * PROPOSES. `promote()` is an operator act with no scheduled caller
+     * anywhere, so starting this timer cannot change how anything trades.
+     */
+    this.leader.register(LEARN_JOB);
+    this.learnTimer = setInterval(() => void this.learnTick(), 5 * 60_000);
+
     if (!this.enabled) {
-      this.logger.log('paper execution loop is disabled (PAPER_EXECUTION_ENABLED is not "true") — no timers started.');
+      this.logger.log(
+        'paper execution loop is disabled (PAPER_EXECUTION_ENABLED is not "true") — no execution timers ' +
+          'started. The read-only learning cycle still runs, because it analyses whichever executor traded.',
+      );
       return;
     }
     this.leader.register(EVALUATE_JOB);
     this.leader.register(RECONCILE_JOB);
     this.leader.register(MANAGE_JOB);
-    this.leader.register(LEARN_JOB);
 
     const evaluateMs = Number(process.env.PAPER_EXECUTION_INTERVAL_MS ?? 30_000);
     const reconcileMs = Number(process.env.PAPER_EXECUTION_RECONCILE_MS ?? 15_000);
@@ -152,12 +171,11 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
     this.evaluateTimer = setInterval(() => void this.evaluateTick(), evaluateMs);
     this.reconcileTimer = setInterval(() => void this.reconcileTick(), reconcileMs);
     this.manageTimer = setInterval(() => void this.manageTick(), manageMs);
-    // The learning cycle is checked every five minutes and RUNS once per
-    // trading day, after the close. A five-minute poll rather than a cron
-    // because the loop already owns a timer discipline and a second scheduling
-    // mechanism is a second thing to reason about; the once-per-day guard is
+    // The learning timer is started above, before the enable gate. It is
+    // checked every five minutes and RUNS once per trading day, after the
+    // close; a five-minute poll rather than a cron because the loop already
+    // owns a timer discipline, and the once-per-day guard is
     // `lastLearnedDate`, not the interval.
-    this.learnTimer = setInterval(() => void this.learnTick(), 5 * 60_000);
     this.startedAt = new Date();
     this.logger.log(
       `paper execution loop started — evaluate every ${evaluateMs}ms, manage every ${manageMs}ms, reconcile every ${reconcileMs}ms.`,
