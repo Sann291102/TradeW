@@ -102,6 +102,8 @@ describe('isAllowedAdminRoute — everything else is denied', () => {
       expect(isAllowedAdminRoute('GET', seg('/execution/rejections'))).toBe(true);
       // Path B's refusals. A separate route because there are two executors.
       expect(isAllowedAdminRoute('GET', seg('/execution/brain-refusals'))).toBe(true);
+      // Which of the three look-alike feed faults is in force.
+      expect(isAllowedAdminRoute('GET', seg('/execution/feed-health'))).toBe(true);
       expect(isAllowedAdminRoute('GET', seg('/execution/trace/some-intent-id'))).toBe(true);
       expect(isAllowedAdminRoute('GET', seg('/execution/trace-by-order/some-order-id'))).toBe(true);
     });
@@ -118,6 +120,7 @@ describe('isAllowedAdminRoute — everything else is denied', () => {
       expect(isAllowedAdminRoute('POST', seg('/execution/status'))).toBe(false);
       expect(isAllowedAdminRoute('POST', seg('/execution/rejections'))).toBe(false);
       expect(isAllowedAdminRoute('POST', seg('/execution/brain-refusals'))).toBe(false);
+      expect(isAllowedAdminRoute('POST', seg('/execution/feed-health'))).toBe(false);
       expect(isAllowedAdminRoute('GET', seg('/execution/profiles/abc/run'))).toBe(false);
       // `POST /execution/intents` stays denied: an intent is produced by a
       // Sentinel decision, never posted by an operator. (`POST

@@ -7,6 +7,7 @@ import { AdminService } from './admin.service';
 import { OperatorController } from './operator/operator.controller';
 import { OperatorService } from './operator/operator.service';
 import { AutonomousModule } from '../autonomous/autonomous.module';
+import { SimModule } from '../sim/sim.module';
 import { CognitionModule } from '../cognition/cognition.module';
 import { PaperExecutionModule } from '../paper-execution/paper-execution.module';
 
@@ -47,7 +48,11 @@ import { PaperExecutionModule } from '../paper-execution/paper-execution.module'
   // `AutonomousModule` joins them for the same reason: the console reads the
   // brain's decisions, the brain never reads the console. It exports
   // `BrainJournalService` already and has no controller of its own.
-  imports: [CognitionModule, PaperExecutionModule, AutonomousModule],
+  // `SimModule` for `FeedHealthService` alone: "is the market feed alive, and
+  // if not, why" is the question that sits underneath most of this console,
+  // and until now no API surface could tell a dead bridge from a dead broker
+  // socket from a silent one.
+  imports: [CognitionModule, PaperExecutionModule, AutonomousModule, SimModule],
   controllers: [AdminController, OperatorController, AdminEmailTemplatesController],
   providers: [AdminService, AdminGuard, AdminAccessGuard, OperatorService],
 })
