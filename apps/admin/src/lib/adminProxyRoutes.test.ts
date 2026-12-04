@@ -104,6 +104,9 @@ describe('isAllowedAdminRoute — everything else is denied', () => {
       expect(isAllowedAdminRoute('GET', seg('/execution/brain-refusals'))).toBe(true);
       // Which of the three look-alike feed faults is in force.
       expect(isAllowedAdminRoute('GET', seg('/execution/feed-health'))).toBe(true);
+      // Which runs happened, so a gap in activity reads as the stack being off
+      // rather than as an outage.
+      expect(isAllowedAdminRoute('GET', seg('/execution/runtime'))).toBe(true);
       expect(isAllowedAdminRoute('GET', seg('/execution/trace/some-intent-id'))).toBe(true);
       expect(isAllowedAdminRoute('GET', seg('/execution/trace-by-order/some-order-id'))).toBe(true);
     });
@@ -121,6 +124,9 @@ describe('isAllowedAdminRoute — everything else is denied', () => {
       expect(isAllowedAdminRoute('POST', seg('/execution/rejections'))).toBe(false);
       expect(isAllowedAdminRoute('POST', seg('/execution/brain-refusals'))).toBe(false);
       expect(isAllowedAdminRoute('POST', seg('/execution/feed-health'))).toBe(false);
+      // The runtime history is a record of what happened. Nothing on this
+      // console may write one — a fabricated run would explain away a real gap.
+      expect(isAllowedAdminRoute('POST', seg('/execution/runtime'))).toBe(false);
       expect(isAllowedAdminRoute('GET', seg('/execution/profiles/abc/run'))).toBe(false);
       // `POST /execution/intents` stays denied: an intent is produced by a
       // Sentinel decision, never posted by an operator. (`POST

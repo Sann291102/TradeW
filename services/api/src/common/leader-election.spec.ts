@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LeaderElectionService } from './leader-election';
+import { LeaderElectionService, RUNTIME_HEARTBEAT_JOB } from './leader-election';
 import type { PrismaService } from '../prisma/prisma.service';
 
 /**
@@ -105,7 +105,23 @@ describe('LeaderElectionService — acquiring and holding', () => {
     svc.register('settlement-sweep');
     svc.onModuleInit();
     await vi.advanceTimersByTimeAsync(0);
-    expect(svc.heldJobs().sort()).toEqual(['matching-engine', 'settlement-sweep']);
+    // `api-runtime-heartbeat` is registered by `onModuleInit` itself and is
+    // expected here: it is this service's own liveness row, which is what the
+    // runtime history reads to say when the previous run was last alive. It
+    // is deliberately unconditional, so it appears whatever else is armed.
+    expect(svc.heldJobs().sort()).toEqual([
+      RUNTIME_HEARTBEAT_JOB,
+      'matching-engine',
+      'settlement-sweep',
+    ].sort());
+  });
+
+  it('always holds its own liveness row, even with no other job registered', async () => {
+    // Nothing else registers it, and without it the runtime history has no
+    // heartbeat to read — every gap would then report as unknown forever.
+    svc.onModuleInit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(svc.heldJobs()).toEqual([RUNTIME_HEARTBEAT_JOB]);
   });
 });
 

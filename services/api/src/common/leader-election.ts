@@ -65,6 +65,24 @@ const ACQUIRE_INTERVAL_MS = RENEW_INTERVAL_MS;
 
 export type JobName = string;
 
+/**
+ * This service's own liveness heartbeat, read at boot to answer "when was the
+ * previous run last alive?".
+ *
+ * A DEDICATED name rather than `MAX("renewedAt")` across the table, because
+ * the API is not the only writer: `services/sentinel-py/app/core/lease.py` is
+ * a port of this file running in a separate Python process, and it holds
+ * `sentinel-py-watch-sweep`. A maximum over every row would therefore read
+ * sentinel-py's heartbeat whenever it outlived the API — and an API that had
+ * been down for three days would report an off-interval of seconds, which is
+ * worse than reporting nothing.
+ *
+ * With one row that only this service writes, the answer is unambiguous. It
+ * reads "the API service was last alive at", and on the very first boot after
+ * this ships there is no row, so the answer is honestly unknown.
+ */
+export const RUNTIME_HEARTBEAT_JOB = 'api-runtime-heartbeat';
+
 @Injectable()
 export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LeaderElectionService.name);
@@ -90,6 +108,28 @@ export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
 
+  /**
+   * When the PREVIOUS run of this stack was last demonstrably alive.
+   *
+   * Captured once, before this process registers anything, and read by
+   * `RuntimeMarkerService` to answer "was the stack off, or was it broken?".
+   *
+   * This lives here rather than in the service that needs it because of an
+   * ordering hazard that cannot be fixed from outside: `acquireOrRenew` sets
+   * `renewedAt = NOW()` on takeover, so the first tick DESTROYS the value
+   * being read. Any reader in another provider would race that write, with
+   * nothing but provider-instantiation order deciding the winner. Here the
+   * order is a statement sequence — snapshot, await, then tick — so it is a
+   * property of the code rather than of Nest's graph.
+   *
+   * Null when no row survived, which is the normal result of a CLEAN
+   * shutdown: `releaseAll` deletes the rows. That is not a gap, because a
+   * clean shutdown writes a stop marker instead, and the two paths cover each
+   * other exactly — a force kill leaves the heartbeat and no stop row, a
+   * clean exit leaves a stop row and no heartbeat.
+   */
+  private previousRunLastSeen: Date | null = null;
+
   constructor(private readonly prisma: PrismaService) {
     if (RENEW_INTERVAL_MS >= LEASE_TTL_MS) {
       // A renewal cadence at or above the TTL means the lease expires between
@@ -102,7 +142,12 @@ export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  onModuleInit(): void {
+  async onModuleInit(): Promise<void> {
+    // BEFORE the first tick, for the reason given on `previousRunLastSeen`.
+    await this.snapshotPreviousRun();
+    // Only AFTER the read, because the tick this registration feeds is what
+    // overwrites the value just read.
+    this.register(RUNTIME_HEARTBEAT_JOB);
     this.timer = setInterval(() => void this.tick(), Math.min(RENEW_INTERVAL_MS, ACQUIRE_INTERVAL_MS));
     // Election must never be the reason the process refuses to exit.
     this.timer.unref?.();
@@ -138,6 +183,21 @@ export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
     return deadline !== undefined && deadline > Date.now();
   }
 
+  /**
+   * The last instant the previous run of THIS service was alive.
+   *
+   * Measured from `RUNTIME_HEARTBEAT_JOB`, which this service registers
+   * unconditionally — so it keeps ticking with every trading flag turned off.
+   * That is what makes it usable: a liveness check gated on a trading flag
+   * cannot tell you why trading is not happening.
+   *
+   * With more than one replica this reads "the service was alive", since only
+   * the leader renews. On a single instance the two are the same thing.
+   */
+  previousRunLastSeenAt(): Date | null {
+    return this.previousRunLastSeen;
+  }
+
   /** Operational read for the admin surface: which jobs this process runs. */
   heldJobs(): string[] {
     const now = Date.now();
@@ -145,6 +205,28 @@ export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
   }
 
   // --------------------------------------------------------------- internals
+
+  /**
+   * One read, once, and it must never be the reason the process will not boot.
+   *
+   * Raw SQL for the same reason as every other statement here: this has to
+   * come up on a node whose generated client may be a deploy behind.
+   */
+  private async snapshotPreviousRun(): Promise<void> {
+    try {
+      const rows = await this.prisma.$queryRaw<Array<{ renewedAt: Date | null }>>`
+        SELECT "renewedAt" FROM "JobLease" WHERE "name" = ${RUNTIME_HEARTBEAT_JOB}
+      `;
+      const seen = rows[0]?.renewedAt ?? null;
+      this.previousRunLastSeen = seen instanceof Date && !Number.isNaN(seen.getTime()) ? seen : null;
+      if (this.previousRunLastSeen != null) {
+        this.logger.log(`previous run was last alive at ${this.previousRunLastSeen.toISOString()}`);
+      }
+    } catch (err) {
+      // Unknown, not "never alive". The reader reports null as unknown.
+      this.logger.warn(`could not read the previous run's heartbeat — ${describe(err)}`);
+    }
+  }
 
   private async tick(): Promise<void> {
     if (this.ticking) return;

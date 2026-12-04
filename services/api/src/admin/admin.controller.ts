@@ -5,6 +5,7 @@ import { AdminAccessGuard } from './admin-access.guard';
 import { AdminService } from './admin.service';
 import { BrainJournalService } from '../autonomous/brain-journal.service';
 import { FeedHealthService } from '../sim/feed-health.service';
+import { RuntimeMarkerService } from '../common/runtime-marker.service';
 import { CognitionService } from '../cognition/cognition.service';
 import { ExecutionAccountService } from '../paper-execution/execution-account.service';
 import { ExecutionCalibrationService } from '../paper-execution/execution-calibration.service';
@@ -351,6 +352,7 @@ export class AdminController {
     private readonly learning: ExecutionLearningService,
     private readonly brainJournal: BrainJournalService,
     private readonly feedHealth: FeedHealthService,
+    private readonly runtime: RuntimeMarkerService,
   ) {}
 
   // -------------------------------------------------------------- overview
@@ -618,6 +620,25 @@ export class AdminController {
   @Get('execution/feed-health')
   executionFeedHealth() {
     return this.feedHealth.status();
+  }
+
+  /**
+   * Was the stack OFF, or was it broken?
+   *
+   * `AutonomousScan` shows activity on only nine days since September, and
+   * every one of those gaps looked exactly like the real outage this audit
+   * found. This is the list of runs that tells them apart: when each started,
+   * how it ended, how long nothing was running before it, and which loops
+   * were armed at the time.
+   *
+   * Reports instants only — `startedAt` and a measured `lastSeenAt` — and
+   * never a derived uptime, because a sleep inside a run is invisible to this
+   * design and the difference between two wall-clock stamps is therefore not
+   * time spent running.
+   */
+  @Get('execution/runtime')
+  executionRuntime() {
+    return this.runtime.status();
   }
 
   /** The full backward+forward provenance of one intent. */

@@ -262,6 +262,29 @@ export interface GateCheck { id: string; passed: boolean; detail: string; }
  * answering that its Dhan socket is down; `silent` is a connected socket with
  * nothing coming down it. They need three different actions.
  */
+export interface RuntimeRunRead {
+  bootId: string;
+  startedAt: string;
+  /**
+   * `no-stop-recorded` is NOT a crash. The launcher stops the API with
+   * `taskkill /F`, which delivers no signal, so this is what an ordinary
+   * restart looks like on the owner's machine.
+   */
+  ending: { kind: 'running' | 'stopped-cleanly' | 'no-stop-recorded'; at?: string; lastSeenAt?: string | null };
+  offForMsBefore: number | null;
+  loops: Record<string, boolean>;
+  version: string | null;
+  pid: number | null;
+}
+
+export interface RuntimeStatus {
+  bootId: string;
+  startedAt: string | null;
+  previousRunLastSeenAt: string | null;
+  runs: RuntimeRunRead[];
+  now: string;
+}
+
 export type FeedHealth = 'ticking' | 'silent' | 'disconnected' | 'unreachable';
 
 export interface FeedHealthStatus {
@@ -398,6 +421,7 @@ export const admin = {
     // Path B. `rejections` above is Path A only — see the route's own comment.
     brainRefusals: (hours = 24) => adminApi<BrainExecutionSummary>(`/execution/brain-refusals?hours=${hours}`),
     feedHealth: () => adminApi<FeedHealthStatus>('/execution/feed-health'),
+    runtime: () => adminApi<RuntimeStatus>('/execution/runtime'),
     trace: (intentId: string) => adminApi<ExecutionTrace>(`/execution/trace/${encodeURIComponent(intentId)}`),
     traceByOrder: (orderId: string) => adminApi<ExecutionTrace>(`/execution/trace-by-order/${encodeURIComponent(orderId)}`),
     setEnabled: (id: string, enabled: boolean) => adminApi(`/execution/profiles/${encodeURIComponent(id)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) }),
