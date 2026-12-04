@@ -1,4 +1,16 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ExecutionSchedulerService } from './execution-scheduler.service';
+
+/**
+ * The trading-day calendar is stubbed to `true`.
+ *
+ * These tests are about WHEN the tick emits, not about which days the NSE is
+ * open — `market-calendar.spec.ts` owns that, and pinning a real date here
+ * would make this suite fail on a holiday for a reason unrelated to events.
+ * It also keeps the suite hermetic: the calendar is re-exported from
+ * `@tradew/market-data`, a workspace package that need not be built for this.
+ */
+vi.mock('../discipline/market-calendar', () => ({ isTradingDay: () => true }));
 import { LearningEventService } from './learning-event.service';
 import {
   LEARNING_CYCLE_FAILED,
@@ -170,5 +182,99 @@ describe('learning audit events', () => {
         expect(succeeded.toLowerCase()).not.toContain(leak.toLowerCase());
       }
     });
+  });
+});
+
+/**
+ * The scheduler's half of the contract.
+ *
+ * The events above are only worth having if `learnTick` emits them at the
+ * right moments, so these drive the real tick with fakes around it rather
+ * than asserting the intent in prose.
+ */
+describe('learnTick emits at the right moments', () => {
+  // 16:30 IST, past the 15:45 cutoff. The calendar is stubbed above, so this
+  // only has to clear the minute-of-day guard.
+  const AFTER_CLOSE = new Date('2026-12-01T11:00:00Z');
+
+  function harness(opts: { isLeader?: boolean; throws?: boolean } = {}) {
+    const calls: string[] = [];
+    const events = {
+      cycleStarted: vi.fn(async () => void calls.push('started')),
+      cycleSucceeded: vi.fn(async () => void calls.push('succeeded')),
+      cycleFailed: vi.fn(async () => void calls.push('failed')),
+    };
+    const learning = {
+      runDailyCycle: vi.fn(async () => {
+        if (opts.throws) throw new Error('journal read timed out');
+        return { sessionDate: '2026-12-01', cycles: [{ candidates: 2 }, { candidates: 0 }] };
+      }),
+      validatePending: vi.fn(async () => ({ validated: 1, rejected: 0, inconclusive: 1 })),
+    };
+    const leader = { register: () => {}, isLeader: () => opts.isLeader !== false } as never;
+    const service = new ExecutionSchedulerService(
+      {} as never, {} as never, {} as never, leader, learning as never, events as never,
+    );
+    Object.defineProperty(service, 'logger', {
+      value: { log: () => {}, warn: () => {}, error: () => {} },
+      configurable: true,
+    });
+    return { service, events, learning, calls };
+  }
+
+  const tick = (h: { service: ExecutionSchedulerService }) =>
+    (h.service as unknown as { learnTick(): Promise<void> }).learnTick();
+
+  beforeEach(() => vi.useFakeTimers({ now: AFTER_CLOSE }));
+  afterEach(() => vi.useRealTimers());
+
+  it('emits nothing at all when this replica is not the leader', async () => {
+    // The guard that matters most for row volume: every replica ticks, only
+    // one holds the lease. Emitting before the lease check would multiply the
+    // trail by the replica count and make it unreadable.
+    const h = harness({ isLeader: false });
+    await tick(h);
+    expect(h.calls).toEqual([]);
+    expect(h.learning.runDailyCycle).not.toHaveBeenCalled();
+  });
+
+  it('emits nothing on a tick that has already run today', async () => {
+    // The learn timer fires every 5 minutes and the cycle runs once. ~288
+    // "nothing happened" rows a day would bury the one that matters.
+    const h = harness();
+    await tick(h);
+    expect(h.calls).toEqual(['started', 'succeeded']);
+
+    h.calls.length = 0;
+    await tick(h); // same day, lastLearnedDate now stamped
+    expect(h.calls).toEqual([]);
+  });
+
+  it('emits started then succeeded, with the counts summed across profiles', async () => {
+    const h = harness();
+    await tick(h);
+
+    expect(h.calls).toEqual(['started', 'succeeded']);
+    expect(h.events.cycleSucceeded).toHaveBeenCalledWith(
+      expect.objectContaining({
+        profilesReviewed: 2,
+        candidatesCreated: 2, // 2 + 0, summed — not the profile count
+        validated: 1,
+        rejected: 0,
+        inconclusive: 1,
+      }),
+    );
+  });
+
+  it('emits failed and leaves the day unstamped, so the next tick retries', async () => {
+    // The property that makes a failure recoverable rather than a silent
+    // skipped day — and the reason an audit write must never throw.
+    const h = harness({ throws: true });
+    await tick(h);
+    expect(h.calls).toEqual(['started', 'failed']);
+
+    h.calls.length = 0;
+    await tick(h);
+    expect(h.calls).toEqual(['started', 'failed']); // retried, not skipped
   });
 });

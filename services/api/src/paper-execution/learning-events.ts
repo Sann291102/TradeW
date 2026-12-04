@@ -20,9 +20,8 @@
  * `AuditEvent` already has a nullable `userId`, a free-form `eventType`, a
  * `Json` metadata column and an index on `[eventType, createdAt]`, so this
  * ships with no schema change — exactly the argument `RuntimeMarkerService`
- * records for the boot markers. That matters here: two migrations in this
- * repository have never been applied, and a third would couple a diagnostic
- * to that backlog.
+ * records for the boot markers. A diagnostic whose own deployment can fail is
+ * a diagnostic you cannot rely on precisely when you need it.
  *
  * ## Naming
  *
