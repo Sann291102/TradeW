@@ -164,6 +164,12 @@ export default defineConfig({
       'src/paper-execution/autonomous-journal.spec.ts',
       // Phase 6.5 — which table each reader actually reads.
       'src/paper-execution/learning-source.spec.ts',
+      // And which ROWS a reader may average. brain:report printed -74.49R
+      // expectancy over a population measuring +0.05R, because two closed rows
+      // carried an exit booked at zero and it averaged them in while the
+      // learning cycle excluded them. Asserts the relationship — adding a
+      // fictitious row must change no reported figure — rather than a literal.
+      'src/paper-execution/executed-trade-report.spec.ts',
       // The 503 contract the Sentinel empty state reads.
       'src/sentinel/sentinel-fault-relay.spec.ts',
       'src/sim/wallet-reset.spec.ts',

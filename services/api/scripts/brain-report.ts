@@ -20,12 +20,36 @@
  * A win rate over four trades is not a win rate. Every aggregate below carries
  * its n, and anything under `MIN_SAMPLE` is marked rather than printed as if it
  * meant something — the same discipline `backtest-metrics.ts` applies.
+ *
+ * ## And neither are unmeasured outcomes quietly averaged
+ *
+ * This script used to compute every executed-trade figure from
+ * `positionStatus === 'CLOSED'` and nothing else. The learning cycle does not:
+ * `classifyAutonomousTrade` excludes a closed row whose exit was never priced,
+ * because averaging in an outcome nobody measured teaches that a setup lost
+ * everything when in truth nothing was observed.
+ *
+ * Two components therefore disagreed about what counts as an outcome, and the
+ * one a human reads was the wrong one. Two such rows made this report print an
+ * expectancy of -74.49R when the measured population was +0.05R, gave one
+ * strategy a -55.43R verdict over seven trades of which six were near flat,
+ * and gave a verdict at all to a strategy whose only trade never really
+ * happened.
+ *
+ * So the rule is imported from the learning cycle rather than restated here.
+ * A second copy of it is precisely what went wrong.
  */
 import { config as loadEnv } from 'dotenv';
 import { resolve } from 'node:path';
 loadEnv({ path: resolve(__dirname, '../../../.env') });
 
 import { PrismaClient } from '@prisma/client';
+import {
+  exclusionReason,
+  splitForReport,
+  summariseExecuted,
+  NON_STRATEGY_SETUP_IDS,
+} from '../src/paper-execution/executed-trade-report';
 
 const DIM = '\x1b[2m';
 const RESET = '\x1b[0m';
@@ -204,9 +228,62 @@ async function main(): Promise<void> {
   if (trades.length === 0) {
     console.log(`  ${DIM}No paper trade has been executed yet.${RESET}`);
   } else {
-    const open = trades.filter((t) => t.positionStatus === 'OPEN');
-    const closed = trades.filter((t) => t.positionStatus === 'CLOSED');
-    console.log(`  ${trades.length} trade(s): ${open.length} open, ${closed.length} closed`);
+    // Prisma returns Decimal for the money columns, and the classifier compares
+    // against 0 and calls Number.isFinite, so they are converted here rather
+    // than coerced inside the rule. `row` is carried through so the printing
+    // below still has the full record.
+    const classifiable = trades.map((t) => ({
+      row: t,
+      positionStatus: t.positionStatus,
+      direction: t.direction,
+      exitPrice: t.exitPrice == null ? null : Number(t.exitPrice),
+      exitReason: t.exitReason,
+      realizedPnl: t.realizedPnl == null ? null : Number(t.realizedPnl),
+      actualFillPrice: t.actualFillPrice == null ? null : Number(t.actualFillPrice),
+      filledQuantity: t.filledQuantity,
+    }));
+
+    // The split is the learning cycle's own, not a status filter. See
+    // `executed-trade-report.ts` for why it is not inlined here any more.
+    const split = splitForReport(classifiable);
+    const open = split.open.map((t) => t.row);
+    const measured = split.measured.map((t) => t.row);
+    const closedCount = split.measured.length + split.unmeasured.length;
+
+    console.log(
+      `  ${trades.length} trade(s): ${open.length} open, ${closedCount} closed` +
+        (split.neither.length > 0 ? `, ${YELLOW}${split.neither.length} in neither state${RESET}` : ''),
+    );
+    if (split.neither.length > 0) {
+      console.log(
+        `  ${DIM}The ${split.neither.length} in neither state are not trades that are running — a rejected ` +
+          `order reaches no state at all. ${BOLD}npm run trades:forensics${RESET}${DIM} says which.${RESET}`,
+      );
+    }
+    if (split.unmeasured.length > 0) {
+      console.log('');
+      console.log(
+        `  ${YELLOW}${split.unmeasured.length} closed trade(s) EXCLUDED from the figures below${RESET} ` +
+          `${DIM}— each for its own reason, which is not the same reason:${RESET}`,
+      );
+      // Named with the reason that applies to THAT row. A blanket "nobody
+      // measured these" would be false for a not-long row, which has a
+      // perfectly good outcome and is excluded for a reason belonging to the
+      // learning cycle's arithmetic rather than to the market. An exclusion
+      // whose members are invisible cannot be checked, and these rows must
+      // not be deleted: they are the evidence that something went wrong.
+      for (const { trade, population } of split.unmeasured) {
+        console.log(
+          `    ${DIM}${trade.row.tradedSymbol.padEnd(26)} exit ${String(trade.exitPrice)} ` +
+            `reason ${trade.exitReason ?? '—'}, nominally ${Number(trade.row.realizedR ?? 0).toFixed(2)}R${RESET}`,
+        );
+        console.log(`      ${DIM}${population}: ${exclusionReason(population)}${RESET}`);
+      }
+      console.log(
+        `  ${DIM}An unpriced exit is reconciled with scripts/quarantine-zero-exit-trades.ts. ` +
+          `Do not delete any of them.${RESET}`,
+      );
+    }
 
     for (const t of open) {
       console.log(
@@ -215,37 +292,75 @@ async function main(): Promise<void> {
       );
     }
 
-    if (closed.length) {
-      const rs = closed.map((t) => Number(t.realizedR ?? 0));
-      const wins = closed.filter((t) => Number(t.realizedR ?? 0) > 0).length;
-      const expectancy = rs.reduce((a, b) => a + b, 0) / rs.length;
-      const sorted = [...rs].sort((a, b) => a - b);
-      const median = sorted[Math.floor(sorted.length / 2)];
-      const grossWin = rs.filter((r) => r > 0).reduce((a, b) => a + b, 0);
-      const grossLoss = Math.abs(rs.filter((r) => r < 0).reduce((a, b) => a + b, 0));
+    if (closedCount > 0 && measured.length === 0) {
+      console.log('');
+      console.log(
+        `  ${YELLOW}No measured outcome to report.${RESET} ${DIM}Every closed row was excluded, so there is ` +
+          `nothing here to learn from — which is a different statement from a losing record.${RESET}`,
+      );
+    }
+
+    const summary = summariseExecuted(measured.map((t) => Number(t.realizedR ?? 0)));
+    if (summary) {
+      const { n, wins, expectancy, median, profitFactor } = summary;
 
       console.log('');
       console.log(
-        `  win ${pct(wins, closed.length)}   expectancy ${expectancy >= 0 ? GREEN : YELLOW}${expectancy.toFixed(2)}R${RESET}   ` +
-          `median ${median?.toFixed(2)}R   profit factor ${grossLoss > 0 ? (grossWin / grossLoss).toFixed(2) : '—'}` +
-          sampleNote(closed.length),
+        `  win ${pct(wins, n)}   expectancy ${expectancy >= 0 ? GREEN : YELLOW}${expectancy.toFixed(2)}R${RESET}   ` +
+          `median ${median.toFixed(2)}R   profit factor ${profitFactor == null ? '—' : profitFactor.toFixed(2)}` +
+          sampleNote(n),
       );
+
+      // Rows a verification script wrote are measured — real fill, priced
+      // exit — and so the classifier is right to keep them. They are still
+      // not evidence about a strategy, and with so few trades one of them
+      // moves the headline. Named rather than filtered: dropping rows on a
+      // name is how a dataset quietly becomes the one you wanted.
+      const fromScripts = measured.filter((t) => NON_STRATEGY_SETUP_IDS.includes(t.candidate.setupId));
+      if (fromScripts.length > 0) {
+        const strategyOnly = summariseExecuted(
+          measured
+            .filter((t) => !NON_STRATEGY_SETUP_IDS.includes(t.candidate.setupId))
+            .map((t) => Number(t.realizedR ?? 0)),
+        );
+        console.log(
+          `  ${YELLOW}${fromScripts.length} of those ${n} were written by a verification script${RESET} ` +
+            `${DIM}(${[...new Set(fromScripts.map((t) => t.candidate.setupId))].join(', ')}), not by a ` +
+            `strategy.${RESET}`,
+        );
+        console.log(
+          `  ${DIM}The agents' own trades alone: ${
+            strategyOnly == null
+              ? 'none measured'
+              : `${strategyOnly.expectancy.toFixed(2)}R over ${strategyOnly.n}`
+          }. Whether a verify script should write into this dataset is a separate question.${RESET}`,
+        );
+      }
 
       // Slippage: planned versus what the OMS actually filled at. This is the
       // number a backtest cannot produce and the reason paper trades are
       // better evidence than shadow outcomes.
-      const slip = closed
+      //
+      // Measured over EVERY row that has a fill, not over `measured`. A row
+      // excluded for an unpriced EXIT still has a real, observed ENTRY, and
+      // execution quality is a question about fills rather than about
+      // outcomes — so restricting it to analysable rows would throw away
+      // evidence that is perfectly good for the question being asked.
+      const slip = trades
         .filter((t) => t.actualFillPrice != null)
         .map((t) => Number(t.actualFillPrice) - Number(t.plannedEntry));
       if (slip.length) {
         const avg = slip.reduce((a, b) => a + b, 0) / slip.length;
-        console.log(`  ${DIM}execution quality: mean entry slippage ${avg.toFixed(3)} points over ${slip.length} fill(s)${RESET}`);
+        console.log(
+          `  ${DIM}execution quality: mean entry slippage ${avg.toFixed(3)} points over ${slip.length} ` +
+            `fill(s) — every fill, including rows excluded above, since their ENTRY was real${RESET}`,
+        );
       }
 
       // Grouped evidence — by setup, by market, by exit reason.
-      const bucket = <K extends string>(key: (t: (typeof closed)[number]) => K) => {
+      const bucket = <K extends string>(key: (t: (typeof measured)[number]) => K) => {
         const m = new Map<K, number[]>();
-        for (const t of closed) {
+        for (const t of measured) {
           const k = key(t);
           m.set(k, [...(m.get(k) ?? []), Number(t.realizedR ?? 0)]);
         }

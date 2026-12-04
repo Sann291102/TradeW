@@ -118,6 +118,31 @@ export interface AutonomousTradeRead {
   };
 }
 
+/**
+ * The columns `classifyAutonomousTrade` actually reads.
+ *
+ * Narrower than `AutonomousTradeRead` on purpose. The classification rule is
+ * the one thing in this file that MUST have a single implementation: a second
+ * copy of "a zero exit price is not an outcome" is how `brain:report` came to
+ * print an expectancy of -74.49R, which was two unmeasured rows and not a
+ * fact about any strategy. Declaring only what the rule reads lets a caller
+ * that holds a thinner row reuse it instead of reimplementing it — the report
+ * has no need for `candidate`, excursion prices or holding time.
+ *
+ * `AutonomousTradeRead` satisfies this structurally, so the learning cycle is
+ * unaffected.
+ */
+export type ClassifiableTrade = Pick<
+  AutonomousTradeRead,
+  | 'positionStatus'
+  | 'direction'
+  | 'exitPrice'
+  | 'exitReason'
+  | 'realizedPnl'
+  | 'actualFillPrice'
+  | 'filledQuantity'
+>;
+
 export type TradePopulation =
   /** Closed, exit priced above zero, P&L recorded. Safe to learn from. */
   | 'analysable'
@@ -184,7 +209,7 @@ export type TradePopulation =
  * a fictitious loss, pointing the other way, and it biases the metrics towards
  * looking healthy.
  */
-function isMeasuredZeroExpiry(trade: AutonomousTradeRead): boolean {
+function isMeasuredZeroExpiry(trade: ClassifiableTrade): boolean {
   return (
     trade.exitPrice === 0 &&
     trade.exitReason === 'EXPIRY' &&
@@ -216,14 +241,14 @@ function isMeasuredZeroExpiry(trade: AutonomousTradeRead): boolean {
  * fill is known on some paths, and a price can be present with a zero
  * quantity.
  */
-function isExecutionFailure(trade: AutonomousTradeRead): boolean {
+function isExecutionFailure(trade: ClassifiableTrade): boolean {
   if (trade.positionStatus !== 'FAILED') return false;
   const filled =
     trade.filledQuantity != null && trade.filledQuantity > 0 && trade.actualFillPrice != null;
   return !filled;
 }
 
-export function classifyAutonomousTrade(trade: AutonomousTradeRead): TradePopulation {
+export function classifyAutonomousTrade(trade: ClassifiableTrade): TradePopulation {
   // Checked BEFORE the CLOSED gate, because a failed order is a terminal state
   // and must not be reported as "not yet closed".
   if (isExecutionFailure(trade)) return 'execution-failed';
