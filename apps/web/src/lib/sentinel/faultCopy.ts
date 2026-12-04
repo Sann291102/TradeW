@@ -71,7 +71,12 @@ export function describeFault(fault: SentinelUnavailable, marketName: string): F
             `Sentinel is running and answered this request. What it could not find is the market data. ` +
             `Its own account: ${fault.message}` +
             (fault.needsOperator
-              ? ' This will not clear by itself — a broker credential has to be renewed before any live read can succeed.'
+              // Sentinel sets this for an unset feed URL as well as for a
+              // rejected broker credential, so naming either one here would
+              // be a hardcoded diagnosis — the very thing the message above
+              // was rewritten to stop. It says only that a person is needed;
+              // Sentinel's own account, printed just before it, says why.
+              ? ' This one will not clear by itself: someone has to act on the cause named above before any live read can succeed.'
               : ' Retries continue in the background.'),
         };
       }
@@ -92,7 +97,10 @@ export function describeFault(fault: SentinelUnavailable, marketName: string): F
       return {
         title: 'Sentinel could not complete the observation',
         detail:
-          `The API answered and Sentinel returned HTTP ${fault.status}, so no reading was produced for ` +
+          // The status is the API's, not Sentinel's — a 502 here wraps
+          // whatever Sentinel said. Attributing it to Sentinel would be a
+          // smaller version of the same misattribution this file exists to fix.
+          `The API returned HTTP ${fault.status}, so no reading was produced for ` +
           `${marketName} (${fault.message}). Retries continue in the background.`,
       };
     }

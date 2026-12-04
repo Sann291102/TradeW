@@ -65,6 +65,21 @@ export interface SentinelErrorBody {
  * status it uses for exactly one thing. That keeps a Sentinel build older than
  * this change working against a newer API.
  */
+/**
+ * Sentinel answered with a status this service cannot interpret.
+ *
+ * Coded for the same reason the 503 is: without it the browser cannot tell
+ * this from a Sentinel that never answered, and the copy that guessed between
+ * them guessed wrong.
+ */
+export function sentinelAnsweredWithError(status: number) {
+  return {
+    statusCode: 502,
+    message: `Sentinel service error: ${status}`,
+    code: SENTINEL_ANSWERED_WITH_ERROR,
+  };
+}
+
 export function relayNoMarketData(detail: SentinelErrorBody | null) {
   return {
     statusCode: 503,
@@ -251,11 +266,7 @@ export class SentinelApiService {
       }
       // Sentinel ANSWERED, with a status of its own. That is not the same as
       // Sentinel being unreachable, and must not be reported as if it were.
-      throw new BadGatewayException({
-        statusCode: 502,
-        message: `Sentinel service error: ${res.status}`,
-        code: SENTINEL_ANSWERED_WITH_ERROR,
-      });
+      throw new BadGatewayException(sentinelAnsweredWithError(res.status));
     }
     const observation = await res.json();
 
@@ -336,7 +347,7 @@ export class SentinelApiService {
 
   private async get(path: string) {
     const res = await this.fetchWithTimeout(`${this.baseUrl}${path}`, { headers: this.headers });
-    if (!res.ok) throw new BadGatewayException(`Sentinel service error: ${res.status}`);
+    if (!res.ok) throw new BadGatewayException(sentinelAnsweredWithError(res.status));
     return res.json();
   }
 
@@ -346,7 +357,7 @@ export class SentinelApiService {
       headers: this.headers,
       body: JSON.stringify(body),
     });
-    if (!res.ok) throw new BadGatewayException(`Sentinel service error: ${res.status}`);
+    if (!res.ok) throw new BadGatewayException(sentinelAnsweredWithError(res.status));
     return res.json();
   }
 
@@ -357,7 +368,7 @@ export class SentinelApiService {
       headers: this.headers,
       body: JSON.stringify({ userId, question, context }),
     });
-    if (!res.ok) throw new BadGatewayException(`Sentinel service error: ${res.status}`);
+    if (!res.ok) throw new BadGatewayException(sentinelAnsweredWithError(res.status));
     return res.json();
   }
 
@@ -368,7 +379,7 @@ export class SentinelApiService {
       headers: this.headers,
       body: JSON.stringify({ query, userId, namespace, limit }),
     });
-    if (!res.ok) throw new BadGatewayException(`Sentinel service error: ${res.status}`);
+    if (!res.ok) throw new BadGatewayException(sentinelAnsweredWithError(res.status));
     return res.json();
   }
 
@@ -377,7 +388,7 @@ export class SentinelApiService {
     const res = await this.fetchWithTimeout(`${this.baseUrl}/brain/strategy?pattern=${encodeURIComponent(pattern)}`, {
       headers: this.headers,
     });
-    if (!res.ok) throw new BadGatewayException(`Sentinel service error: ${res.status}`);
+    if (!res.ok) throw new BadGatewayException(sentinelAnsweredWithError(res.status));
     return res.json();
   }
 
@@ -386,7 +397,7 @@ export class SentinelApiService {
       `${this.baseUrl}/observations?userId=${encodeURIComponent(userId)}&limit=${limit}`,
       { headers: this.headers },
     );
-    if (!res.ok) throw new BadGatewayException(`Sentinel service error: ${res.status}`);
+    if (!res.ok) throw new BadGatewayException(sentinelAnsweredWithError(res.status));
     return res.json();
   }
 

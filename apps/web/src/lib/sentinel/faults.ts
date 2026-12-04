@@ -78,6 +78,17 @@ export function classifyFault(err: unknown): SentinelUnavailable {
   if (err instanceof ApiError) {
     if (err.status === 401) return { kind: 'unauthenticated' };
     if (err.status === 403) return { kind: 'entitlement-required' };
+    // The API is DOWN, and this is the only signal that says so.
+    //
+    // `/api/*` is a Next rewrite to services/api. When nothing is listening
+    // there, Next answers the browser itself with an HTML 500 — the fetch
+    // succeeds, so this is an ApiError with a 5xx and no API body behind it
+    // (see `isUpstreamUnreachable`). Classified as a service error it would be
+    // described as "the API answered and Sentinel returned HTTP 500", which is
+    // wrong about both components at once. It matters here more than most
+    // places: the launcher force-kills the API, so this is a state the owner
+    // reaches by restarting.
+    if (err.upstreamUnreachable) return { kind: 'api-unreachable' };
     return {
       kind: 'service-error',
       status: err.status,

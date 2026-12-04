@@ -70,13 +70,23 @@ describe('a 503 is Sentinel answering, and must never be read as silence', () =>
   });
 
   it('says a human is needed only when the API says so', () => {
-    // A rate-limit breaker counts down by itself; an expired broker
-    // credential does not. They produce the same empty screen.
+    // A rate-limit breaker counts down by itself. An unset feed URL or a
+    // rejected broker credential does not. They produce the same empty screen.
     const waits = describeFault(serviceError({ needsOperator: true }), 'BSE Sensex');
-    expect(waits.detail).toContain('credential');
+    expect(waits.detail).toContain('someone has to act');
 
     const clears = describeFault(serviceError({ needsOperator: false }), 'BSE Sensex');
-    expect(clears.detail).not.toContain('credential');
+    expect(clears.detail).not.toContain('someone has to act');
+  });
+
+  it('does not guess WHICH thing a person has to fix', () => {
+    // Sentinel sets `needsOperator` for an unset SENTINEL_LIVE_FEED_URL as
+    // well as for a credential the bridge could not use. Naming either one
+    // here would be a hardcoded diagnosis — the exact fault this whole change
+    // is about, reintroduced one layer up. Sentinel's own message, printed
+    // immediately before this clause, already names the cause.
+    const copy = describeFault(serviceError({ needsOperator: true }), 'BSE Sensex');
+    expect(copy.detail).not.toMatch(/credential|token|password|URL is unset/i);
   });
 
   it('does not promise that it will come back', () => {
@@ -131,6 +141,10 @@ describe('an unknown or absent code still produces an honest sentence', () => {
     const copy = describeFault(unknown, 'BSE Sensex');
     expect(copy.detail).toContain('500');
     expect(copy.detail).toContain('upstream exploded');
+    // The status belongs to the API: a 502 here wraps whatever Sentinel said.
+    // Calling it Sentinel's is a smaller version of the same misattribution.
+    expect(copy.detail).toContain('The API returned');
+    expect(copy.detail).not.toContain('Sentinel returned');
   });
 });
 

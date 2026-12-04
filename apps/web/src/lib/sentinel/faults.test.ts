@@ -60,6 +60,26 @@ describe('splitFault — banner or empty state', () => {
     expect(split.transient).toBeNull();
   });
 
+  it('calls a dead API a dead API, not a Sentinel fault', () => {
+    // `/api/*` is a Next rewrite. With services/api down, Next answers the
+    // browser itself with an HTML 500 — so the fetch SUCCEEDS and this arrives
+    // as a 5xx ApiError with no API body behind it. Classified as a service
+    // error, the empty state reports that the API answered and Sentinel
+    // failed: wrong about both components, in the one state the owner's
+    // launcher reaches on every restart, because it force-kills the API.
+    const err = new ApiError('proxy error', 500, null, null, true);
+    const split = splitFault(err, null, nothingCached);
+    expect(split.terminal).toEqual({ kind: 'api-unreachable' });
+  });
+
+  it('still reads a REAL API 500 as a service error', () => {
+    // The guard above must key on the proxy tell, not on the status — or a
+    // genuine API fault starts reporting itself as the API being absent.
+    const err = new ApiError('internal error', 500, null, 'req-1', false);
+    const split = splitFault(err, null, nothingCached);
+    expect(split.terminal).toMatchObject({ kind: 'service-error', status: 500 });
+  });
+
   it('carries a Sentinel fault code through to the screen', () => {
     // Without this the workspace cannot tell "Sentinel answered, and has no
     // market data" from "Sentinel did not answer" — the two 5xx faults that
