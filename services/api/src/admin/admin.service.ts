@@ -824,6 +824,27 @@ const KNOWN_AGENTS: Record<string, Array<{ name: string; label: string; role: st
   'tradew-ai': [
     { name: 'assistant-planner', label: 'Assistant Planner', role: 'Turns an utterance plus workspace context into a validated navigation plan.' },
   ],
+  // ---- The parallel brain — the only agents that actually trade ----------
+  //
+  // A SECOND system, not three more Sentinel nodes. The brain runs beside
+  // Sentinel on the same live market by design, and folding them together
+  // would draw one orbit from two independent sets of agents and make neither
+  // readable.
+  //
+  // Registered here because `agentStates` returns `KNOWN_AGENTS[system] ?? []`
+  // — so without this entry the loop could write every activity row correctly
+  // and the console would still show nothing at all. Writing the rows is not
+  // the same as rendering them.
+  //
+  // Each name is a real unit of work with a service behind it.
+  // `autonomous-brain` in particular is the identity stamped on
+  // `Order.placedByAgent`, so the orbit and the orders blotter name the same
+  // actor rather than two conventions that can drift.
+  autonomous: [
+    { name: 'autonomous-setup-scanner', label: 'Setup Scanner', role: 'Scans every watched index for a named setup confirming on 15m structure.' },
+    { name: 'autonomous-brain', label: 'Autonomous Brain', role: 'Runs the execution gates on an accepted candidate and places the paper order. The identity on Order.placedByAgent.' },
+    { name: 'autonomous-position-manager', label: 'Position Manager', role: 'Advances the stop, trails, and exits money already committed. Runs before the scan, every pass.' },
+  ],
 };
 
 /** The orbit needs to know which node is the centre. */

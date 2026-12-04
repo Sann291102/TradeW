@@ -44,6 +44,13 @@ export default defineConfig({
       // decision-time state that is never rewritten — asserted on which
       // Prisma verb is used, because the verb IS the guarantee.
       'src/autonomous/brain-journal.spec.ts',
+      // The brain's loop reporting itself to the admin timeline. `AgentRun` and
+      // `AgentActivity` were purpose-built for that timeline and both were
+      // EMPTY — their only writer was the chat orchestrator — so the orbit had
+      // nothing to draw for the only agents that actually trade. Asserted
+      // through the REAL telemetry bus, because the bus drops activity with no
+      // ambient run and a test around it would pass on code writing nothing.
+      'src/autonomous/brain-telemetry.spec.ts',
       // Sizing from the STOP DISTANCE. Distinct from `planRisk`, which risks
       // the whole premium — sizing off the full premium when a stop exists
       // systematically under-sizes and makes every realised R a fraction of
