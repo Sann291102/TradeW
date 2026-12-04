@@ -324,6 +324,9 @@ describe('the heartbeat read that the whole mechanism rests on', () => {
     // issue order and passed even with the snapshot un-awaited, which is
     // exactly the regression it is here to catch.
     const h = leaderHarness([{ renewedAt: new Date('2026-12-03T15:31:40Z') }]);
+    // Some job must be registered for any write to be issued at all; the
+    // service no longer registers one of its own.
+    h.service.register('matching-engine');
     await h.service.onModuleInit();
     await Promise.resolve();
     try {
@@ -352,13 +355,13 @@ describe('the heartbeat read that the whole mechanism rests on', () => {
     }
   });
 
-  it('registers the heartbeat job, so there is something to read next time', async () => {
+  it('writes no lease of its own when nothing is registered', async () => {
+    // Building the container must take no lease. See the moved registration.
     const h = leaderHarness();
     await h.service.onModuleInit();
     await Promise.resolve();
     try {
-      expect(h.sql.some((q) => /INSERT/i.test(q))).toBe(true);
-      expect(RUNTIME_HEARTBEAT_JOB).toBe('api-runtime-heartbeat');
+      expect(h.sql.some((q) => /INSERT/i.test(q))).toBe(false);
     } finally {
       await h.service.onModuleDestroy();
     }
@@ -393,8 +396,10 @@ function harness(over: { fails?: boolean; lastSeen?: Date | null } = {}) {
       findMany: vi.fn(async () => []),
     },
   } as unknown as PrismaService;
+  const registered: string[] = [];
   const leader = {
     previousRunLastSeenAt: () => over.lastSeen ?? null,
+    register: (job: string) => registered.push(job),
     isLeader: () => false,
   } as unknown as LeaderElectionService;
 
@@ -403,7 +408,7 @@ function harness(over: { fails?: boolean; lastSeen?: Date | null } = {}) {
     value: { log: () => {}, warn: () => {}, error: () => {} },
     configurable: true,
   });
-  return { service, prisma, created };
+  return { service, prisma, created, registered };
 }
 
 describe('RuntimeMarkerService', () => {
@@ -479,6 +484,18 @@ describe('RuntimeMarkerService', () => {
     const h = harness();
     await h.service.recordStart();
     expect(h.created).toHaveLength(1);
+  });
+
+  it('registers the liveness heartbeat only once the stack is really serving', async () => {
+    // Registered from `recordStart`, which `main.ts` calls after `listen()`
+    // resolves — NOT from a lifecycle hook. A `verify:*` script that builds
+    // the container against the real database would otherwise renew the
+    // heartbeat while the API was down, collapsing the off-interval this
+    // whole feature exists to measure.
+    const h = harness();
+    expect(h.registered).toEqual([]);
+    await h.service.recordStart();
+    expect(h.registered).toEqual([RUNTIME_HEARTBEAT_JOB]);
   });
 
   it('gives every run a distinct boot id', () => {

@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
-import { LeaderElectionService } from './leader-election';
+import { LeaderElectionService, RUNTIME_HEARTBEAT_JOB } from './leader-election';
 import {
   buildRuns,
   classifyGap,
@@ -110,6 +110,14 @@ export class RuntimeMarkerService implements OnModuleDestroy {
   async recordStart(now: Date = new Date()): Promise<void> {
     this.startedAt = now;
     const previousRunLastSeenAt = this.leader.previousRunLastSeenAt();
+    // Registered HERE, not in `LeaderElectionService.onModuleInit`, and for the
+    // same reason this method is called from `main.ts`: building the container
+    // is not starting the stack. Registered from a lifecycle hook, every
+    // `verify:*` script run against the real database would renew the
+    // heartbeat while the API was down, and the next real boot would then read
+    // "last alive seconds ago" for a service that had been off for days —
+    // collapsing exactly the off-interval this feature exists to measure.
+    this.leader.register(RUNTIME_HEARTBEAT_JOB);
     const flags = loopFlags(process.env);
     const armed = Object.entries(flags).filter(([, v]) => v).map(([k]) => k);
     this.logger.log(
