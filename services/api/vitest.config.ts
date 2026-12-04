@@ -166,6 +166,14 @@ export default defineConfig({
       //    labelling a real account SYSTEM_PAPER to skip the consent check, and
       //    marking it USER_PAPER without ever asking.
       'src/paper-execution/execution-account.spec.ts',
+      //  · ownership — WHICH executor owns a profile. `ExecutionProfile` has
+      //    two independent executors reading it, and nothing divided the rows
+      //    between them; the scheduler swept up the brain's four profiles and
+      //    refused each one every 30 s, ~2,880 persisted refusals a day. Pins
+      //    that the skip is a skip and not a widened gate: `runProfile` still
+      //    refuses a brain profile, so the operator hand-run route cannot step
+      //    around it.
+      'src/paper-execution/execution-ownership.spec.ts',
       // Who is allowed to use a paid capability, and until when.
       // Active pricing served to every surface. Asserts across the API boundary
       // that no route can produce a withdrawn annual Sentinel term.

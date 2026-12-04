@@ -44,6 +44,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OrderService } from '../sim/order.service';
 import { MarketPriceService } from '../sim/market-price.service';
 import { assessFreshness } from '../paper-execution/execution-freshness';
+import { AUTONOMOUS_AGENT } from '../paper-execution/execution-ownership';
 import { evaluatePolicy } from '../paper-execution/execution-policy';
 import { computeDailyDrawdown, computeExposure } from '../paper-execution/execution-drawdown';
 import { modelPaperFill } from '../paper-execution/execution-fill';
@@ -53,8 +54,15 @@ import { sizeFromRisk } from './autonomous-sizing';
 import { BRAIN_VERSION } from './brain-version';
 import { autonomousExecutionEnabled } from './setup-scanner.service';
 
-/** The agent name autonomous execution profiles carry. */
-export const AUTONOMOUS_AGENT = 'autonomous-brain';
+/**
+ * The agent name autonomous execution profiles carry.
+ *
+ * Imported, not defined here, and re-exported so existing importers are
+ * unaffected. The identity is a fact BOTH executors need — Path B to select
+ * its profiles, Path A to skip them — so it lives in `execution-ownership.ts`
+ * alongside the reasoning about who owns what.
+ */
+export { AUTONOMOUS_AGENT };
 
 /**
  * How far past the planned entry price the market may have moved and still be

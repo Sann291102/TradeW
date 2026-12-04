@@ -185,6 +185,15 @@ describe('authorizeAccount — market and agent allowlists', () => {
     expect(check(r, 'agent-allowed').passed).toBe(false);
   });
 
+  it('still refuses the brain’s agent, so the sweep’s skip is not a widened gate', () => {
+    // `runAllEnabled` no longer offers Path B's profiles to this loop, but the
+    // operator hand-run route reaches `runProfile` directly. The skip is an
+    // optimisation on the sweep; THIS is the gate, and it must keep refusing.
+    const r = auth({ agent: 'autonomous-brain' });
+    expect(r.authorized).toBe(false);
+    expect(check(r, 'agent-allowed').passed).toBe(false);
+  });
+
   it('honours a deployment-specific allowlist', () => {
     expect(auth({ symbol: 'SENSEX', allowedSymbols: ['SENSEX'] }).authorized).toBe(true);
     expect(auth({ symbol: 'NIFTY', allowedSymbols: ['SENSEX'] }).authorized).toBe(false);

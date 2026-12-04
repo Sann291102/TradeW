@@ -247,7 +247,7 @@ export default function ExecutionPage() {
       ) : (
         <Panel
           title={`${fmtNum(pathA.data.total)} refusals in ${pathA.data.hours}h`}
-          subtitle="Grouped by the check that stopped it. This is the scheduler only — it says nothing about the brain."
+          subtitle="Grouped by the check that stopped it. This is the scheduler only — it says nothing about the brain. `agent-allowed` rows older than the ownership fix are the sweep evaluating profiles it does not own; it now skips them, so that bucket should stop growing."
         >
           <Table head={<><Th>Check</Th><Th>Count</Th><Th>Profile</Th><Th>Last</Th><Th>Reason</Th></>}>
             {pathA.data.buckets.map((bucket) => (
@@ -272,7 +272,7 @@ export default function ExecutionPage() {
       ) : profiles.data.length === 0 ? (
         <Panel><Empty>No execution profile exists.</Empty></Panel>
       ) : (
-        <Panel title={`${profiles.data.length} profile(s)`} subtitle="Which executor owns each one is the `agent` column.">
+        <Panel title={`${profiles.data.length} profile(s)`} subtitle="The `agent` column is which executor owns it. An `autonomous-brain` profile is skipped by the scheduler sweep, not refused by it — Path B runs those, so an empty Path A record for one is correct rather than a dead agent.">
           <Table
             head={
               <>
