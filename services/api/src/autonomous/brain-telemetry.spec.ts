@@ -20,7 +20,8 @@ import type {
   AgentRunEndEvent,
   AgentRunStartEvent,
 } from '@tradew/ai-core';
-import { BrainObserverService } from './brain-observer.service';
+import { BrainObserverService, OBSERVE_MS } from './brain-observer.service';
+import { RECENCY_SECONDS } from '../admin/admin.service';
 
 const NOW = new Date('2026-12-04T05:00:00.000Z');
 
@@ -281,5 +282,21 @@ describe('the brain reports what each agent did', () => {
     await h.service.observeTick(NOW);
 
     expect(states('autonomous-position-manager')).toEqual(['thinking', 'done']);
+  });
+});
+
+describe('the console can actually see a polled loop', () => {
+  it('looks back further than the brain’s own cadence', () => {
+    // `agentStates` decides what "right now" means. Sentinel's 30 s default is
+    // right for a request-driven system; against a 60-second loop it reports
+    // every agent idle for most of every minute, which reads "between passes"
+    // as "not running" — the exact confusion this screen exists to end.
+    expect(RECENCY_SECONDS.autonomous! * 1000).toBeGreaterThan(OBSERVE_MS);
+  });
+
+  it('still goes grey within a few minutes of a loop that really stopped', () => {
+    // A window so wide that a dead loop looks alive is no better than one so
+    // narrow that a live one looks dead.
+    expect(RECENCY_SECONDS.autonomous! * 1000).toBeLessThanOrEqual(OBSERVE_MS * 3);
   });
 });

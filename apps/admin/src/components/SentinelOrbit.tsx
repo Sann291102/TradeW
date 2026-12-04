@@ -98,6 +98,22 @@ export function SentinelOrbit({ system = 'sentinel' }: { system?: string }) {
     : ((orchestrator?.state as AgentState) ?? 'idle');
   const busy = agents.some((a) => a.state !== 'idle' && a.state !== 'done') || orchestratorState !== 'idle';
 
+  // ---- Not every system has a centre -------------------------------------
+  //
+  // This component was written for Sentinel, where `orchestrator` is a real
+  // agent and the only user-facing voice, so the core was hard-coded to it.
+  // The autonomous brain has no orchestrator: its three agents run in sequence
+  // inside one loop pass and no node speaks for them.
+  //
+  // Left as it was, the brain's orbit drew a core labelled "Orchestrator"
+  // reporting `idle` forever — a node for code that does not exist, asserting
+  // a state it had not measured. That is the same fault this screen exists to
+  // end, so the core now describes whichever is true: the orchestrator, or the
+  // loop whose pass the agents belong to.
+  const hasCentre = orchestrator != null;
+  const centreLabel = orchestrator?.label ?? 'Loop pass';
+  const centreState: string = hasCentre ? orchestratorState : busy ? 'running' : 'idle';
+
   const RADIUS = 210;
   const DURATION = 34;
 
@@ -106,7 +122,9 @@ export function SentinelOrbit({ system = 'sentinel' }: { system?: string }) {
       <div className="admin-card relative overflow-hidden rounded-xl border border-white/[0.07] bg-white/[0.02] backdrop-blur-sm">
         <header className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
           <div>
-            <h2 className="text-[12.5px] font-semibold tracking-wide">Sentinel Orchestrator</h2>
+            <h2 className="text-[12.5px] font-semibold tracking-wide">
+              {hasCentre ? 'Sentinel Orchestrator' : 'Agent orbit'}
+            </h2>
             <p className="text-[11px] text-muted">
               {agents.length} agents · {busy ? 'run in progress' : 'idle'}
             </p>
@@ -121,7 +139,7 @@ export function SentinelOrbit({ system = 'sentinel' }: { system?: string }) {
           className="admin-orbit relative mx-auto"
           style={{ height: 520, width: '100%', maxWidth: 620 }}
           role="img"
-          aria-label={`Sentinel agent orbit. Orchestrator is ${orchestratorState}. ${agents.map((a) => `${a.label} is ${a.state}`).join('. ')}`}
+          aria-label={`Agent orbit. ${centreLabel} is ${centreState}. ${agents.map((a) => `${a.label} is ${a.state}`).join('. ')}`}
         >
           <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 620 520" aria-hidden>
             {agents.map((agent, i) => {
@@ -172,8 +190,8 @@ export function SentinelOrbit({ system = 'sentinel' }: { system?: string }) {
                 <span className="admin-core__band admin-core__band--b" />
               </div>
               <div className="text-center">
-                <div className="text-[12px] font-semibold">Orchestrator</div>
-                <div className="text-[10.5px] uppercase tracking-[0.12em] text-teal">{orchestratorState}</div>
+                <div className="text-[12px] font-semibold">{centreLabel}</div>
+                <div className="text-[10.5px] uppercase tracking-[0.12em] text-teal">{centreState}</div>
                 {activeRun?.symbol && <div className="mt-0.5 text-[10.5px] text-muted">{activeRun.symbol}</div>}
               </div>
             </div>

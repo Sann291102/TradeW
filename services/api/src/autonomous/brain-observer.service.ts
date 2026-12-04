@@ -97,7 +97,9 @@ const SCANNER_AGENT = 'autonomous-setup-scanner';
 const OBSERVE_JOB = 'autonomous-observe';
 const RESOLVE_JOB = 'autonomous-resolve';
 
-const OBSERVE_MS = 60_000;
+/** Exported so the console's recency window can be asserted against it.
+ *  See `RECENCY_SECONDS` in `admin.service.ts`. */
+export const OBSERVE_MS = 60_000;
 const RESOLVE_MS = 300_000;
 
 /** May the brain watch, decide and journal? Independent of execution. */

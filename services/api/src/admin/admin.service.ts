@@ -377,7 +377,23 @@ export class AdminService {
    * was last doing — an orbit that shows an agent eternally "thinking" because
    * it thought once an hour ago is worse than one that admits it is quiet.
    */
-  async agentStates(system = 'sentinel', recencySeconds = 30) {
+  /**
+   * What each of a system's agents is doing right now.
+   *
+   * ## The recency window must exceed the system's own cadence
+   *
+   * `recencySeconds` decides what "right now" means, and 30 was chosen for
+   * Sentinel, which is REQUEST-DRIVEN: an agent that reported nothing in the
+   * last half-minute genuinely is not working.
+   *
+   * A polled loop is different. The autonomous brain ticks every 60 s and a
+   * pass finishes in well under that, so a 30-second window would report all
+   * three of its agents `idle` for most of every minute — reading "between
+   * passes" as "not running", which is the precise confusion this screen
+   * exists to end. The window is therefore per-system, and for a loop it is
+   * set from the loop's own interval rather than guessed.
+   */
+  async agentStates(system = 'sentinel', recencySeconds = RECENCY_SECONDS[system] ?? 30) {
     const cutoff = new Date(Date.now() - recencySeconds * 1000);
     const recent = await this.prisma.agentActivity.findMany({
       where: { system, createdAt: { gte: cutoff } },
@@ -847,5 +863,16 @@ const KNOWN_AGENTS: Record<string, Array<{ name: string; label: string; role: st
   ],
 };
 
-/** The orbit needs to know which node is the centre. */
+/**
+ * How far back `agentStates` looks, per system.
+ *
+ * `autonomous` is 150 s against an `OBSERVE_MS` of 60 s — two and a half
+ * passes, so one slow or skipped pass does not flip the whole orbit to idle
+ * while a loop that has genuinely stopped still goes grey within about three
+ * minutes. Sentinel keeps the request-driven default; see `agentStates`.
+ */
+export const RECENCY_SECONDS: Record<string, number> = { autonomous: 150 };
+
+/** The orbit needs to know which node is the centre. Sentinel has one; a
+ *  polled loop like the autonomous brain does not. */
 export const ORCHESTRATOR = 'orchestrator';
