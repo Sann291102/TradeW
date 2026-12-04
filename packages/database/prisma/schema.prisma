@@ -5345,6 +5345,36 @@ model AutonomousTrade {
   /// What the fill model assumed, so a result can be reproduced.
   executionAssumptions Json?
 
+  /// ── WHY THIS TRADE ──────────────────────────────────────────────────────
+  /// Every other column says WHAT was traded. These two say why, and who
+  /// decided.
+  ///
+  /// `origin` is what wrote the row. Until it existed, a row created by
+  /// `scripts/verify-trade-lifecycle.ts` to prove the lifecycle works was
+  /// indistinguishable from a trade an agent decided on, so `brain:report`
+  /// had to tell them apart by matching a setup NAME -- and the learning
+  /// cycle could not tell them apart at all. Null on every row written before
+  /// this column: honestly "not recorded", never a guessed default, because a
+  /// blanket 'agent' would have relabelled the two verification rows as
+  /// agent decisions. Set on every row written since.
+  ///   'agent'        the autonomous brain decided this trade.
+  ///   'verification' a verification script wrote it to prove a path works.
+  ///   'backfill'     reconstructed after the fact by a repair script.
+  origin         String?
+  /// One readable sentence saying why the trade was taken, composed at the
+  /// moment of the decision from the facts that drove it: the setup and its
+  /// quality, the regime and bias, how the index view was expressed as a
+  /// contract, the plan and its reward:risk, and what it risked against the
+  /// budget it had.
+  ///
+  /// Composed at creation and NEVER written afterwards. A reason assembled
+  /// later from stored columns is a reconstruction, and reads identically to
+  /// one that was recorded -- so a historical row stays null rather than
+  /// receiving a plausible explanation nobody gave at the time. The structured
+  /// facts remain in their own columns (`plannedRR`, `sizingRationale`,
+  /// `premiumTranslation`); this is the version a person can read.
+  decisionReason String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -5352,6 +5382,8 @@ model AutonomousTrade {
   @@index([market, createdAt])
   @@index([symbol, createdAt])
   @@index([brainVersion, createdAt])
+  /// The report's "which of these were real decisions" question.
+  @@index([origin, createdAt])
 }
 
 // ============================================================================

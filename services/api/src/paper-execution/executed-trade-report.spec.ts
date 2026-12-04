@@ -15,7 +15,13 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { exclusionReason, splitForReport, summariseExecuted } from './executed-trade-report';
+import {
+  countsAsInferred,
+  exclusionReason,
+  isDecisionByAgent,
+  splitForReport,
+  summariseExecuted,
+} from './executed-trade-report';
 import type { ClassifiableTrade } from './autonomous-journal';
 
 /** A closed, long, properly-priced trade — the only kind that may be averaged. */
@@ -188,6 +194,39 @@ describe('why a row was excluded', () => {
     const reasons = populations.map(exclusionReason);
     expect(new Set(reasons).size).toBe(populations.length);
     for (const r of reasons) expect(r.length).toBeGreaterThan(0);
+  });
+});
+
+describe('whose decision a trade was', () => {
+  it('READS the recorded origin rather than guessing at it', () => {
+    expect(isDecisionByAgent({ origin: 'agent', setupId: 'anything-at-all' })).toBe(true);
+    expect(isDecisionByAgent({ origin: 'verification', setupId: 'agent-trend-momentum' })).toBe(false);
+    expect(isDecisionByAgent({ origin: 'backfill', setupId: 'agent-trend-momentum' })).toBe(false);
+  });
+
+  it('lets the recorded origin OVERRULE the legacy name list', () => {
+    // The point of recording it. A row explicitly marked 'agent' is an agent
+    // decision even if its setup happens to be named like a fixture, and a row
+    // marked 'verification' is not one however ordinary its setup looks.
+    expect(isDecisionByAgent({ origin: 'agent', setupId: 'lifecycle-proof' })).toBe(true);
+  });
+
+  it('falls back to the name list ONLY when no origin was recorded', () => {
+    expect(isDecisionByAgent({ origin: null, setupId: 'lifecycle-proof' })).toBe(false);
+    expect(isDecisionByAgent({ origin: null, setupId: 'agent-trend-momentum' })).toBe(true);
+  });
+
+  it('flags a row whose provenance had to be inferred, so the report can say so', () => {
+    // Inferring from a setup name is weaker evidence than reading a column,
+    // and a reader is entitled to know which of the two they are looking at.
+    expect(countsAsInferred({ origin: null, setupId: 'lifecycle-proof' })).toBe(true);
+    expect(countsAsInferred({ origin: 'verification', setupId: 'lifecycle-proof' })).toBe(false);
+  });
+
+  it('treats an unrecognised origin as not an agent decision', () => {
+    // Fail closed. An origin nobody here knows how to read must not be
+    // silently counted as a strategy result.
+    expect(isDecisionByAgent({ origin: 'something-new', setupId: 'agent-trend-momentum' })).toBe(false);
   });
 });
 

@@ -195,7 +195,12 @@ async function main(): Promise<void> {
 
   // ── 3. THE REAL EXECUTION PATH -------------------------------------------
   const candidate = { ...scan.candidates[0], symbol, market: scan.market, plan, accepted: true, quality: 100 } as never;
-  const result = await execution.execute(candidateRow.id, candidate, now);
+  // 'verification', NOT the default 'agent'. This script drives the real
+  // executor, so the rows it leaves behind are written by production code and
+  // used to be indistinguishable from trades the brain decided on — two of
+  // them are in the learning dataset and move its measured expectancy. Saying
+  // what they are is the whole point of the column.
+  const result = await execution.execute(candidateRow.id, candidate, 'verification', now);
 
   console.log('');
   console.log(`  ${B}Gates${X}`);
@@ -227,7 +232,7 @@ async function main(): Promise<void> {
   step(11, 'tradable R:R >= 3', Number(trade.plannedRR) >= 3, `${trade.plannedRR}R on ${trade.tradedSymbol}`);
 
   // ── 4. Idempotency --------------------------------------------------------
-  const second = await execution.execute(candidateRow.id, candidate, now);
+  const second = await execution.execute(candidateRow.id, candidate, 'verification', now);
   step(12, 'repeated execution is a no-op', second.refusal === 'already-executed' && second.tradeId === trade.id, `${second.refusal}`);
 
   // ── 5. The order actually exists in the paper book ------------------------

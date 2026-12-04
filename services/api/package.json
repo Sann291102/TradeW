@@ -37,7 +37,9 @@
     "session": "ts-node --transpile-only -P tsconfig.json scripts/session-view.ts",
     "verify:trade": "ts-node --transpile-only -P tsconfig.json scripts/verify-trade-provenance.ts",
     "watch:trades": "ts-node --transpile-only -P tsconfig.json scripts/watch-trades.ts",
-    "billing:sync": "ts-node --transpile-only -P tsconfig.json scripts/stripe-sync-catalog.ts"
+    "billing:sync": "ts-node --transpile-only -P tsconfig.json scripts/stripe-sync-catalog.ts",
+    "//trades:label-origins": "Record the provenance of AutonomousTrade rows written before `origin` existed. Labels ONLY setup ids known not to be strategies (lifecycle-proof); everything else keeps null rather than being assumed an agent decision. Dry run by default; --apply writes, inside a transaction, with an AuditEvent.",
+    "trades:label-origins": "ts-node --transpile-only -P tsconfig.json scripts/label-trade-origins.ts"
   },
   "prisma": {
     "schema": "../../packages/database/prisma/schema.prisma"
