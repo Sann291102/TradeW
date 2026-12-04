@@ -112,22 +112,55 @@ export function exclusionReason(population: TradePopulation): string {
 }
 
 /**
- * Setup ids that are NOT strategies.
+ * Setup ids that are NOT strategies — the FALLBACK, for rows written before
+ * `AutonomousTrade.origin` existed.
  *
- * `verify-trade-lifecycle.ts` writes real `AutonomousTrade` rows with
- * `setupId: 'lifecycle-proof'` to prove the lifecycle works. Those rows carry
- * genuine fills and priced exits, so they are correctly "measured" — the
- * classifier is right to keep them — but they are not evidence about any
- * strategy, and they move the headline: the population reads +0.05R over ten
- * trades with one of them in it and +0.02R over nine without.
+ * `verify-trade-lifecycle.ts` drives the real executor with a synthetic
+ * candidate to prove the lifecycle works, so the rows it leaves behind are
+ * written by production code and were indistinguishable from trades the brain
+ * decided on. They carry genuine fills and priced exits, so they are correctly
+ * "measured" — the classifier is right to keep them — but they are not
+ * evidence about any strategy, and at the current sample size one of them
+ * moves the headline from +0.02R to +0.05R.
  *
- * They are NOT filtered out here. Dropping rows on a name is how a dataset
- * quietly becomes the one you wanted; the report names them instead and prints
- * both figures, so a reader can decide. Whether a verification script should
- * be writing into the live learning dataset at all is a separate question, and
- * the owner's.
+ * Matching a setup NAME is a poor way to know that, which is why `origin` now
+ * records it as data: see `isDecisionByAgent` below. This list remains ONLY
+ * for rows that predate the column, whose origin is genuinely null. Do not add
+ * to it — set `origin` at the call site instead.
+ *
+ * Nothing here filters rows out. Dropping rows on a name is how a dataset
+ * quietly becomes the one you wanted; the report names them and prints both
+ * figures so a reader can decide. Whether a verification script should write
+ * into the live learning dataset at all is a separate question, and the
+ * owner's.
  */
-export const NON_STRATEGY_SETUP_IDS: readonly string[] = ['lifecycle-proof'];
+export const LEGACY_NON_STRATEGY_SETUP_IDS: readonly string[] = ['lifecycle-proof'];
+
+/** A row's recorded provenance, plus the setup id for the legacy fallback. */
+export interface TradeProvenance {
+  /** `AutonomousTrade.origin`. Null on a row written before it existed. */
+  origin: string | null;
+  setupId: string;
+}
+
+/**
+ * Was this trade a decision an AGENT made?
+ *
+ * Prefers the recorded `origin`, because that is the answer rather than a
+ * guess at it. Falls back to the setup-name list only where `origin` is null —
+ * a row written before the column existed — and the report says when it has
+ * had to do that, so a reader knows which rows were identified and which were
+ * inferred.
+ */
+export function isDecisionByAgent(trade: TradeProvenance): boolean {
+  if (trade.origin != null) return trade.origin === 'agent';
+  return !LEGACY_NON_STRATEGY_SETUP_IDS.includes(trade.setupId);
+}
+
+/** Rows whose provenance was inferred from a name rather than read. */
+export function countsAsInferred(trade: TradeProvenance): boolean {
+  return trade.origin == null;
+}
 
 export interface ExecutedSummary {
   /** How many trades the figures below are computed from. */

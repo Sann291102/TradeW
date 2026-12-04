@@ -39,7 +39,8 @@
 
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import type { TradeCandidate } from '@tradew/strategy-core';
+import { PREMIUM_RR_FLOOR, type TradeCandidate } from '@tradew/strategy-core';
+import { composeTradeReason, type TradeOrigin } from './trade-reason';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrderService } from '../sim/order.service';
 import { MarketPriceService } from '../sim/market-price.service';
@@ -131,9 +132,27 @@ export class AutonomousExecutionService {
    * Both are required — the row is what makes execution idempotent, the
    * decision is what carries the plan.
    */
+  /**
+   * @param origin What is asking for this trade.
+   *
+   *   A PARAMETER rather than a constant, because this service cannot know the
+   *   answer: `scripts/verify-trade-lifecycle.ts` drives this very method with
+   *   a synthetic candidate to prove the path works, so its rows are written
+   *   by the real executor and were indistinguishable from decisions. Two of
+   *   them sit in the learning dataset. A hardcoded `'agent'` would have
+   *   labelled them as agent decisions, which is worse than the unlabelled
+   *   state it replaced.
+   *
+   *   REQUIRED, and placed before `now` so that it can be. A default of
+   *   `'agent'` would be exactly the guess this column exists to remove — a
+   *   new caller would silently inherit it — so the compiler is made to ask
+   *   instead, the same way the `never` check in `classifyAutonomousTrade`
+   *   makes it ask about a new population.
+   */
   async execute(
     candidateId: string,
     candidate: TradeCandidate,
+    origin: TradeOrigin,
     now: Date = new Date(),
   ): Promise<ExecutionResult> {
     const checks: ExecutionResult['checks'] = [];
@@ -438,6 +457,35 @@ export class AutonomousExecutionService {
           calculatedQuantity: sizing.calculatedQuantity,
           approvedQuantity: sizing.quantity,
           sizingRationale: sizing.steps as unknown as Prisma.InputJsonValue,
+          // WHY this trade, and WHO decided it. Composed here, at the decision,
+          // from the facts in hand — never afterwards, because a reason
+          // reconstructed from the stored columns would read exactly like one
+          // that was recorded and there would be no telling them apart.
+          origin,
+          decisionReason: composeTradeReason({
+            setupId: candidate.setupId,
+            setupName: candidate.setupName,
+            quality: candidate.quality,
+            symbol: candidate.symbol,
+            regime: candidate.regime,
+            bias: candidate.bias,
+            indexDirection: candidate.plan.direction,
+            tradedSymbol: contract.tradedSymbol,
+            optionType: contract.optionType,
+            entry: contract.tradable.entry,
+            stop: contract.tradable.stop,
+            target: contract.tradable.target,
+            rewardRisk: contract.tradable.rr,
+            // Named so a reader can CHECK the floor was cleared rather than
+            // take it on trust. This is the premium floor the owner set to 2.0,
+            // which is the one the tradable plan was actually measured against
+            // — not the index plan's.
+            rewardRiskFloor: contract.optionType ? PREMIUM_RR_FLOOR : null,
+            lots: sizing.lots,
+            lotSize: instrument.lotSize,
+            riskAmount: sizing.stopDistance * sizing.quantity,
+            riskBudget: sizing.riskBudget,
+          }),
           orderStatus: 'PENDING',
           positionStatus: 'PENDING',
           currentStop: new Prisma.Decimal(contract.tradable.stop),

@@ -334,7 +334,7 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
               // reached — and the outer catch recorded nothing against it.
               let outcome: Awaited<ReturnType<AutonomousExecutionService['execute']>>;
               try {
-                outcome = await this.execution.execute(row, candidate, now);
+                outcome = await this.execution.execute(row, candidate, 'agent', now);
               } catch (err) {
                 executionErrors += 1;
                 const detail = `execute() threw: ${err instanceof Error ? err.message : String(err)}`;

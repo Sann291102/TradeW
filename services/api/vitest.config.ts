@@ -164,6 +164,13 @@ export default defineConfig({
       'src/paper-execution/autonomous-journal.spec.ts',
       // Phase 6.5 — which table each reader actually reads.
       'src/paper-execution/learning-source.spec.ts',
+      // WHY a trade was taken, written at the moment it was taken. Asserts
+      // that the sentence states the deciding facts and NO outcome (it is
+      // composed before the order is placed, so it cannot know one), and that
+      // the bearish-read-is-a-long-put translation is spelled out — glossing
+      // over it is what made the position manager exit a put on the tick it
+      // opened.
+      'src/autonomous/trade-reason.spec.ts',
       // And which ROWS a reader may average. brain:report printed -74.49R
       // expectancy over a population measuring +0.05R, because two closed rows
       // carried an exit booked at zero and it averaged them in while the

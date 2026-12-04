@@ -181,7 +181,7 @@ describe('the execution switch', () => {
     for (const value of ['false', '1', 'TRUE', '']) {
       process.env.AUTONOMOUS_ENGINE_ENABLED = value;
       const h = harness();
-      const out = await h.service.execute('cand-1', candidate(), NOW);
+      const out = await h.service.execute('cand-1', candidate(), 'agent', NOW);
       expect(out.executed).toBe(false);
       expect(out.refusal).toBe('execution-disabled');
       expect(h.placed).toEqual([]);
@@ -190,8 +190,8 @@ describe('the execution switch', () => {
 
   it('refuses a candidate that was not accepted, or carries no plan', async () => {
     const h = harness();
-    expect((await h.service.execute('c', candidate({ accepted: false }), NOW)).refusal).toBe('no-plan');
-    expect((await h.service.execute('c', candidate({ plan: null }), NOW)).refusal).toBe('no-plan');
+    expect((await h.service.execute('c', candidate({ accepted: false }), 'agent', NOW)).refusal).toBe('no-plan');
+    expect((await h.service.execute('c', candidate({ plan: null }), 'agent', NOW)).refusal).toBe('no-plan');
     expect(h.placed).toEqual([]);
   });
 });
@@ -199,7 +199,7 @@ describe('the execution switch', () => {
 describe('idempotency', () => {
   it('never places a second order for a candidate that already traded', async () => {
     const h = harness({ existingTrade: { id: 'trade-existing', entryOrderId: 'order-existing' } });
-    const out = await h.service.execute('cand-1', candidate(), NOW);
+    const out = await h.service.execute('cand-1', candidate(), 'agent', NOW);
 
     expect(out.executed).toBe(false);
     expect(out.refusal).toBe('already-executed');
@@ -211,7 +211,7 @@ describe('idempotency', () => {
     // Ordering matters: an unclaimed order is a position nobody manages, while
     // a claimed row with no order is a visible, repairable inconsistency.
     const h = harness();
-    await h.service.execute('cand-1', candidate(), NOW);
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
     expect(h.prisma.autonomousTrade.create).toHaveBeenCalled();
     expect(h.created[0]).toMatchObject({ candidateId: 'cand-1', orderStatus: 'PENDING' });
     expect(h.placed).toHaveLength(1);
@@ -223,7 +223,7 @@ describe('idempotency', () => {
     Object.setPrototypeOf(unique, (await import('@prisma/client')).Prisma.PrismaClientKnownRequestError.prototype);
     h.prisma.autonomousTrade.create.mockRejectedValueOnce(unique as never);
 
-    const out = await h.service.execute('cand-1', candidate(), NOW);
+    const out = await h.service.execute('cand-1', candidate(), 'agent', NOW);
     expect(out.refusal).toBe('already-executed');
     expect(h.placed).toEqual([]);
   });
@@ -232,14 +232,14 @@ describe('idempotency', () => {
 describe('fail closed', () => {
   it('refuses on stale data', async () => {
     const h = harness({ stale: true });
-    const out = await h.service.execute('c', candidate(), NOW);
+    const out = await h.service.execute('c', candidate(), 'agent', NOW);
     expect(out.refusal).toBe('stale-data');
     expect(h.placed).toEqual([]);
   });
 
   it('refuses when the venue is closed', async () => {
     const h = harness({ marketOpen: false });
-    const out = await h.service.execute('c', candidate(), NOW);
+    const out = await h.service.execute('c', candidate(), 'agent', NOW);
     // Either the freshness gate or the market gate may catch it first; both
     // are correct and both refuse.
     expect(['market-closed', 'stale-data']).toContain(out.refusal);
@@ -248,7 +248,7 @@ describe('fail closed', () => {
 
   it('refuses when no armed profile exists for the symbol', async () => {
     const h = harness({ profile: null });
-    const out = await h.service.execute('c', candidate(), NOW);
+    const out = await h.service.execute('c', candidate(), 'agent', NOW);
     expect(out.refusal).toBe('no-profile');
     expect(h.placed).toEqual([]);
   });
@@ -257,7 +257,7 @@ describe('fail closed', () => {
     const h = harness({
       contract: { ok: false, reason: 'premium-rr-below-floor', detail: 'contract pays 1.4:1' },
     });
-    const out = await h.service.execute('c', candidate(), NOW);
+    const out = await h.service.execute('c', candidate(), 'agent', NOW);
     expect(out.refusal).toBe('contract-unavailable');
     expect(out.detail).toContain('1.4:1');
     expect(h.placed).toEqual([]);
@@ -265,7 +265,7 @@ describe('fail closed', () => {
 
   it('records the claim as FAILED when the OMS rejects the order', async () => {
     const h = harness({ orderThrows: 'insufficient funds' });
-    const out = await h.service.execute('c', candidate(), NOW);
+    const out = await h.service.execute('c', candidate(), 'agent', NOW);
     expect(out.executed).toBe(false);
     expect(out.refusal).toBe('order-failed');
     expect(h.prisma.autonomousTrade.update).toHaveBeenCalled();
@@ -276,7 +276,7 @@ describe('NO CHASING', () => {
   it('refuses when price has already run past the planned entry', async () => {
     // Planned premium entry 150, risk 30. A 0.25R limit allows 7.5 of drift.
     const h = harness({ ltp: 150 + 30 * (MAX_ENTRY_DRIFT_R + 0.2) });
-    const out = await h.service.execute('c', candidate(), NOW);
+    const out = await h.service.execute('c', candidate(), 'agent', NOW);
 
     expect(out.refusal).toBe('entry-missed');
     expect(out.detail).toContain('NOT chasing');
@@ -285,7 +285,7 @@ describe('NO CHASING', () => {
 
   it('still enters inside the drift allowance', async () => {
     const h = harness({ ltp: 150 + 30 * (MAX_ENTRY_DRIFT_R - 0.05) });
-    const out = await h.service.execute('c', candidate(), NOW);
+    const out = await h.service.execute('c', candidate(), 'agent', NOW);
     expect(out.refusal).toBeNull();
     expect(h.placed).toHaveLength(1);
   });
@@ -294,13 +294,13 @@ describe('NO CHASING', () => {
     // A better entry than planned is not chasing — the validated reward:risk
     // has improved, not decayed.
     const h = harness({ ltp: 150 - 30 * 2 });
-    const out = await h.service.execute('c', candidate(), NOW);
+    const out = await h.service.execute('c', candidate(), 'agent', NOW);
     expect(out.refusal).not.toBe('entry-missed');
   });
 
   it('never rewrites the plan to make a missed entry work', async () => {
     const h = harness({ ltp: 150 + 30 });
-    await h.service.execute('c', candidate(), NOW);
+    await h.service.execute('c', candidate(), 'agent', NOW);
     // Nothing was claimed and nothing was placed — the setup simply expires.
     expect(h.prisma.autonomousTrade.create).not.toHaveBeenCalled();
     expect(h.placed).toEqual([]);
@@ -310,7 +310,7 @@ describe('NO CHASING', () => {
 describe('what it writes when it does trade', () => {
   it('persists both the index plan and the tradable plan', async () => {
     const h = harness();
-    await h.service.execute('cand-1', candidate(), NOW);
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
     const row = h.created[0];
 
     // The translation is auditable because both ends are stored.
@@ -324,7 +324,7 @@ describe('what it writes when it does trade', () => {
 
   it('persists the sizing working, so a quantity can be re-derived', async () => {
     const h = harness();
-    await h.service.execute('cand-1', candidate(), NOW);
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
     const row = h.created[0];
     expect(Number(row.riskBudget)).toBeGreaterThan(0);
     expect(Number(row.stopDistance)).toBeGreaterThan(0);
@@ -334,7 +334,7 @@ describe('what it writes when it does trade', () => {
 
   it('places a BUY through the paper OMS with a lot-aligned quantity', async () => {
     const h = harness();
-    await h.service.execute('cand-1', candidate(), NOW);
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
     const order = h.placed[0];
     expect(order).toMatchObject({ symbol: 'NIFTY:20260915:23450:CE', side: 'BUY' });
     expect((order.quantity as number) % 65).toBe(0);
@@ -350,13 +350,13 @@ describe('what it writes when it does trade', () => {
     // set, and every order the brain has placed was indistinguishable from one
     // a human placed. On the only path that has actually been filling orders.
     const h = harness();
-    await h.service.execute('cand-1', candidate(), NOW);
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
     expect(h.placed[0]).toMatchObject({ placedByAgent: AUTONOMOUS_AGENT });
   });
 
   it('seeds the high-water mark at the ACTUAL fill, not the planned entry', async () => {
     const h = harness();
-    await h.service.execute('cand-1', candidate(), NOW);
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
     const update = h.prisma.autonomousTrade.update.mock.calls[0]![0];
     expect(update.data.actualFillPrice).toBe(151);
     expect(update.data.highWaterPrice).toBe(151);
@@ -384,11 +384,44 @@ describe('the option position is LONG in premium space', () => {
       },
     };
     const h = harness({ contract: putContract });
-    await h.service.execute('cand-put', bearish, NOW);
+    await h.service.execute('cand-put', bearish, 'agent', NOW);
 
     expect(h.created[0].direction).toBe('long');
     // The index view is not lost — `optionType` carries it.
     expect(h.created[0].optionType).toBe('PE');
+  });
+
+  it('writes the origin it was GIVEN, not an assumption about it', async () => {
+    // The whole reason `origin` is a parameter. `verify-trade-lifecycle.ts`
+    // drives this same method, so its rows are written by production code and
+    // were indistinguishable from decisions the brain made — two of them are
+    // in the learning dataset. A hardcoded 'agent' here would relabel them as
+    // agent decisions, which is worse than leaving them unlabelled.
+    const a = harness();
+    await a.service.execute('cand-1', candidate(), 'agent', NOW);
+    expect(a.created[0].origin).toBe('agent');
+
+    const v = harness();
+    await v.service.execute('cand-1', candidate(), 'verification', NOW);
+    expect(v.created[0].origin).toBe('verification');
+  });
+
+  it('writes a decision reason naming the setup, the contract and the plan', async () => {
+    // Composed at the decision and never rewritten, so what lands in the row
+    // is the only version there will ever be. Asserted on the row itself, not
+    // on `composeTradeReason` — a pure-function test would pass while nothing
+    // reached the database.
+    const h = harness();
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
+    const reason = h.created[0].decisionReason as string;
+
+    expect(typeof reason).toBe('string');
+    expect(reason.length).toBeGreaterThan(0);
+    expect(reason).toContain(candidate().setupId);
+    expect(reason).toContain('reward:risk');
+    // It is written BEFORE the order is placed, so it cannot speak of results.
+    expect(reason.toLowerCase()).not.toContain('realised');
+    expect(reason.toLowerCase()).not.toContain('profit');
   });
 
   it('keeps the index direction for a directly-traded instrument', async () => {
@@ -400,7 +433,7 @@ describe('the option position is LONG in premium space', () => {
       contract: { ...goodContract.contract, tradedSymbol: 'GOLD', optionType: null, strike: null, expiry: null },
     };
     const h = harness({ contract: futureContract });
-    await h.service.execute('cand-gold', bearish, NOW);
+    await h.service.execute('cand-gold', bearish, 'agent', NOW);
     expect(h.created[0].direction).toBe('short');
   });
 });
@@ -428,7 +461,7 @@ describe('one open position per symbol', () => {
     const h = harness({
       openOnSymbol: { id: 'trade-0', tradedSymbol: 'NIFTY:20260915:23450:CE', entryAt: new Date('2026-09-10T04:00:00.000Z') },
     });
-    const out = await h.service.execute('cand-2', candidate(), NOW);
+    const out = await h.service.execute('cand-2', candidate(), 'agent', NOW);
 
     expect(out.executed).toBe(false);
     expect(out.refusal).toBe('symbol-already-open');
@@ -439,7 +472,7 @@ describe('one open position per symbol', () => {
     const h = harness({
       openOnSymbol: { id: 'trade-0', tradedSymbol: 'NIFTY:20260915:23450:CE', entryAt: new Date('2026-09-10T04:00:00.000Z') },
     });
-    const out = await h.service.execute('cand-2', candidate(), NOW);
+    const out = await h.service.execute('cand-2', candidate(), 'agent', NOW);
 
     expect(out.detail).toContain('trade-0');
     expect(out.detail).toContain('NIFTY:20260915:23450:CE');
@@ -451,7 +484,7 @@ describe('one open position per symbol', () => {
     const h = harness({
       openOnSymbol: { id: 'trade-0', tradedSymbol: 'NIFTY:20260915:23450:CE', entryAt: new Date('2026-09-10T04:00:00.000Z') },
     });
-    const out = await h.service.execute('cand-2', candidate(), NOW);
+    const out = await h.service.execute('cand-2', candidate(), 'agent', NOW);
 
     expect(out.checks.find((c) => c.id === 'symbol-concurrency')).toEqual(
       expect.objectContaining({ passed: false }),
@@ -460,7 +493,7 @@ describe('one open position per symbol', () => {
 
   it('lets the first position through and records the gate as passed', async () => {
     const h = harness();
-    const out = await h.service.execute('cand-1', candidate(), NOW);
+    const out = await h.service.execute('cand-1', candidate(), 'agent', NOW);
 
     expect(out.checks.find((c) => c.id === 'symbol-concurrency')).toEqual(
       expect.objectContaining({ passed: true }),
@@ -469,7 +502,7 @@ describe('one open position per symbol', () => {
 
   it('looks only for an OPEN position on THIS symbol', async () => {
     const h = harness();
-    await h.service.execute('cand-1', candidate(), NOW);
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
 
     expect(h.prisma.autonomousTrade.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({

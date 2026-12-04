@@ -48,7 +48,8 @@ import {
   exclusionReason,
   splitForReport,
   summariseExecuted,
-  NON_STRATEGY_SETUP_IDS,
+  isDecisionByAgent,
+  countsAsInferred,
 } from '../src/paper-execution/executed-trade-report';
 
 const DIM = '\x1b[2m';
@@ -316,17 +317,15 @@ async function main(): Promise<void> {
       // not evidence about a strategy, and with so few trades one of them
       // moves the headline. Named rather than filtered: dropping rows on a
       // name is how a dataset quietly becomes the one you wanted.
-      const fromScripts = measured.filter((t) => NON_STRATEGY_SETUP_IDS.includes(t.candidate.setupId));
-      if (fromScripts.length > 0) {
+      const prov = (t: (typeof measured)[number]) => ({ origin: t.origin, setupId: t.candidate.setupId });
+      const notAgent = measured.filter((t) => !isDecisionByAgent(prov(t)));
+      if (notAgent.length > 0) {
         const strategyOnly = summariseExecuted(
-          measured
-            .filter((t) => !NON_STRATEGY_SETUP_IDS.includes(t.candidate.setupId))
-            .map((t) => Number(t.realizedR ?? 0)),
+          measured.filter((t) => isDecisionByAgent(prov(t))).map((t) => Number(t.realizedR ?? 0)),
         );
         console.log(
-          `  ${YELLOW}${fromScripts.length} of those ${n} were written by a verification script${RESET} ` +
-            `${DIM}(${[...new Set(fromScripts.map((t) => t.candidate.setupId))].join(', ')}), not by a ` +
-            `strategy.${RESET}`,
+          `  ${YELLOW}${notAgent.length} of those ${n} were not decided by an agent${RESET} ` +
+            `${DIM}(${[...new Set(notAgent.map((t) => t.origin ?? `${t.candidate.setupId}, origin not recorded`))].join('; ')}).${RESET}`,
         );
         console.log(
           `  ${DIM}The agents' own trades alone: ${
@@ -335,6 +334,16 @@ async function main(): Promise<void> {
               : `${strategyOnly.expectancy.toFixed(2)}R over ${strategyOnly.n}`
           }. Whether a verify script should write into this dataset is a separate question.${RESET}`,
         );
+        // Says which rows were IDENTIFIED and which were guessed at. A row
+        // predating `origin` is separated by matching a setup name, which is
+        // weaker evidence, and the reader is entitled to know that.
+        const inferred = notAgent.filter((t) => countsAsInferred(prov(t)));
+        if (inferred.length > 0) {
+          console.log(
+            `  ${DIM}${inferred.length} of those predate AutonomousTrade.origin, so their provenance was ` +
+              `inferred from the setup name rather than read. Run scripts/label-trade-origins.ts to record it.${RESET}`,
+          );
+        }
       }
 
       // Slippage: planned versus what the OMS actually filled at. This is the
