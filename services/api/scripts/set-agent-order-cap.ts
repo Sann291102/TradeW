@@ -35,6 +35,16 @@
  * re-entering the same setup from doing it a thousand times before anyone
  * looks. `--limit 0` is refused for that reason.
  *
+ * ── RAISING THIS ALONE MAY NOT PRODUCE A SINGLE TRADE ──────────────────────
+ *
+ * `ordersToday` counts every `AutonomousTrade` row created today, FAILED rows
+ * included (`gatherFacts`). And the executor creates that row BEFORE calling
+ * `placeOrder`. So while any write to `Order` is failing — as it is whenever
+ * `20261203000000_order_placed_by_agent` has not been applied — each attempt
+ * leaves a FAILED row that still consumes a slot. On 2026-12-04 that is
+ * exactly what used up a cap of 6 before midday. Apply the migrations first;
+ * the cap is the second step, never the first.
+ *
  * No restart is needed: `AutonomousExecutionService` reads `maxOrdersPerDay`
  * off the profile row on every pass.
  */
@@ -46,9 +56,12 @@ import { PrismaService } from '../src/prisma/prisma.service';
 import { istParts } from '../src/paper-execution/execution-identity';
 
 /**
- * Enough that a full session never hits it, small enough to still catch a
- * runaway. The brain placed 6 in roughly half an hour on 2026-12-04, so a
- * 6.5-hour session at that rate is on the order of 80.
+ * High enough that it is not expected to bind in a normal session, low enough
+ * to still stop a runaway. Deliberately NOT derived from an observed trade
+ * rate: at the time of writing the brain had never completed an entry, so
+ * there is no measured rate to derive one from, and a number presented as
+ * evidence-based when it is a judgement call is worse than an honest
+ * judgement call. Override it with `--limit`.
  */
 const DEFAULT_LIMIT = 100;
 
