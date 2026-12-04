@@ -10,6 +10,7 @@ import { ExecutionControlService } from './execution-control.service';
 import { computeDailyDrawdown, computeExposure } from './execution-drawdown';
 import { modelPaperFill, reconcileFill, type PaperFillModel } from './execution-fill';
 import { assessFreshness } from './execution-freshness';
+import { classifyAgentOwnership } from './execution-ownership';
 import { contractSymbol, deriveIdempotencyKey, istParts } from './execution-identity';
 import { countProfileOpenPositions } from './execution-open-positions';
 import {
@@ -700,10 +701,32 @@ export class PaperExecutionService {
   async runAllEnabled(now: Date = new Date()): Promise<ExecutionRunResult[]> {
     const profiles = await this.prisma.executionProfile.findMany({
       where: { enabled: true, environment: 'PAPER' },
-      select: { id: true, name: true },
+      // `agent` is selected so ownership can be decided before a pass is
+      // spent. See the filter below.
+      select: { id: true, name: true, agent: true },
     });
     const results: ExecutionRunResult[] = [];
     for (const profile of profiles) {
+      // ---- Is this profile ours to run? ----------------------------------
+      //
+      // Filtered HERE rather than in the query above, deliberately. The
+      // tempting version is `where: { agent: { in: this.accounts.allowedAgents
+      // } }`, and it would be a trap: `splitEnv` upper-cases
+      // `PAPER_EXECUTION_ALLOWED_AGENTS`, stored agent names are lower-case,
+      // and Prisma compares case-sensitively — so a deployment that set that
+      // variable would match no profile at all and switch this loop off in
+      // silence. Ownership is decided by a pure function over a string instead.
+      //
+      // This is a SKIP, not a refusal: `runProfile` keeps its own
+      // `authorizeAccount` gate untouched, so the operator hand-run route
+      // still reaches it and is still refused there. The sweep simply stops
+      // offering it rows another executor owns — which is what was writing
+      // ~2,880 `ExecutionEvaluationLog` refusals a day.
+      const ownership = classifyAgentOwnership(profile.agent);
+      if (!ownership.schedulerServes) {
+        this.noteSkippedProfile(profile, ownership.claimedBy, ownership.orphanedByCasing);
+        continue;
+      }
       try {
         results.push(await this.runProfile(profile.id, now));
       } catch (err) {
@@ -721,6 +744,41 @@ export class PaperExecutionService {
       }
     }
     return results;
+  }
+
+  /**
+   * Profiles this sweep has already reported skipping, by id.
+   *
+   * The skip is a configuration fact, not an event: it is true on every one of
+   * the 2,880 ticks in a session, and logging it per tick would reproduce in
+   * the log exactly the noise this change removes from the database. One line
+   * per profile per process is the whole useful signal.
+   */
+  private readonly loggedSkips = new Set<string>();
+
+  private noteSkippedProfile(
+    profile: { id: string; name: string; agent: string },
+    claimedBy: string | null,
+    orphanedByCasing: boolean,
+  ): void {
+    if (this.loggedSkips.has(profile.id)) return;
+    this.loggedSkips.add(profile.id);
+    if (orphanedByCasing) {
+      // Owned by NOBODY: Path B selects its agent case-sensitively, so it will
+      // not pick this row up either. Logged as an error because an enabled
+      // profile no executor runs is a silent dead agent, which is the exact
+      // class of fault this work exists to make visible.
+      this.logger.error(
+        `profile ${profile.name} has agent "${profile.agent}", which matches "${claimedBy}" only when case is ` +
+          'ignored. Path B selects case-sensitively, so NO executor will run this profile. ' +
+          `Correct the agent to "${claimedBy}" or disable the profile.`,
+      );
+      return;
+    }
+    this.logger.log(
+      `profile ${profile.name} is owned by ${claimedBy}, not this loop — skipped. ` +
+        'Its executor runs it; this message appears once per process, not once per tick.',
+    );
   }
 
   /**
