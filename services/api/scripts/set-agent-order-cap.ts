@@ -110,6 +110,15 @@ async function main(): Promise<void> {
       id: true, name: true, agent: true, symbol: true, enabled: true,
       maxOrdersPerDay: true, maxOpenPositions: true, maxLossPerDay: true,
       squareOffMinute: true,
+      // Printed because "I see no trades in any account" is usually this:
+      // `placeOrder` books to the profile's `accountUserId`, and
+      // `seed-autonomous-agents.ts` binds synthetic `*@agents.tradew.local`
+      // accounts (SYSTEM_PAPER) unless it was run with an email, which binds a
+      // real person instead (USER_PAPER). A SYSTEM_PAPER trade will never
+      // appear on the operator's own portfolio page — only in the admin
+      // console. Showing the binding here saves guessing which it is.
+      accountScope: true,
+      account: { select: { email: true } },
     },
     orderBy: { name: 'asc' },
   });
@@ -125,6 +134,7 @@ async function main(): Promise<void> {
   for (const p of profiles) {
     const binding = placedToday >= p.maxOrdersPerDay ? '  <- CAP REACHED, refusing entries' : '';
     console.log(`  ${p.enabled ? '[ARMED]' : '[  off ]'} ${p.name}  (${p.agent} / ${p.symbol})`);
+    console.log(`      trades into ${p.account?.email ?? '(unbound)'}  [${p.accountScope}]`);
     console.log(
       `      maxOrdersPerDay ${p.maxOrdersPerDay}${binding}\n` +
         `      maxOpenPositions ${p.maxOpenPositions}  ·  maxLossPerDay ₹${Number(p.maxLossPerDay).toLocaleString('en-IN')}` +
