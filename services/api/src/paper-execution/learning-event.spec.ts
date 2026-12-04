@@ -102,9 +102,10 @@ describe('learning audit events', () => {
     });
 
     it('records a cycle that reviewed profiles and proposed nothing', () => {
-      // THE case this whole mechanism exists for. With fewer than 8 trades in
-      // any one strategy/regime bucket the proposer correctly emits nothing —
-      // and that must not look like a cycle that never ran.
+      // THE case this whole mechanism exists for. Below the proposers' sample
+      // floors — and a profile only ever reads its own symbol's trades — the
+      // cycle correctly emits no candidate, and that must not be allowed to
+      // look like a cycle that never ran.
       const metadata = buildCycleSucceededMetadata({
         sessionDate: '2026-12-04',
         profilesReviewed: 4,

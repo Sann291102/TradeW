@@ -52,8 +52,9 @@ export const LEARNING_EVENT_TYPES: readonly string[] = [
  *
  * `profilesReviewed` and `candidatesCreated` are separate on purpose. A cycle
  * that reviewed four profiles and created no candidate is the EXPECTED result
- * on a small sample — the proposer needs 8 trades in one strategy/regime
- * bucket — and must not be mistaken for a cycle that did nothing.
+ * on a small sample — every proposer in `learning-cycle.ts` is gated on an
+ * accumulated-history floor, and a profile's journal is scoped to its own
+ * symbol — and must not be mistaken for a cycle that did nothing.
  */
 export interface CycleSucceededFacts {
   sessionDate: string;
