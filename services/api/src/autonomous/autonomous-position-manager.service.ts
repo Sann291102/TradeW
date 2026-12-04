@@ -42,6 +42,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OrderService } from '../sim/order.service';
 import { MarketPriceService } from '../sim/market-price.service';
 import { istParts } from '../paper-execution/execution-identity';
+import { parseOptionSymbol } from '../sim/market-price.service';
 import { AUTONOMOUS_AGENT } from './autonomous-execution.service';
 
 /** Minutes before the venue close at which an open position is squared off. */
@@ -60,15 +61,44 @@ export type AutonomousExitReason =
   | 'EXPIRY';
 
 /**
+ * The expiry DATE of a contract, as a `YYYY-MM-DD` string.
+ *
+ * ## The symbol is authoritative; the column is the fallback
+ *
+ * `tradedSymbol` is `UNDERLYING:YYYYMMDD:STRIKE:CE|PE`. The date is in the
+ * contract's own identity, stated unambiguously and independent of any
+ * writer's timezone — which is exactly why `SquareOffService` reads it in
+ * preference to a stored timestamp.
+ *
+ * The stored column cannot be trusted for this on its own. `contract-selector`
+ * writes `${iso}T10:00:00.000Z` (15:30 IST, the expiry-day close), so its UTC
+ * date happens to equal the expiry date — but `verify-paper-execution.ts`
+ * writes `${expiry}T00:00:00+05:30`, which is **18:30Z on the day BEFORE**.
+ * A reader taking the UTC date off a value stored that way would see the wrong
+ * day, and the consequence is not cosmetic: the gate below would fire on the
+ * morning of a live contract's real expiry and strip the position of its stop,
+ * its target and its trail for the whole session.
+ *
+ * So the symbol is parsed first and the column is used only when it will not
+ * parse.
+ */
+export function contractExpiryDate(
+  tradedSymbol: string | null | undefined,
+  expiry: Date | null | undefined,
+): string | null {
+  const parsed = tradedSymbol == null ? null : parseOptionSymbol(tradedSymbol);
+  if (parsed) return parsed.expiryIso;
+  return expiry == null ? null : expiry.toISOString().slice(0, 10);
+}
+
+/**
  * Has this contract outlived its expiry?
  *
  * ## Why the comparison is between DATES and not instants
  *
- * `AutonomousTrade.expiry` is written from the contract's expiry date as UTC
- * midnight (`market-price.service.ts`), while a session close is an IST
- * wall-clock time. Comparing the two as instants invites exactly the error
- * `SquareOffService` warns about — reading the stored timestamp a day out and
- * declaring a live contract dead on the morning of its real expiry.
+ * A session close is an IST wall-clock time while the stored expiry is an
+ * instant whose timezone depends on who wrote it (see `contractExpiryDate`).
+ * Comparing them as instants invites the error `SquareOffService` warns about.
  *
  * So this asks a question no timezone can distort: is the IST calendar day
  * STRICTLY LATER than the expiry date? On expiry day itself the answer is no
@@ -76,9 +106,13 @@ export type AutonomousExitReason =
  * trades, and the venue square-off closes it. From the next day onward the
  * contract definitively does not exist, whatever the hour.
  */
-export function contractExpired(expiry: Date | null | undefined, now: Date): boolean {
-  if (expiry == null) return false;
-  return istParts(now).dayKey > expiry.toISOString().slice(0, 10);
+export function contractExpired(
+  trade: { tradedSymbol?: string | null; expiry?: Date | null },
+  now: Date,
+): boolean {
+  const date = contractExpiryDate(trade.tradedSymbol, trade.expiry);
+  if (date == null) return false;
+  return istParts(now).dayKey > date;
 }
 
 export interface ManageSummary {
@@ -157,7 +191,7 @@ export class AutonomousPositionManagerService {
     // price the contract at 15:10 and correctly holds, the platform sweep
     // closes or cash-settles the position five minutes later and nothing
     // writes that back here. The position is gone; the row is not.
-    if (contractExpired(trade.expiry, now)) {
+    if (contractExpired(trade, now)) {
       return this.closeExpiredContract(trade, now);
     }
 
@@ -540,12 +574,17 @@ export class AutonomousPositionManagerService {
    *
    * Returns `'exited'` when the row was reconciled, `'held'` when it was not.
    */
+  /**
+   * Expired trades already reported as still held, by trade id. See the
+   * `still holds` branch below.
+   */
+  private readonly loggedStuckExpiries = new Set<string>();
+
   private async closeExpiredContract(
     trade: Prisma.AutonomousTradeGetPayload<Record<string, never>>,
     now: Date,
   ): Promise<'held' | 'exited'> {
-    const expiredOn = trade.expiry?.toISOString().slice(0, 10) ?? 'an unknown date';
-    const detail = `Contract expired on ${expiredOn}; reconciled from the order book.`;
+    const expiredOn = contractExpiryDate(trade.tradedSymbol, trade.expiry) ?? 'an unknown date';
 
     // The LOCAL instrument row, never `resolveInstrument` — that reaches the
     // live bridge, and the bridge is precisely what no longer lists this
@@ -586,6 +625,11 @@ export class AutonomousPositionManagerService {
     });
 
     if ((held?.quantity ?? 0) !== 0) {
+      // Once per trade per process. This condition is true on every pass for
+      // as long as it lasts, and at the observe cadence that is a log line
+      // repeated indefinitely for one unresolved position.
+      if (this.loggedStuckExpiries.has(trade.id)) return 'held';
+      this.loggedStuckExpiries.add(trade.id);
       this.logger.error(
         `${trade.tradedSymbol}: contract expired on ${expiredOn} but the account still holds ` +
           `${held?.quantity}. SquareOffService should have cash-settled this at intrinsic value; it ` +
@@ -596,33 +640,68 @@ export class AutonomousPositionManagerService {
       return 'held';
     }
 
-    // The real closing fill. A long is closed by a SELL, a short by a BUY —
-    // the same relation `close()` relies on. Newest first, and never earlier
-    // than this trade's own entry, so a previous round-trip on the same
-    // contract cannot be mistaken for this one's exit.
+    // ---- The real closing fill -------------------------------------------
+    //
+    // The brain's entry is always a BUY, so its exit is always a SELL — the
+    // same thing `close()` hard-codes. `direction` is NOT used to derive this:
+    // for every option trade it is written as `'long'` regardless of the index
+    // view (a bearish read is a long PUT, `autonomous-execution.service.ts`),
+    // so deriving a side from it would be a second, weaker statement of a fact
+    // the entry path already fixes.
+    //
+    // The entry order is excluded BY ID rather than only by time. `placedAt`
+    // ordering alone would leave the entry eligible whenever it shares the
+    // side, and booking an entry price as an exit price would report a trade
+    // that closed exactly where it opened — a zero-P&L fiction, in the ledger,
+    // on the money path.
     const closing = await this.prisma.order.findFirst({
       where: {
         userId: profile.accountUserId,
         instrumentId: instrument.id,
         status: 'FILLED',
-        side: trade.direction === 'long' ? 'SELL' : 'BUY',
+        side: 'SELL',
+        ...(trade.entryOrderId ? { id: { not: trade.entryOrderId } } : {}),
         ...(trade.entryAt ? { placedAt: { gte: trade.entryAt } } : {}),
       },
       orderBy: { placedAt: 'desc' },
-      select: { id: true, avgFillPrice: true, charges: true, filledQuantity: true },
+      // `validity` and `placedAt` are selected for the two decisions below:
+      // whether a zero is a measured settlement, and when the exit happened.
+      select: {
+        id: true, avgFillPrice: true, charges: true, filledQuantity: true,
+        validity: true, placedAt: true,
+      },
     });
 
     const filled = closing?.avgFillPrice == null ? null : Number(closing.avgFillPrice);
-    // A zero is the OMS saying it could not price the fill, not a settlement at
-    // nothing. Taking it would book the whole premium as a loss — the defect
-    // this file already guards twice, arriving by a third route. An intrinsic
-    // settlement of a worthless option is a real zero, but it is recorded as
-    // `avgFillPrice: 0` indistinguishably from the absent case, so it is
-    // treated as unknown rather than guessed at.
-    if (closing == null || filled == null || !Number.isFinite(filled) || filled <= 0) {
+
+    // ---- When a ZERO is a real number ------------------------------------
+    //
+    // Everywhere else in this file a zero price is the feed saying it had no
+    // price, and booking it would record a loss that did not happen. Here the
+    // provenance is different, and the difference decides the answer.
+    //
+    // `OrderService.settleExpiredPosition` is the ONLY path that can fill an
+    // expired contract — the chain is gone, so no market order can. It
+    // validates `settlementPrice >= 0 && isFinite`, and `SquareOffService.settle`
+    // calls it only when a real underlying close produced an intrinsic value;
+    // with no real spot it refuses and leaves the position open. So a zero that
+    // arrives this way was MEASURED: the option expired worthless.
+    //
+    // It is identified by `validity: 'IOC'`, which only that path sets —
+    // `exitPosition` and the brain's own `close()` both go through `placeOrder`
+    // and get `DAY`.
+    //
+    // Recording such a row as unknown is not the cautious choice, it is a
+    // WRONG one: `executeFill` has already moved the money, so the wallet is
+    // down the full premium while the trade row says "we don't know". That
+    // understates the brain's losses by exactly the trades that went to zero,
+    // which is the GOLD defect's error in the opposite direction.
+    const measuredZero = filled === 0 && closing?.validity === 'IOC';
+
+    if (closing == null || filled == null || !Number.isFinite(filled) || (filled <= 0 && !measuredZero)) {
       this.logger.error(
         `${trade.tradedSymbol}: contract expired on ${expiredOn}, the account is flat, and no ` +
-          `closing fill with a usable price was found (${closing == null ? 'no FILLED closing order' : `fill price ${closing.avgFillPrice}`}). ` +
+          `closing fill with a usable price was found (${closing == null ? 'no FILLED closing order' : `fill price ${closing.avgFillPrice} on a ${closing.validity} order`}). ` +
           'Closing with an unknown price and P&L — this row needs reconciliation against the order book.',
       );
       await this.recordUnknownExit(trade, 'EXPIRY', now);
@@ -633,14 +712,20 @@ export class AutonomousPositionManagerService {
     // closes whatever the account actually held, which the earlier naked-short
     // guard may already have reduced.
     const exitQty = closing.filledQuantity > 0 ? closing.filledQuantity : (trade.filledQuantity ?? trade.quantity);
+    // The exit happened when the ORDER filled, not when this reconciliation
+    // noticed. A machine switched off over a long weekend would otherwise
+    // stamp a Monday exit on a Thursday settlement and inflate
+    // `holdingSeconds` by the downtime — a number the learning cycle reads.
+    const exitAt = closing.placedAt ?? now;
     await this.finalizeClose(trade, {
       exitPrice: filled,
       exitQty,
       charges: closing.charges == null ? null : Number(closing.charges),
       exitOrderId: closing.id,
       reason: 'EXPIRY',
-      now,
-      detail,
+      now: exitAt,
+      detail:
+        `Contract expired on ${expiredOn}; reconciled from ${measuredZero ? 'a cash settlement at intrinsic zero' : 'the order book'}.`,
     });
     return 'exited';
   }

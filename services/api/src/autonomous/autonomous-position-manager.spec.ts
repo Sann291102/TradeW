@@ -8,9 +8,15 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { AutonomousPositionManagerService, contractExpired } from './autonomous-position-manager.service';
+import {
+  AutonomousPositionManagerService,
+  contractExpired,
+  contractExpiryDate,
+} from './autonomous-position-manager.service';
 
 const NOW = new Date('2026-09-10T05:00:00.000Z'); // 10:30 IST — NSE open
+/** When the OMS actually settled, as opposed to when the row was noticed. */
+const SETTLED_AT = new Date('2026-09-05T10:00:00.000Z');
 
 /** Entry 79, stop 69, target 109 — the brief's own worked example. */
 const openTrade = (over: Record<string, unknown> = {}) => ({
@@ -32,6 +38,7 @@ const openTrade = (over: Record<string, unknown> = {}) => ({
   trailActivated: false,
   positionStatus: 'OPEN',
   plannedRR: 3,
+  entryOrderId: 'entry-1',
   entryAt: new Date(NOW.getTime() - 3_600_000),
   ...over,
 });
@@ -69,7 +76,10 @@ function harness(over: Record<string, unknown> = {}) {
       findFirst: vi.fn(async (_args: { where: Record<string, unknown>; orderBy: unknown; select: unknown }) =>
         over.closingOrder === null
           ? null
-          : (over.closingOrder ?? { id: 'settle-1', avgFillPrice: 41.5, charges: 7, filledQuantity: 65 }),
+          : (over.closingOrder ?? {
+              id: 'settle-1', avgFillPrice: 41.5, charges: 7, filledQuantity: 65,
+              validity: 'IOC', placedAt: SETTLED_AT,
+            }),
       ),
     },
   };
@@ -435,41 +445,69 @@ describe('an exit may never open a position', () => {
   });
 });
 
-describe('contractExpired', () => {
-  // `AutonomousTrade.expiry` is UTC midnight of the expiry DATE, while a
-  // session close is IST wall-clock. Comparing instants is how a live contract
-  // gets declared dead on the morning of its real expiry, so this compares
-  // calendar days and nothing else.
-  const expiry = new Date('2026-09-15T00:00:00.000Z');
+describe('contractExpiryDate', () => {
+  // The symbol states the date in the contract's own identity, independent of
+  // any writer's timezone. The stored column does not: `contract-selector`
+  // writes 10:00Z (15:30 IST) while `verify-paper-execution` writes
+  // 00:00+05:30, which is 18:30Z on the day BEFORE.
+  it('reads the date out of the traded symbol', () => {
+    expect(contractExpiryDate('NIFTY:20260915:23450:CE', null)).toBe('2026-09-15');
+  });
 
-  it('is false with no expiry recorded', () => {
-    expect(contractExpired(null, NOW)).toBe(false);
-    expect(contractExpired(undefined, NOW)).toBe(false);
+  it('prefers the symbol over the stored column', () => {
+    // The column here is a day out, stored as IST midnight. Trusting it would
+    // declare a live contract dead on the morning of its real expiry and strip
+    // the position of its stop for the session.
+    const istMidnight = new Date('2026-09-15T00:00:00+05:30');
+    expect(istMidnight.toISOString().slice(0, 10)).toBe('2026-09-14');
+    expect(contractExpiryDate('NIFTY:20260915:23450:CE', istMidnight)).toBe('2026-09-15');
+  });
+
+  it('falls back to the column when the symbol will not parse', () => {
+    expect(contractExpiryDate('GOLD', new Date('2026-09-15T10:00:00.000Z'))).toBe('2026-09-15');
+  });
+
+  it('is null when neither says anything', () => {
+    expect(contractExpiryDate('GOLD', null)).toBeNull();
+    expect(contractExpiryDate(null, null)).toBeNull();
+  });
+});
+
+describe('contractExpired', () => {
+  const live = { tradedSymbol: 'NIFTY:20260915:23450:CE', expiry: null };
+
+  it('is false with no date to be had', () => {
+    expect(contractExpired({ tradedSymbol: 'GOLD', expiry: null }, NOW)).toBe(false);
   });
 
   it('is false before the expiry date', () => {
-    expect(contractExpired(expiry, new Date('2026-09-10T05:00:00.000Z'))).toBe(false);
+    expect(contractExpired(live, new Date('2026-09-10T05:00:00.000Z'))).toBe(false);
   });
 
   it('is false ON the expiry date, at every hour', () => {
     // The contract still trades today, and the venue square-off closes it.
-    // 03:45Z is 09:15 IST (the open); 10:00Z is 15:30 IST (the close);
-    // 18:30Z is midnight IST, which is already the NEXT IST day.
-    expect(contractExpired(expiry, new Date('2026-09-15T03:45:00.000Z'))).toBe(false);
-    expect(contractExpired(expiry, new Date('2026-09-15T10:00:00.000Z'))).toBe(false);
-    expect(contractExpired(expiry, new Date('2026-09-15T18:25:00.000Z'))).toBe(false);
+    // 03:45Z is 09:15 IST (the open); 10:00Z is 15:30 IST (the close).
+    expect(contractExpired(live, new Date('2026-09-15T03:45:00.000Z'))).toBe(false);
+    expect(contractExpired(live, new Date('2026-09-15T10:00:00.000Z'))).toBe(false);
+    expect(contractExpired(live, new Date('2026-09-15T18:25:00.000Z'))).toBe(false);
   });
 
   it('is true from the next IST day onward', () => {
-    expect(contractExpired(expiry, new Date('2026-09-16T03:45:00.000Z'))).toBe(true);
-    expect(contractExpired(expiry, new Date('2026-12-04T00:00:00.000Z'))).toBe(true);
+    expect(contractExpired(live, new Date('2026-09-16T03:45:00.000Z'))).toBe(true);
+    expect(contractExpired(live, new Date('2026-12-04T00:00:00.000Z'))).toBe(true);
   });
 
   it('turns true at IST midnight, not UTC midnight', () => {
     // 18:30Z on the 15th IS 00:00 IST on the 16th. A UTC-day comparison would
-    // still read the 15th here and hold the row for another five and a half
-    // hours.
-    expect(contractExpired(expiry, new Date('2026-09-15T18:30:00.000Z'))).toBe(true);
+    // hold the row for another five and a half hours.
+    expect(contractExpired(live, new Date('2026-09-15T18:30:00.000Z'))).toBe(true);
+  });
+
+  it('does not fire a day early on a column stored as IST midnight', () => {
+    // The regression this guards: the gate stripping a LIVE position of its
+    // stop, target and trail for the whole of its expiry day.
+    const trade = { tradedSymbol: 'NIFTY:20260915:23450:CE', expiry: new Date('2026-09-15T00:00:00+05:30') };
+    expect(contractExpired(trade, new Date('2026-09-15T05:00:00.000Z'))).toBe(false);
   });
 });
 
@@ -482,7 +520,13 @@ describe('contractExpired', () => {
  * row refuses every new candidate on its symbol, forever.
  */
 describe('a row that outlived its contract', () => {
-  const EXPIRED = { expiry: new Date('2026-09-05T00:00:00.000Z') };
+  // The SYMBOL carries the date now, so an expired fixture needs an expired
+  // symbol. Overriding the column alone no longer expires anything — which is
+  // the point of reading the symbol first.
+  const EXPIRED = {
+    tradedSymbol: 'NIFTY:20260905:23450:CE',
+    expiry: new Date('2026-09-05T10:00:00.000Z'),
+  };
   const expired = (over: Record<string, unknown> = {}) =>
     harness({ trades: [openTrade(EXPIRED)], ...over });
 
@@ -593,10 +637,118 @@ describe('a row that outlived its contract', () => {
 
   it('leaves a live contract entirely alone', async () => {
     // The guard must not touch the ordinary path. 89 is 1R; the stop trails.
-    const h = harness({ trades: [openTrade({ expiry: new Date('2026-09-15T00:00:00.000Z') })], ltp: 89 });
+    const h = harness({ trades: [openTrade({ expiry: new Date('2026-09-15T10:00:00.000Z') })], ltp: 89 });
     const summary = await h.service.manageAll(NOW);
 
     expect(summary.trailed).toBe(1);
     expect(Number(h.updates[0].currentStop)).toBe(84);
+  });
+});
+
+describe('the expiry reconciliation reads the order book carefully', () => {
+  const EXPIRED = {
+    tradedSymbol: 'NIFTY:20260905:23450:CE',
+    expiry: new Date('2026-09-05T10:00:00.000Z'),
+  };
+  const expired = (over: Record<string, unknown> = {}) =>
+    harness({ trades: [openTrade(EXPIRED)], heldQty: 0, ...over });
+
+  it('excludes this trade’s own entry order BY ID', async () => {
+    // Time ordering alone leaves the entry eligible whenever it shares the
+    // side, and booking an entry price as an exit price reports a trade that
+    // closed exactly where it opened — a zero-P&L fiction on the money path.
+    const h = expired();
+    await h.service.manageAll(NOW);
+
+    const where = vi.mocked(h.prisma.order.findFirst).mock.calls[0]![0]!.where as Record<string, unknown>;
+    expect(where.id).toEqual({ not: 'entry-1' });
+  });
+
+  it('always looks for a SELL, never deriving the side from `direction`', async () => {
+    // Every option trade is written `direction: 'long'` whatever the index
+    // view — a bearish read is a long PUT. Deriving a side from it would be a
+    // weaker restatement of a fact the entry path already fixes.
+    const h = harness({
+      trades: [openTrade({ ...EXPIRED, tradedSymbol: 'NIFTY:20260905:23450:PE', optionType: 'PE' })],
+      heldQty: 0,
+    });
+    await h.service.manageAll(NOW);
+
+    const where = vi.mocked(h.prisma.order.findFirst).mock.calls[0]![0]!.where as Record<string, unknown>;
+    expect(where.side).toBe('SELL');
+  });
+
+  it('reconciles a PE trade the same way as a CE one', async () => {
+    const h = harness({
+      trades: [openTrade({ ...EXPIRED, tradedSymbol: 'NIFTY:20260905:23450:PE', optionType: 'PE' })],
+      heldQty: 0,
+    });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].positionStatus).toBe('CLOSED');
+    expect(Number(h.updates[0].exitPrice)).toBe(41.5);
+  });
+
+  it('BOOKS a cash settlement at intrinsic zero', async () => {
+    // `settleExpiredPosition` is the only path that can fill an expired
+    // contract, it validates the price, and `settle()` refuses without a real
+    // underlying close. So this zero was measured: the option expired
+    // worthless. `executeFill` has already moved the money, so recording it as
+    // unknown would leave the wallet down the premium and the ledger silent.
+    const h = expired({
+      closingOrder: { id: 'settle-0', avgFillPrice: 0, charges: 3, filledQuantity: 65, validity: 'IOC', placedAt: SETTLED_AT },
+    });
+    await h.service.manageAll(NOW);
+
+    expect(Number(h.updates[0].exitPrice)).toBe(0);
+    expect(Number(h.updates[0].realizedPnl)).toBe((0 - 79) * 65 - 3);
+    expect(h.errors).toHaveLength(0);
+  });
+
+  it('says a settlement at zero is what it reconciled from', async () => {
+    const h = expired({
+      closingOrder: { id: 'settle-0', avgFillPrice: 0, charges: 0, filledQuantity: 65, validity: 'IOC', placedAt: SETTLED_AT },
+    });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].exitReason).toBe('EXPIRY');
+  });
+
+  it('still refuses a zero that did NOT come from a settlement', async () => {
+    // A DAY order's zero is the old defect: the feed had no price. Booking it
+    // would record a total loss that may not have happened.
+    const h = expired({
+      closingOrder: { id: 'day-0', avgFillPrice: 0, charges: 0, filledQuantity: 65, validity: 'DAY', placedAt: SETTLED_AT },
+    });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].exitPrice).toBeNull();
+    expect(h.updates[0].realizedPnl).toBeNull();
+    expect(h.errors[0]).toContain('on a DAY order');
+  });
+
+  it('stamps the exit when the ORDER filled, not when it was noticed', async () => {
+    // A machine off over a long weekend would otherwise stamp a Monday exit on
+    // a Thursday settlement and inflate `holdingSeconds` by the downtime — a
+    // number the learning cycle reads.
+    const h = expired();
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].exitAt).toEqual(SETTLED_AT);
+    expect(h.updates[0].holdingSeconds).toBe(
+      Math.round((SETTLED_AT.getTime() - openTrade().entryAt.getTime()) / 1000),
+    );
+  });
+
+  it('reports a stuck held position once per trade, not once per pass', async () => {
+    const h = harness({ trades: [openTrade(EXPIRED)], heldQty: 65 });
+    await h.service.manageAll(NOW);
+    await h.service.manageAll(NOW);
+    await h.service.manageAll(NOW);
+
+    expect(h.errors).toHaveLength(1);
+    expect(h.errors[0]).toContain('still holds');
+    // And it keeps refusing to close the row on every one of those passes.
+    expect(h.updates).toHaveLength(0);
   });
 });
