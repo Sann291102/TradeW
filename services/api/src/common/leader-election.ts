@@ -145,9 +145,12 @@ export class LeaderElectionService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     // BEFORE the first tick, for the reason given on `previousRunLastSeen`.
     await this.snapshotPreviousRun();
-    // Only AFTER the read, because the tick this registration feeds is what
-    // overwrites the value just read.
-    this.register(RUNTIME_HEARTBEAT_JOB);
+    // The heartbeat job is NOT registered here. `RuntimeMarkerService` does it
+    // from `recordStart()`, after `listen()` resolves — otherwise every
+    // `verify:*` script that builds the container against the real database
+    // would renew the heartbeat while the API itself is down, and the next
+    // real boot would read "last alive seconds ago" for a service that had
+    // been off for days.
     this.timer = setInterval(() => void this.tick(), Math.min(RENEW_INTERVAL_MS, ACQUIRE_INTERVAL_MS));
     // Election must never be the reason the process refuses to exit.
     this.timer.unref?.();

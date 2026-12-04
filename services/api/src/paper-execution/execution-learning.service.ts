@@ -128,6 +128,7 @@ export class ExecutionLearningService {
       filledQuantity: t.filledQuantity,
       quantity: t.quantity,
       exitPrice: t.exitPrice == null ? null : Number(t.exitPrice),
+      direction: t.direction,
       exitReason: t.exitReason,
       realizedPnl: t.realizedPnl == null ? null : Number(t.realizedPnl),
       realizedR: t.realizedR == null ? null : Number(t.realizedR),
@@ -213,15 +214,18 @@ export class ExecutionLearningService {
      * identical proposals, and picking one would be a guess presented as a
      * measurement. So such a symbol is skipped and said out loud.
      */
-    const armedBrainProfilesBySymbol = new Map<string, number>();
+    const brainProfilesBySymbol = new Map<string, number>();
     for (const candidateProfile of await this.prisma.executionProfile.findMany({
-      where: { enabled: true },
+      // EVERY brain profile, not only the armed ones. `runDailyCycle` iterates
+      // profiles without an `enabled` filter, so one armed and one disabled
+      // profile on a symbol would both analyse the same trades and propose the
+      // same change twice. Being disabled stops it trading, not being read.
       select: { agent: true, symbol: true },
     })) {
       if (classifyAgentOwnership(candidateProfile.agent).claimedBy !== AUTONOMOUS_AGENT) continue;
-      armedBrainProfilesBySymbol.set(
+      brainProfilesBySymbol.set(
         candidateProfile.symbol,
-        (armedBrainProfilesBySymbol.get(candidateProfile.symbol) ?? 0) + 1,
+        (brainProfilesBySymbol.get(candidateProfile.symbol) ?? 0) + 1,
       );
     }
 
@@ -232,11 +236,11 @@ export class ExecutionLearningService {
       const dayEnd = new Date(dayStart.getTime() + 24 * 3_600_000);
 
       const isBrain = classifyAgentOwnership(profile.agent).claimedBy === AUTONOMOUS_AGENT;
-      if (isBrain && (armedBrainProfilesBySymbol.get(profile.symbol) ?? 0) > 1) {
+      if (isBrain && (brainProfilesBySymbol.get(profile.symbol) ?? 0) > 1) {
         this.logger.error(
-          `learning cycle SKIPPED for ${profile.name} (${profile.symbol}): ${armedBrainProfilesBySymbol.get(profile.symbol)} ` +
-            `armed ${AUTONOMOUS_AGENT} profiles exist for this symbol, and AutonomousTrade records no profile, so its ` +
-            'trades cannot be attributed to one of them. Disable the duplicates and this resumes by itself.',
+          `learning cycle SKIPPED for ${profile.name} (${profile.symbol}): ${brainProfilesBySymbol.get(profile.symbol)} ` +
+            `${AUTONOMOUS_AGENT} profiles exist for this symbol, and AutonomousTrade records no profile, so its ` +
+            'trades cannot be attributed to one of them. Remove the duplicate and this resumes by itself.',
         );
         continue;
       }
@@ -252,7 +256,19 @@ export class ExecutionLearningService {
       // A profile that has never traded produces no cycle at all. Writing an
       // empty row every night for every profile would bury the sessions that
       // actually contain something.
-      if (todayRows.length === 0 && historyRows.length === 0 && rejections.length === 0) continue;
+      //
+      // But NOT when something was excluded. A symbol whose every trade was
+      // thrown out looks identical to one that never traded, and that is the
+      // case most worth seeing: the cycle is written precisely so the
+      // exclusion note reaches somebody.
+      if (
+        todayRows.length === 0 &&
+        historyRows.length === 0 &&
+        rejections.length === 0 &&
+        journal.note === ''
+      ) {
+        continue;
+      }
 
       const result = runLearningCycle({
         sessionDate,

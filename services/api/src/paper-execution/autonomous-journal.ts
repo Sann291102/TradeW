@@ -95,6 +95,11 @@ export interface AutonomousTradeRead {
   filledQuantity: number | null;
   quantity: number;
   exitPrice: number | null;
+  /**
+   * `'long'` for every option trade, since a bearish read is a long PUT. A
+   * non-long row can only come from a non-option plan.
+   */
+  direction: string;
   exitReason: string | null;
   realizedPnl: number | null;
   realizedR: number | null;
@@ -119,13 +124,59 @@ export type TradePopulation =
   /** Closed, but nobody knows at what. Excluded and counted. */
   | 'exit-not-priced'
   /** Open, pending, or never filled. Not an outcome yet. */
-  | 'not-closed';
+  | 'not-closed'
+  /**
+   * Not a long position, and the excursion helpers are long-only. Excluded
+   * and counted rather than run through them with inverted signs.
+   */
+  | 'not-long';
+
+/**
+ * A zero exit price that is a REAL, MEASURED outcome rather than a missing one.
+ *
+ * This distinction is the whole difficulty. Two kinds of row carry a zero exit
+ * price and they are opposites:
+ *
+ *   · an option that **expired worthless** and was cash-settled at its real
+ *     intrinsic value of zero. The money genuinely went; the wallet is down
+ *     the full premium and the row says so correctly.
+ *   · a close that priced the exit at zero because **the quote was absent**.
+ *     Nothing was measured; the figure is fiction.
+ *
+ * `exitReason === 'EXPIRY'` separates them, because the settlement path is the
+ * only one that reaches zero from a measurement:
+ * `closeExpiredContract` books it only when the closing order filled at zero
+ * **on an IOC order** — the validity that only `settleExpiredPosition` writes
+ * — and records the reason as `EXPIRY`. Every other exit goes through
+ * `placeOrder` with `validity: 'DAY'`.
+ *
+ * Excluding these would understate the brain's losses by exactly the trades
+ * that went to zero, telling the cycle nobody knows what they did when in fact
+ * it knows precisely: they lost everything. That is the same error as booking
+ * a fictitious loss, pointing the other way, and it biases the metrics towards
+ * looking healthy.
+ */
+function isMeasuredZeroExpiry(trade: AutonomousTradeRead): boolean {
+  return (
+    trade.exitPrice === 0 &&
+    trade.exitReason === 'EXPIRY' &&
+    trade.realizedPnl != null &&
+    Number.isFinite(trade.realizedPnl)
+  );
+}
 
 export function classifyAutonomousTrade(trade: AutonomousTradeRead): TradePopulation {
   if (trade.positionStatus !== 'CLOSED') return 'not-closed';
-  // The quarantine script's predicate, deliberately: `exitPrice` null or at or
-  // below zero. A zero exit was BOOKED as a full-premium loss on two real
-  // rows, so a null-P&L check alone would let them through.
+  // The excursion helpers assume a long position. Every option trade is long
+  // (a bearish read is a long PUT), so in practice this should never fire —
+  // but running a short through them would invert every excursion silently,
+  // so it is excluded and counted rather than trusted.
+  if (trade.direction !== 'long') return 'not-long';
+  // A worthless expiry is a measured outcome, not a missing one.
+  if (isMeasuredZeroExpiry(trade)) return 'analysable';
+  // Otherwise the quarantine script's predicate: `exitPrice` null or at or
+  // below zero. A zero exit was BOOKED with a non-null P&L on real rows, so a
+  // null-P&L check alone would let the fictitious ones through.
   if (trade.exitPrice == null || !Number.isFinite(trade.exitPrice) || trade.exitPrice <= 0) {
     return 'exit-not-priced';
   }
@@ -216,6 +267,7 @@ export interface AutonomousJournal {
   analysable: number;
   exitNotPriced: number;
   notClosed: number;
+  notLong: number;
   /**
    * One line for the cycle's report when anything was left out. Empty when
    * every row was analysable, so a clean session says nothing.
@@ -234,11 +286,13 @@ export function buildAutonomousJournal(trades: readonly AutonomousTradeRead[]): 
   const analysable: AutonomousTradeRead[] = [];
   let exitNotPriced = 0;
   let notClosed = 0;
+  let notLong = 0;
 
   for (const trade of trades) {
     const population = classifyAutonomousTrade(trade);
     if (population === 'analysable') analysable.push(trade);
     else if (population === 'exit-not-priced') exitNotPriced += 1;
+    else if (population === 'not-long') notLong += 1;
     else notClosed += 1;
   }
 
@@ -255,12 +309,20 @@ export function buildAutonomousJournal(trades: readonly AutonomousTradeRead[]): 
   if (notClosed > 0) {
     parts.push(`${notClosed} trade(s) not yet closed — no outcome to learn from, which is not the same as an unknown one.`);
   }
+  if (notLong > 0) {
+    parts.push(
+      `${notLong} trade(s) EXCLUDED for not being long positions — the excursion helpers this reuses are ` +
+        'long-only, and inverting them here would produce silently wrong figures. Every option trade is ' +
+        'long, so this count should be zero; if it is not, a non-option plan has traded.',
+    );
+  }
 
   return {
     records: analysable.map(toAutonomousRecord),
     analysable: analysable.length,
     exitNotPriced,
     notClosed,
+    notLong,
     note: parts.join(' '),
   };
 }

@@ -28,6 +28,7 @@ const trade = (over: Partial<AutonomousTradeRead> = {}): AutonomousTradeRead => 
   filledQuantity: 50,
   quantity: 50,
   exitPrice: 120,
+  direction: 'long',
   exitReason: 'TARGET',
   realizedPnl: 1_000,
   realizedR: 2,
@@ -58,8 +59,47 @@ describe('which trades may be learned from', () => {
     // filter on "no realizedPnl" lets them straight through into the metrics
     // and teaches the cycle that a setup loses everything, when in truth
     // nobody knows what it did.
-    const row = trade({ exitPrice: 0, realizedPnl: -154_000, realizedR: -1 });
+    const row = trade({ exitPrice: 0, realizedPnl: -5_000, realizedR: -1 });
     expect(classifyAutonomousTrade(row)).toBe('exit-not-priced');
+  });
+
+  it('ACCEPTS a worthless expiry settled at zero, because that is a measurement', () => {
+    // The inverse of the test above, and just as important. An option that
+    // expired worthless was cash-settled at its real intrinsic value of zero:
+    // the money genuinely went, and the wallet is down the full premium.
+    // Excluding it would understate the brain's losses by exactly the trades
+    // that went to zero — the same error as booking a fiction, pointing the
+    // other way, and it biases the metrics towards looking healthy.
+    const row = trade({ exitPrice: 0, exitReason: 'EXPIRY', realizedPnl: -5_000, realizedR: -1 });
+    expect(classifyAutonomousTrade(row)).toBe('analysable');
+    expect(toAutonomousRecord(row).result).toBe('LOSS');
+  });
+
+  it('still excludes a zero priced under any OTHER exit reason', () => {
+    // Only the settlement path reaches zero from a measurement. Everything
+    // else that lands on zero did so because the quote was absent.
+    for (const reason of ['TARGET', 'STOP', 'SQUARE_OFF', 'TRAIL', null]) {
+      expect(classifyAutonomousTrade(trade({ exitPrice: 0, exitReason: reason, realizedPnl: -5_000 }))).toBe(
+        'exit-not-priced',
+      );
+    }
+  });
+
+  it('excludes an EXPIRY at zero that has no P&L to go with it', () => {
+    // `recordUnknownExit` writes the reason but nulls the figures. Nothing was
+    // measured, so the reason alone must not promote it to analysable.
+    expect(classifyAutonomousTrade(trade({ exitPrice: 0, exitReason: 'EXPIRY', realizedPnl: null }))).toBe(
+      'exit-not-priced',
+    );
+  });
+
+  it('excludes a position that is not long, rather than inverting its excursions', () => {
+    // `computeExcursions` and `analysePostTrade` are long-only. Every option
+    // trade is long — a bearish read is a long PUT — so this should never fire
+    // in practice, but running a short through them would silently invert mfe
+    // and mae rather than fail.
+    const row = trade({ direction: 'short' });
+    expect(classifyAutonomousTrade(row)).toBe('not-long');
   });
 
   it('excludes a negative exit price', () => {
@@ -188,6 +228,25 @@ describe('buildAutonomousJournal', () => {
 
   it('says nothing when every row was usable', () => {
     expect(buildAutonomousJournal([trade()]).note).toBe('');
+  });
+
+  it('counts and explains a non-long row, and says it should be impossible', () => {
+    const journal = buildAutonomousJournal([trade({ direction: 'short' })]);
+    expect(journal.notLong).toBe(1);
+    expect(journal.records).toEqual([]);
+    expect(journal.note).toContain('long-only');
+    expect(journal.note).toContain('should be zero');
+  });
+
+  it('keeps a worthless expiry in the records while excluding a fictitious zero', () => {
+    // Both rows have exitPrice 0. The reason is the only thing separating a
+    // real total loss from a missing measurement.
+    const journal = buildAutonomousJournal([
+      trade({ id: 'expired', exitPrice: 0, exitReason: 'EXPIRY', realizedPnl: -5_000 }),
+      trade({ id: 'fiction', exitPrice: 0, exitReason: 'STOP', realizedPnl: -5_000 }),
+    ]);
+    expect(journal.records.map((r) => r.id)).toEqual(['expired']);
+    expect(journal.exitNotPriced).toBe(1);
   });
 
   it('orders the records oldest first, because the holdout split trusts the order', () => {

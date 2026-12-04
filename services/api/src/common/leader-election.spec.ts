@@ -105,23 +105,20 @@ describe('LeaderElectionService — acquiring and holding', () => {
     svc.register('settlement-sweep');
     svc.onModuleInit();
     await vi.advanceTimersByTimeAsync(0);
-    // `api-runtime-heartbeat` is registered by `onModuleInit` itself and is
-    // expected here: it is this service's own liveness row, which is what the
-    // runtime history reads to say when the previous run was last alive. It
-    // is deliberately unconditional, so it appears whatever else is armed.
-    expect(svc.heldJobs().sort()).toEqual([
-      RUNTIME_HEARTBEAT_JOB,
-      'matching-engine',
-      'settlement-sweep',
-    ].sort());
+    expect(svc.heldJobs().sort()).toEqual(['matching-engine', 'settlement-sweep']);
   });
 
-  it('always holds its own liveness row, even with no other job registered', async () => {
-    // Nothing else registers it, and without it the runtime history has no
-    // heartbeat to read — every gap would then report as unknown forever.
+  it('registers NOTHING of its own, so merely building the container takes no lease', async () => {
+    // The runtime heartbeat is registered by `RuntimeMarkerService.recordStart`,
+    // after `listen()` resolves — deliberately not from a lifecycle hook. Were
+    // it registered here, every `verify:*` script that builds the container
+    // against the real database would renew the heartbeat while the API itself
+    // was down, and the next real boot would read "last alive seconds ago" for
+    // a service that had been off for days.
     svc.onModuleInit();
     await vi.advanceTimersByTimeAsync(0);
-    expect(svc.heldJobs()).toEqual([RUNTIME_HEARTBEAT_JOB]);
+    expect(svc.heldJobs()).toEqual([]);
+    expect(RUNTIME_HEARTBEAT_JOB).toBe('api-runtime-heartbeat');
   });
 });
 

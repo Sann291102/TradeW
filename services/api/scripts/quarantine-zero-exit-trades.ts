@@ -72,10 +72,24 @@ async function main(): Promise<void> {
   // The null arm has to be spelled out: Prisma's `lte: 0` does NOT match NULL,
   // so the comparison alone silently found only the zeros and the claim about
   // re-finding them was false.
+  //
+  // EXCEPT a worthless expiry, which this script would otherwise destroy.
+  //
+  // Since the expiry reconciliation landed, a zero exit price can also be a
+  // REAL measurement: an option that expired out of the money is cash-settled
+  // at its true intrinsic value of zero, on an IOC order, and the full-premium
+  // loss is booked correctly. Those rows look identical to the original defect
+  // on exit price alone, and nulling them would erase a loss the wallet
+  // actually took — turning a correct record into an unknown, which is this
+  // script's own failure mode in reverse.
+  //
+  // `exitReason = 'EXPIRY'` with a non-null P&L is that case: the settlement
+  // path is the only one that reaches zero from a measurement.
   const affected = await prisma.autonomousTrade.findMany({
     where: {
       positionStatus: 'CLOSED',
       OR: [{ exitPrice: { lte: 0 } }, { exitPrice: null }],
+      NOT: { exitReason: 'EXPIRY', exitPrice: 0, realizedPnl: { not: null } },
     },
     orderBy: { exitAt: 'asc' },
   });
