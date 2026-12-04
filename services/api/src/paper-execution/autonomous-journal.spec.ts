@@ -151,8 +151,16 @@ describe('which trades may be learned from', () => {
   it('keeps a FAILED row that carries a fill OUT of the execution-failure bucket', () => {
     // Money moved while the status says it did not. That is a bug in the
     // writer, and labelling it "the order never happened" would hide a real
-    // position behind a reassuring word. It stays in the ordinary buckets,
-    // where an unpriced exit is reported as one and somebody has to look.
+    // position behind a reassuring word.
+    //
+    // It therefore lands in 'not-closed', and this test PINS A KNOWN WRONG
+    // ANSWER: the report will call it a trade that has not finished yet. That
+    // is deliberate, not satisfactory. Inventing a third verdict for a row
+    // that contradicts itself is how a fabricated outcome reaches a learning
+    // set, so it is left where somebody must come and look. Only
+    // scripts/trade-failure-forensics.ts names it, as INCONSISTENT. If this
+    // assertion is ever changed to a bucket of its own, that is an
+    // improvement and not a regression.
     const row = trade({
       positionStatus: 'FAILED',
       actualFillPrice: 100,
@@ -161,6 +169,7 @@ describe('which trades may be learned from', () => {
       realizedPnl: null,
     });
     expect(classifyAutonomousTrade(row)).toBe('not-closed');
+    expect(buildAutonomousJournal([row]).note).toContain('not yet closed');
   });
 
   it.each([

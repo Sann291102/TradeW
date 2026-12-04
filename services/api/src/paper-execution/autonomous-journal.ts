@@ -200,8 +200,16 @@ function isMeasuredZeroExpiry(trade: AutonomousTradeRead): boolean {
  * fill. A row marked FAILED that nevertheless carries a fill is a row where
  * money moved while the status says it did not: that is a bug, and sending it
  * down this path would hide a real position behind an "execution failure"
- * label. Such a row is left to the ordinary buckets, where an unpriced exit
- * gets reported as one.
+ * label.
+ *
+ * KNOWN LIMITATION. Such a row falls into `'not-closed'`, so the cycle report
+ * calls it a trade that has not finished yet — which is wrong, and no better
+ * than what this function exists to fix. It is left there on purpose rather
+ * than guessed at: inventing a third verdict for a self-contradicting row is
+ * how a fabricated outcome reaches a learning set. Nothing in the report
+ * surfaces it; `scripts/trade-failure-forensics.ts` is what names it, as
+ * INCONSISTENT. Giving it a bucket of its own is worth doing and is not done
+ * here.
  *
  * `filledQuantity` AND `actualFillPrice` are both checked because either alone
  * is satisfiable without a trade: the quantity column is written before the
@@ -344,16 +352,34 @@ export function buildAutonomousJournal(trades: readonly AutonomousTradeRead[]): 
   let notLong = 0;
   let executionFailed = 0;
 
-  // Every population is matched by name, with no `else` fallback: a new member
-  // of `TradePopulation` must then be handled here deliberately rather than
-  // silently joining whichever bucket the `else` happened to be.
+  // A switch with a `never` default, not an `if/else` chain ending in `else`.
+  // The bug this replaces: `execution-failed` was added to `TradePopulation`
+  // and the `else` silently counted it as not-closed, so the compiler was
+  // satisfied while the report was wrong. Now a new population that is not
+  // given a branch fails the typecheck.
   for (const trade of trades) {
     const population = classifyAutonomousTrade(trade);
-    if (population === 'analysable') analysable.push(trade);
-    else if (population === 'exit-not-priced') exitNotPriced += 1;
-    else if (population === 'not-long') notLong += 1;
-    else if (population === 'execution-failed') executionFailed += 1;
-    else notClosed += 1;
+    switch (population) {
+      case 'analysable':
+        analysable.push(trade);
+        break;
+      case 'exit-not-priced':
+        exitNotPriced += 1;
+        break;
+      case 'not-long':
+        notLong += 1;
+        break;
+      case 'execution-failed':
+        executionFailed += 1;
+        break;
+      case 'not-closed':
+        notClosed += 1;
+        break;
+      default: {
+        const unhandled: never = population;
+        throw new Error(`unhandled trade population: ${String(unhandled)}`);
+      }
+    }
   }
 
   analysable.sort((a, b) => (a.entryAt?.getTime() ?? 0) - (b.entryAt?.getTime() ?? 0));
@@ -367,6 +393,9 @@ export function buildAutonomousJournal(trades: readonly AutonomousTradeRead[]): 
     );
   }
   if (notClosed > 0) {
+    // Honest about its own edge: a FAILED row that carries a fill is counted
+    // here too, and for that row "not yet closed" is wrong. See the note on
+    // `isExecutionFailure`. The forensics script is what distinguishes them.
     parts.push(`${notClosed} trade(s) not yet closed — no outcome to learn from, which is not the same as an unknown one.`);
   }
   if (executionFailed > 0) {
