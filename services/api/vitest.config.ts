@@ -157,6 +157,8 @@ export default defineConfig({
       // per episode, only during a session the API's OWN calendar calls open,
       // and never during the startup grace.
       'src/sim/feed-health.spec.ts',
+      // Phase 4.2 — telling "the stack was off" from "the stack was broken".
+      'src/common/runtime-marker.spec.ts',
       'src/sim/wallet-reset.spec.ts',
       // Position Management "Convert product type" merge math.
       'src/sim/position-convert.spec.ts',

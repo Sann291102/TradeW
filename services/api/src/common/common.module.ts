@@ -1,5 +1,6 @@
 import { Global, Module } from '@nestjs/common';
 import { LeaderElectionService } from './leader-election';
+import { RuntimeMarkerService } from './runtime-marker.service';
 
 /**
  * Cross-cutting infrastructure that is not a feature.
@@ -14,7 +15,7 @@ import { LeaderElectionService } from './leader-election';
  */
 @Global()
 @Module({
-  providers: [LeaderElectionService],
-  exports: [LeaderElectionService],
+  providers: [LeaderElectionService, RuntimeMarkerService],
+  exports: [LeaderElectionService, RuntimeMarkerService],
 })
 export class CommonModule {}

@@ -94,6 +94,9 @@ export const ADMIN_PROXY_ROUTES: RouteRule[] = [
   // Path B's refusals. Read-only, like every other row here.
   { method: 'GET', segments: ['execution', 'brain-refusals'] },
   { method: 'GET', segments: ['execution', 'feed-health'] },
+  // Which runs happened, so a gap in activity can be read as the stack being
+  // off rather than as an outage.
+  { method: 'GET', segments: ['execution', 'runtime'] },
   { method: 'GET', segments: ['execution', 'trace', '*'] },
   { method: 'GET', segments: ['execution', 'trace-by-order', '*'] },
   // The two writes. Arming a profile is the switch that decides whether an

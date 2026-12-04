@@ -8,6 +8,21 @@ import {
 } from '@/components/ui';
 
 /**
+ * A measured off-interval, in words.
+ *
+ * Null is rendered as "unknown" and never as "0" — an unmeasured gap turning
+ * into a measured zero is how a three-day outage would read as continuous
+ * service.
+ */
+function offFor(ms: number | null): string {
+  if (ms == null) return 'unknown';
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
+  if (ms < 3_600_000) return `${Math.round(ms / 60_000)} min`;
+  if (ms < 86_400_000) return `${(ms / 3_600_000).toFixed(1)} h`;
+  return `${(ms / 86_400_000).toFixed(1)} days`;
+}
+
+/**
  * Execution — and, mainly, why nothing is trading.
  *
  * ## Why this page exists
@@ -79,10 +94,12 @@ export default function ExecutionPage() {
   const profiles = usePolling(() => admin.execution.profiles(), [], 30_000);
   const positions = usePolling(() => admin.execution.positions(), [], 10_000);
   const feed = usePolling(() => admin.execution.feedHealth(), [], 15_000);
+  const runtime = usePolling(() => admin.execution.runtime(), [], 60_000);
 
   const s = status.data;
   const b = brain.data;
   const f = feed.data;
+  const rt = runtime.data;
 
   return (
     <div className="space-y-6">
@@ -94,6 +111,114 @@ export default function ExecutionPage() {
           shown separately below, because a busy rejection list on one says nothing about the other.
         </p>
       </div>
+
+      {/* --------------------------------------------------- runtime history */}
+      {/*
+        First, above even the feed. A gap in activity has three possible
+        explanations and they must be ruled out in this order: nothing was
+        running, the feed was dead, or a gate refused. Reading the second or
+        third before the first is how days the machine was simply switched off
+        got investigated as outages.
+      */}
+      <SectionTitle right={<span className="text-[11px] text-faint">{runtime.error ?? ago(rt?.startedAt ?? null)}</span>}>
+        This run, and the ones before it
+      </SectionTitle>
+
+      {runtime.error ? (
+        <Panel><Empty>Could not read the runtime history: {runtime.error}</Empty></Panel>
+      ) : rt == null ? (
+        <Panel><Empty>Reading the runtime history…</Empty></Panel>
+      ) : rt.runs.length === 0 ? (
+        <Panel>
+          <Empty>
+            No runs on record yet. This run&apos;s marker is written just after the API starts
+            listening, so it appears within a few seconds of a restart. Runs from before this
+            feature shipped left no marker and will never appear.
+          </Empty>
+        </Panel>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <MetricCard
+              label="This run started"
+              value={rt.startedAt ? ago(rt.startedAt) : 'not recorded'}
+              tone={rt.startedAt ? 'good' : 'warn'}
+              sub={rt.startedAt ? fmtTime(rt.startedAt) : 'the marker write failed — see the API log'}
+              live={rt.startedAt != null}
+            />
+            <MetricCard
+              label="Previous run last alive"
+              value={rt.previousRunLastSeenAt ? fmtTime(rt.previousRunLastSeenAt) : 'unknown'}
+              tone="neutral"
+              sub={
+                rt.previousRunLastSeenAt
+                  ? 'measured from the job heartbeat, not guessed'
+                  : 'no heartbeat survived — normal after a clean shutdown'
+              }
+            />
+            <MetricCard
+              label="Runs on record"
+              value={String(rt.runs.length)}
+              tone="neutral"
+              sub="newest first, most recent 20"
+            />
+            <MetricCard
+              label="Off before this run"
+              value={offFor(rt.runs[0]?.offForMsBefore ?? null)}
+              tone={rt.runs[0]?.offForMsBefore == null ? 'warn' : 'neutral'}
+              sub={
+                rt.runs[0]?.offForMsBefore == null
+                  ? 'the previous run’s end was never measured'
+                  : 'no activity during this is expected'
+              }
+            />
+          </div>
+
+          <Panel
+            title="Every run, and how it ended"
+            subtitle="A gap between two runs explains itself: nothing was running, so no scan, no trade and no evaluation is the correct result and not an outage. NOTE: `no stop recorded` is NOT a crash — the launcher stops the API with `taskkill /F`, which delivers no signal, so this is what an ordinary restart looks like here; the last-alive instant comes from the job heartbeat the NEXT run read at its own boot. NOTE: no run shows an uptime, deliberately. A sleep or hibernate in the middle of a run is invisible to this design, so the difference between two wall-clock stamps is not time spent running — only the instants below were actually observed."
+          >
+            <Table head={<tr><Th>Started</Th><Th>How it ended</Th><Th>Off before it</Th><Th>Loops armed</Th></tr>}>
+              {rt.runs.map((run) => {
+                const armed = Object.entries(run.loops).filter(([, on]) => on).map(([name]) => name);
+                return (
+                  <tr key={run.bootId}>
+                    <Td>
+                      <div>{fmtTime(run.startedAt)}</div>
+                      <div className="text-[11px] text-faint">{ago(run.startedAt)}{run.version ? ` · v${run.version}` : ''}</div>
+                    </Td>
+                    <Td>
+                      {run.ending.kind === 'running' ? (
+                        <Pill tone="good">running now</Pill>
+                      ) : run.ending.kind === 'stopped-cleanly' ? (
+                        <>
+                          <Pill tone="neutral">stopped cleanly</Pill>
+                          <div className="text-[11px] text-faint">{run.ending.at ? fmtTime(run.ending.at) : 'the instant was not recorded'}</div>
+                        </>
+                      ) : (
+                        <>
+                          <Pill tone="warn">no stop recorded</Pill>
+                          <div className="text-[11px] text-faint">
+                            {run.ending.lastSeenAt
+                              ? `last alive ${fmtTime(run.ending.lastSeenAt)}`
+                              : 'last-alive instant unknown'}
+                          </div>
+                        </>
+                      )}
+                    </Td>
+                    <Td>{offFor(run.offForMsBefore)}</Td>
+                    <Td>
+                      <div className="text-[11px] leading-relaxed">
+                        {armed.length === 0 ? 'none — this run could not trade' : armed.join(', ')}
+                      </div>
+                    </Td>
+                  </tr>
+                );
+              })}
+            </Table>
+          </Panel>
+        </>
+      )}
 
       {/* ----------------------------------------------------- feed health */}
       {/*

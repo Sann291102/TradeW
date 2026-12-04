@@ -11,6 +11,7 @@ loadEnv({ path: resolve(__dirname, '../../../.env') });
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module';
+import { RuntimeMarkerService } from './common/runtime-marker.service';
 import { AllExceptionsFilter } from './common/all-exceptions.filter';
 import { SWAGGER_PATH, isSwaggerEnabled, setupSwagger } from './swagger/swagger.setup';
 
@@ -180,6 +181,25 @@ async function bootstrap() {
   const host = process.env.HOST || '127.0.0.1';
   await app.listen(port, host);
   console.log(`TradeW backend listening on ${host}:${port}`);
+
+  /**
+   * Record that this run started — here, and not from a lifecycle hook.
+   *
+   * Reaching `listen()` is the event worth recording. Building the container
+   * is not: `scripts/verify-di-graph.ts` and the other `verify:*` scripts
+   * construct the whole application to check their own thing, and from
+   * `onModuleInit` every one of them would stamp a start marker and leave a
+   * run in the history that never served a request.
+   *
+   * Not awaited, and it swallows its own failure: a run that is serving
+   * traffic must never be held up, or brought down, by an audit row.
+   */
+  void app
+    .get(RuntimeMarkerService)
+    .recordStart()
+    .catch((err: unknown) => {
+      console.warn(`runtime start marker not written: ${err instanceof Error ? err.message : String(err)}`);
+    });
   if (isSwaggerEnabled()) {
     console.log(`API reference on http://localhost:${port}/${SWAGGER_PATH}`);
   }
