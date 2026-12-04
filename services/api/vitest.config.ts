@@ -163,6 +163,8 @@ export default defineConfig({
       'src/paper-execution/autonomous-journal.spec.ts',
       // Phase 6.5 — which table each reader actually reads.
       'src/paper-execution/learning-source.spec.ts',
+      // The 503 contract the Sentinel empty state reads.
+      'src/sentinel/sentinel-fault-relay.spec.ts',
       'src/sim/wallet-reset.spec.ts',
       // Position Management "Convert product type" merge math.
       'src/sim/position-convert.spec.ts',

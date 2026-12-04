@@ -19,7 +19,48 @@ export type SentinelUnavailable =
   | { kind: 'unauthenticated' }
   | { kind: 'entitlement-required' }
   | { kind: 'api-unreachable' }
-  | { kind: 'service-error'; status: number; message: string };
+  | { kind: 'service-error'; status: number; message: string; code: SentinelFaultCode | null; needsOperator: boolean };
+
+/**
+ * Why a Sentinel call failed, as services/api names it.
+ *
+ * Mirrors the constants in `services/api/src/sentinel/sentinel.service.ts`.
+ *
+ * These are a REFINEMENT of `service-error`, not new kinds, and the
+ * distinction is deliberate. 401 and 403 are separate kinds below because
+ * they need separate *treatment* — they are terminal, they are not retried,
+ * and each sends the reader somewhere different. These three share one
+ * treatment: the API answered, a retry is already running, and the only thing
+ * that differs is what to tell the reader. Promoting them to kinds would make
+ * every exhaustive switch in the app restate a behaviour that has not
+ * changed, which is how a copy fix turns into a behaviour change nobody asked
+ * for.
+ */
+export type SentinelFaultCode =
+  /** Sentinel ran, reached for its sources, and had nothing real to serve. */
+  | 'NO_MARKET_DATA'
+  /** Nothing answered on port 4010 — refused, or silent past the timeout. */
+  | 'SENTINEL_UNREACHABLE'
+  /** Sentinel answered with a status services/api could not interpret. */
+  | 'SENTINEL_ANSWERED_WITH_ERROR';
+
+const SENTINEL_FAULT_CODES: readonly string[] = [
+  'NO_MARKET_DATA',
+  'SENTINEL_UNREACHABLE',
+  'SENTINEL_ANSWERED_WITH_ERROR',
+];
+
+/**
+ * The code, when the API sent one this module knows.
+ *
+ * An unrecognised code is dropped to null rather than carried through: the
+ * copy below falls back to wording that is true of EVERY service error, so a
+ * code this build has not heard of degrades to something honest instead of
+ * being rendered raw at a user.
+ */
+function sentinelFaultCode(code: string | null): SentinelFaultCode | null {
+  return code != null && SENTINEL_FAULT_CODES.includes(code) ? (code as SentinelFaultCode) : null;
+}
 
 /**
  * 401 and 403 are NOT the same fault.
@@ -37,7 +78,13 @@ export function classifyFault(err: unknown): SentinelUnavailable {
   if (err instanceof ApiError) {
     if (err.status === 401) return { kind: 'unauthenticated' };
     if (err.status === 403) return { kind: 'entitlement-required' };
-    return { kind: 'service-error', status: err.status, message: err.message };
+    return {
+      kind: 'service-error',
+      status: err.status,
+      message: err.message,
+      code: sentinelFaultCode(err.code),
+      needsOperator: err.needsOperator === true,
+    };
   }
   // fetch itself threw — services/api is not reachable at NEXT_PUBLIC_API_URL.
   return { kind: 'api-unreachable' };

@@ -8,6 +8,73 @@ import { PrismaService } from '../prisma/prisma.service';
 import { SentinelEventDispatcher } from './sentinel-event-dispatcher.service';
 
 /**
+ * Why a Sentinel call failed, in a form a screen can branch on.
+ *
+ * ## The fault these exist to prevent
+ *
+ * Every failure here used to reach the browser as a status code and a
+ * sentence. The workspace had to guess which was which, and it guessed by
+ * status: anything that was not a 429 became "Sentinel service not
+ * connected", with advice to check that services/sentinel was running on port
+ * 4010. For a 503 that is precisely backwards. A 503 is Sentinel ANSWERING —
+ * at length, with a three-clause account of what its live feed said and what
+ * its stored history held. The card told the reader to go and check the one
+ * component that had just demonstrated it was working, and buried the real
+ * fault in a parenthesis.
+ *
+ * Status alone cannot carry this, and not only through carelessness: 503 is
+ * also what `sentinel-py.service.ts` returns when the STRATEGY service cannot
+ * be reached, which is a genuine connection failure of a different process.
+ * One status, two opposite meanings. So the reason is named explicitly.
+ *
+ * Mirrored by `SENTINEL_FAULT_CODES` in
+ * `apps/web/src/lib/sentinel/faults.ts`, which is the only consumer. They are
+ * plain string literals on both sides because services/api does not depend on
+ * `@tradew/types`, and adding a package dependency to share four words would
+ * cost more than it saves.
+ */
+
+/** Sentinel ran, reached for its sources, and had nothing real to serve. */
+export const SENTINEL_NO_MARKET_DATA = 'NO_MARKET_DATA';
+
+/** Nothing answered on port 4010 — refused, or silent past the timeout. */
+export const SENTINEL_UNREACHABLE = 'SENTINEL_UNREACHABLE';
+
+/** Sentinel answered, with a status of its own that this service cannot interpret. */
+export const SENTINEL_ANSWERED_WITH_ERROR = 'SENTINEL_ANSWERED_WITH_ERROR';
+
+/** What a 503 from services/sentinel carries. Every field is optional: an
+ *  older build of that service sends prose and nothing else. */
+export interface SentinelErrorBody {
+  message?: string;
+  code?: string;
+  needsOperator?: boolean;
+}
+
+/**
+ * Turn Sentinel's 503 into the body this API sends on.
+ *
+ * Separated from the request path because it is the whole contract the
+ * workspace's copy depends on, and because the failure it guards is silent:
+ * if the code is dropped here, the browser falls back to wording that is
+ * merely vague rather than wrong, and nothing fails anywhere. The screen just
+ * stops naming the fault, which is the condition this work exists to end.
+ *
+ * `NO_MARKET_DATA` is assumed when Sentinel sent no code of its own, because
+ * reaching this line already means Sentinel answered 503 — and 503 is the
+ * status it uses for exactly one thing. That keeps a Sentinel build older than
+ * this change working against a newer API.
+ */
+export function relayNoMarketData(detail: SentinelErrorBody | null) {
+  return {
+    statusCode: 503,
+    message: detail?.message || 'Sentinel has no real market data available.',
+    code: detail?.code ?? SENTINEL_NO_MARKET_DATA,
+    needsOperator: detail?.needsOperator === true,
+  };
+}
+
+/**
  * services/api side of Sentinel — the ONLY caller of the internal Sentinel
  * service (single public ingress, ARCHITECTURE.md §1).
  *
@@ -73,9 +140,17 @@ export class SentinelApiService {
     } catch (err) {
       const name = (err as Error)?.name;
       if (name === 'TimeoutError' || name === 'AbortError') {
-        throw new GatewayTimeoutException(`Sentinel did not answer within ${this.timeoutMs}ms`);
+        throw new GatewayTimeoutException({
+          statusCode: 504,
+          message: `Sentinel did not answer within ${this.timeoutMs}ms`,
+          code: SENTINEL_UNREACHABLE,
+        });
       }
-      throw new BadGatewayException(`Sentinel service unreachable: ${(err as Error).message}`);
+      throw new BadGatewayException({
+        statusCode: 502,
+        message: `Sentinel service unreachable: ${(err as Error).message}`,
+        code: SENTINEL_UNREACHABLE,
+      });
     }
   }
 
@@ -163,11 +238,24 @@ export class SentinelApiService {
       // 503 from Sentinel means "no real market data for this symbol". Pass it
       // through with its own message rather than flattening every failure into
       // a bare status code — the workspace states the actual fault to the user.
+      //
+      // The CODE is relayed with it, and that is the part that matters. With
+      // only a status to go on, the workspace could not tell this apart from
+      // "Sentinel is not answering" and said the latter: it told the operator
+      // to check port 4010 while printing, underneath, Sentinel's own detailed
+      // account of why its data sources had nothing. Sentinel is the only
+      // service that can report this, so it is the only one that can name it.
       if (res.status === 503) {
-        const detail = (await res.json().catch(() => null)) as { message?: string } | null;
-        throw new ServiceUnavailableException(detail?.message || 'Sentinel has no real market data available.');
+        const detail = (await res.json().catch(() => null)) as SentinelErrorBody | null;
+        throw new ServiceUnavailableException(relayNoMarketData(detail));
       }
-      throw new BadGatewayException(`Sentinel service error: ${res.status}`);
+      // Sentinel ANSWERED, with a status of its own. That is not the same as
+      // Sentinel being unreachable, and must not be reported as if it were.
+      throw new BadGatewayException({
+        statusCode: 502,
+        message: `Sentinel service error: ${res.status}`,
+        code: SENTINEL_ANSWERED_WITH_ERROR,
+      });
     }
     const observation = await res.json();
 
