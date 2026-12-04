@@ -63,6 +63,8 @@ function harness(opts: {
   const calls: string[] = [];
   const created: Record<string, unknown>[] = [];
   const upserts: AnyArgs[] = [];
+  const tradeWheres: AnyArgs[] = [];
+  const refusalWheres: AnyArgs[] = [];
 
   const prisma = {
     executionProfile: {
@@ -95,14 +97,16 @@ function harness(opts: {
       }),
     },
     autonomousTrade: {
-      findMany: vi.fn(async () => {
+      findMany: vi.fn(async (args: AnyArgs) => {
         calls.push('autonomousTrade');
+        tradeWheres.push(args?.where);
         return opts.trades ?? [];
       }),
     },
     autonomousCandidate: {
-      groupBy: vi.fn(async () => {
+      groupBy: vi.fn(async (args: AnyArgs) => {
         calls.push('autonomousCandidate');
+        refusalWheres.push(args?.where);
         return opts.refusals ?? [
           { executionRefusal: 'stale-data', _count: { _all: 4 } },
           // Must be dropped: the idempotency guard working, not a refusal.
@@ -132,7 +136,7 @@ function harness(opts: {
     value: { log: () => {}, warn: () => {}, error: () => {} },
     configurable: true,
   });
-  return { service, prisma, calls, created, upserts };
+  return { service, prisma, calls, created, upserts, tradeWheres, refusalWheres };
 }
 
 beforeEach(() => vi.clearAllMocks());
@@ -337,5 +341,67 @@ describe('something actually runs the cycle', () => {
       h.service.onModuleDestroy();
       delete process.env.PAPER_EXECUTION_ENABLED;
     }
+  });
+});
+
+describe('the reads are scoped, and a row it cannot price is refused', () => {
+  it('asks only for THIS symbol’s trades, and only closed ones', async () => {
+    // `AutonomousTrade` carries no `profileId`, so the symbol is the only
+    // thing tying a trade to the profile being analysed. An unscoped read
+    // would pool every instrument's trades into one symbol's metrics.
+    const h = harness({ trades: [brainTrade(1)] });
+    await h.service.runDailyCycle({ sessionDate: SESSION });
+
+    expect(h.tradeWheres.length).toBeGreaterThan(0);
+    for (const where of h.tradeWheres) {
+      expect(where?.symbol).toBe('NIFTY');
+    }
+  });
+
+  it('scopes the refusal counts to the symbol, the window, and a real refusal', async () => {
+    // A `groupBy` on a nullable column returns a null bucket for every
+    // candidate that was never execution-checked, which would be reported as
+    // an unnamed gate that refused thousands of setups.
+    const h = harness({ trades: [brainTrade(1)] });
+    await h.service.runDailyCycle({ sessionDate: SESSION });
+
+    expect(h.refusalWheres.length).toBeGreaterThan(0);
+    const where = h.refusalWheres[0]!;
+    expect(where.symbol).toBe('NIFTY');
+    expect(where.executionRefusal).toEqual({ not: null });
+    expect(where.executionCheckedAt?.gte).toBeInstanceOf(Date);
+    expect(where.executionCheckedAt?.lt).toBeInstanceOf(Date);
+  });
+
+  it('excludes a closed trade with neither a price nor a P&L', async () => {
+    // The nullable Decimals are mapped with explicit null guards rather than
+    // `Number(x)`, because `Number(null)` is 0 — which would turn a row
+    // nobody can price into an analysable scratch at a zero exit, and a
+    // null/null EXPIRY row into a "measured" total loss.
+    const h = harness({
+      trades: [brainTrade(1, { exitPrice: null, realizedPnl: null, exitReason: 'EXPIRY' })],
+      refusals: [],
+    });
+    await h.service.runDailyCycle({ sessionDate: SESSION });
+
+    // A cycle is still written — the exclusion is the finding — but it
+    // analysed nothing and says so.
+    expect(h.upserts).toHaveLength(1);
+    expect(h.upserts[0]!.create.tradesAnalysed).toBe(0);
+    expect(String(h.upserts[0]!.create.report)).toContain('EXCLUDED');
+  });
+
+  it('reads the direction the executor actually writes', async () => {
+    // `direction` is a free-text column. The executor writes the lower-case
+    // 'long' literal for an option (autonomous-execution.service.ts:404), and
+    // the long-only guard compares against exactly that. If either side ever
+    // changes case, every brain trade falls into `not-long`, the cycle learns
+    // from nothing, and no type error says so.
+    const h = harness({ trades: [brainTrade(1, { direction: 'LONG' })], refusals: [] });
+    await h.service.runDailyCycle({ sessionDate: SESSION });
+
+    // Proves the literal is load-bearing: the same trade spelled differently
+    // is excluded, so this test fails the moment the two sides disagree.
+    expect(h.upserts[0]!.create.tradesAnalysed).toBe(0);
   });
 });

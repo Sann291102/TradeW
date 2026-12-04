@@ -85,11 +85,34 @@ async function main(): Promise<void> {
   //
   // `exitReason = 'EXPIRY'` with a non-null P&L is that case: the settlement
   // path is the only one that reaches zero from a measurement.
+  //
+  // The exception is written as POSITIVE arms rather than the obvious
+  // `NOT: { exitReason: 'EXPIRY', exitPrice: 0, realizedPnl: { not: null } }`,
+  // because `exitReason` is nullable and SQL's three-valued logic turns that
+  // `NOT` against the script. On a row with a NULL reason the inner comparison
+  // is NULL, the conjunction is NULL, and `NOT NULL` is NULL — so the row is
+  // filtered OUT of the scan. A zero-priced row with a booked loss and no
+  // recorded reason is precisely the defect this script exists to find, and it
+  // would have been the one row it could never see. #59 fixed a null-matching
+  // bug of the same family here; this is the same trap in the other direction.
+  //
+  // Each arm below is true-or-false, never NULL, so every row is classified:
+  // a missing reason counts as "not a measured expiry" and is scanned.
   const affected = await prisma.autonomousTrade.findMany({
     where: {
       positionStatus: 'CLOSED',
-      OR: [{ exitPrice: { lte: 0 } }, { exitPrice: null }],
-      NOT: { exitReason: 'EXPIRY', exitPrice: 0, realizedPnl: { not: null } },
+      AND: [
+        { OR: [{ exitPrice: { lte: 0 } }, { exitPrice: null }] },
+        {
+          OR: [
+            { exitReason: null },
+            { exitReason: { not: 'EXPIRY' } },
+            { exitPrice: null },
+            { exitPrice: { not: 0 } },
+            { realizedPnl: null },
+          ],
+        },
+      ],
     },
     orderBy: { exitAt: 'asc' },
   });
