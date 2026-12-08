@@ -146,6 +146,31 @@ export function computeMargin(
  *  Exported for `order-fill.spec.ts` only — it stays pure and dependency-free
  *  precisely so the money arithmetic can be asserted without a database or a
  *  Nest context. Nothing outside this module should call it at runtime. */
+/**
+ * How much of a fill CLOSES an existing position, as opposed to opening or
+ * adding to one.
+ *
+ * Whether a fill closed anything is a question about direction, never about
+ * profit: a position left at exactly its average price realizes zero and has
+ * still been closed. `executeFill` used to decide this by testing
+ * `realizedPnlDelta !== 0`, which made that scratch indistinguishable on the
+ * `Trade` row from a fill that opened a position — so it vanished from Trade
+ * History, was never counted as a round trip, and left an agent's break-even
+ * exit with no `ExecutionOutcome` at all.
+ *
+ * Zero when the fill is in the same direction as the position, or when there
+ * is no position. Capped at the position's size, so a close-and-flip fill
+ * reports only the leg that closed — see `Trade.closedQuantity`.
+ *
+ * Pure. `applyFill` and `executeFill` both read it, so the two can never
+ * disagree about what a fill did.
+ */
+export function closingQuantity(existingQuantity: number, side: OrderSide, fillQty: number): number {
+  const delta = side === 'BUY' ? fillQty : -fillQty;
+  if (existingQuantity === 0 || Math.sign(existingQuantity) === Math.sign(delta)) return 0;
+  return Math.min(Math.abs(existingQuantity), Math.abs(delta));
+}
+
 export function applyFill(
   existingQty: number,
   existingAvgPrice: number,
@@ -162,7 +187,7 @@ export function applyFill(
     return { newQuantity, newAvgPrice, realizedPnlDelta: 0 };
   }
 
-  const closingQty = Math.min(Math.abs(existingQty), Math.abs(delta));
+  const closingQty = closingQuantity(existingQty, side, fillQty);
   const realizedPnlDelta = closingQty * (fillPrice - existingAvgPrice) * Math.sign(existingQty);
 
   if (Math.abs(delta) < Math.abs(existingQty)) {
@@ -411,29 +436,11 @@ export class OrderService {
       fillPrice,
     );
 
-    // Whether this fill CLOSED anything is a question about direction, not
-    // about profit: a position exited at exactly its average price realizes
-    // zero, and keying off `realizedPnlDelta !== 0` used to leave that trade
-    // indistinguishable from one that opened a position. A scratch then
-    // vanished from Trade History, was never counted as a round trip, and
-    // — once ExecutionLifecycle looked for "closing trades" — left an agent's
-    // break-even exit with no outcome recorded at all, despite that code
-    // explicitly setting out to treat a scratch as its own outcome.
-    //
-    // So the test is the one applyFill itself uses: an existing position of
-    // the opposite sign. `realizedPnl` is then written even when it is 0.00,
-    // and `realizedPnl IS NOT NULL` means exactly "this fill closed something"
-    // for every reader of the column.
-    const existingQuantity = existing?.quantity ?? 0;
-    const reducesPosition = existingQuantity !== 0 && Math.sign(existingQuantity) !== (order.side === 'BUY' ? 1 : -1);
-    if (reducesPosition) {
-      // Mirrors applyFill's own closingQty (`Math.min(|existingQty|, fillQty)`)
-      // — recomputed here rather than widening applyFill's return, since this
-      // is the one caller that needs it and applyFill stays the single
-      // pure/tested source of the P&L math itself. Equal to fillQty except on
-      // a close-and-flip fill, where it's the closing leg only — see the
-      // Trade.closedQuantity schema comment.
-      const closedQuantity = Math.min(Math.abs(existingQuantity), fillQty);
+    // `realizedPnl` is written whenever the fill closed quantity, 0.00
+    // included, so `realizedPnl IS NOT NULL` means exactly "this fill closed
+    // something" for every reader of the column. See `closingQuantity`.
+    const closedQuantity = closingQuantity(existing?.quantity ?? 0, order.side, fillQty);
+    if (closedQuantity > 0) {
       await tx.trade.update({
         where: { id: trade.id },
         data: { realizedPnl: Number(realizedPnlDelta.toFixed(2)), closedQuantity },

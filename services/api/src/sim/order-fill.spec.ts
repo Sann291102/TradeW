@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyFill } from './order.service';
+import { applyFill, closingQuantity } from './order.service';
 
 /**
  * Position averaging and realized P&L — the money arithmetic.
@@ -256,5 +256,60 @@ describe('applyFill — fractional and large values', () => {
   it('averages fractional lots correctly', () => {
     // (2 x 10.5 + 3 x 20.5) / 5 = 16.5
     expect(applyFill(2, 10.5, 'BUY', 3, 20.5).newAvgPrice).toBeCloseTo(16.5, 10);
+  });
+});
+
+/**
+ * The rule `executeFill` uses to decide whether a fill closed anything, and
+ * therefore whether the `Trade` row records a `realizedPnl` at all.
+ *
+ * It is tested here, apart from `executeFill`, because `executeFill` needs a
+ * transaction, a wallet, a position and a market — and the one line of it
+ * that decides this is pure. Before it was extracted, `executeFill` keyed off
+ * a non-zero P&L, so a position closed at exactly its average price recorded
+ * nothing and read, everywhere downstream, as a fill that OPENED a position.
+ */
+describe('closingQuantity — what a fill closed, regardless of what it made', () => {
+  it('is the whole fill when a SELL closes a long exactly', () => {
+    expect(closingQuantity(10, 'SELL', 10)).toBe(10);
+  });
+
+  it('is zero from flat — there is nothing to close', () => {
+    expect(closingQuantity(0, 'SELL', 10)).toBe(0);
+    expect(closingQuantity(0, 'BUY', 10)).toBe(0);
+  });
+
+  it('is zero when the fill adds to the position it is already in', () => {
+    expect(closingQuantity(10, 'BUY', 5)).toBe(0);
+    expect(closingQuantity(-10, 'SELL', 5)).toBe(0);
+  });
+
+  it('is the closing leg only on a close-and-flip', () => {
+    expect(closingQuantity(10, 'SELL', 15)).toBe(10);
+    expect(closingQuantity(-10, 'BUY', 15)).toBe(10);
+  });
+
+  it('is the fill when it closes part of a position', () => {
+    expect(closingQuantity(10, 'SELL', 4)).toBe(4);
+    expect(closingQuantity(-10, 'BUY', 4)).toBe(4);
+  });
+
+  it('is non-zero for a break-even close, where the P&L is zero', () => {
+    // The case the old `realizedPnlDelta !== 0` test got wrong.
+    expect(fill(10, 100, 'SELL', 10, 100).realizedPnlDelta).toBe(0);
+    expect(closingQuantity(10, 'SELL', 10)).toBe(10);
+  });
+
+  it('agrees with applyFill about which fills realize P&L', () => {
+    const cases: Array<[number, 'BUY' | 'SELL', number]> = [
+      [0, 'BUY', 10], [0, 'SELL', 10], [10, 'BUY', 5], [10, 'SELL', 4],
+      [10, 'SELL', 15], [-10, 'BUY', 15], [-10, 'SELL', 3], [-7, 'BUY', 7],
+    ];
+    for (const [qty, side, fillQty] of cases) {
+      // avgPrice 100, fill 120: every genuine close realizes something, so a
+      // non-zero P&L and a non-zero closing quantity must coincide exactly.
+      const realized = fill(qty, 100, side, fillQty, 120).realizedPnlDelta !== 0;
+      expect(closingQuantity(qty, side, fillQty) > 0).toBe(realized);
+    }
   });
 });
