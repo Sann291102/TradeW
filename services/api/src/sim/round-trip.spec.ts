@@ -18,6 +18,8 @@ function close(existingQty: number, avg: number, side: 'BUY' | 'SELL', qty: numb
     side,
     quantity: qty,
     fillPrice: price,
+    // Mirrors the fixed `executeFill`: a fill that reduced a position
+    // records its P&L even when that P&L is zero.
     realizedPnl: Number(realizedPnlDelta.toFixed(2)),
     closedQuantity: Math.min(Math.abs(existingQty), qty),
   };
@@ -104,6 +106,20 @@ describe('summarizeFills — the awkward fills', () => {
     expect(s.realizedPnl).toBe(200);
     // The cost basis released by the close — not the whole 15-lot fill.
     expect(s.investedValue).toBe(1000);
+  });
+
+  it('reads a break-even exit as an exit, not as a fresh short', () => {
+    // A stop moved to cost: 10 long @ 100, sold 10 @ 100. P&L is exactly
+    // zero, and `executeFill` still records it as a close — without that,
+    // `realizedPnl` would be null and this row would read as an opening
+    // SELL, printing "credit received" over a position being left.
+    const s = summarizeFills([close(10, 100, 'SELL', 10, 100)]);
+    expect(s.direction).toBe('LONG');
+    expect(s.entryPrice).toBe(100);
+    expect(s.exitPrice).toBe(100);
+    expect(s.realizedPnl).toBe(0);
+    expect(s.closedQuantity).toBe(10);
+    expect(s.openedQuantity).toBe(0);
   });
 
   it('falls back to the fill quantity for rows that predate closedQuantity', () => {

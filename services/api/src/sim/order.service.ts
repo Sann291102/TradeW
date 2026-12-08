@@ -411,14 +411,29 @@ export class OrderService {
       fillPrice,
     );
 
-    if (realizedPnlDelta !== 0) {
+    // Whether this fill CLOSED anything is a question about direction, not
+    // about profit: a position exited at exactly its average price realizes
+    // zero, and keying off `realizedPnlDelta !== 0` used to leave that trade
+    // indistinguishable from one that opened a position. A scratch then
+    // vanished from Trade History, was never counted as a round trip, and
+    // — once ExecutionLifecycle looked for "closing trades" — left an agent's
+    // break-even exit with no outcome recorded at all, despite that code
+    // explicitly setting out to treat a scratch as its own outcome.
+    //
+    // So the test is the one applyFill itself uses: an existing position of
+    // the opposite sign. `realizedPnl` is then written even when it is 0.00,
+    // and `realizedPnl IS NOT NULL` means exactly "this fill closed something"
+    // for every reader of the column.
+    const existingQuantity = existing?.quantity ?? 0;
+    const reducesPosition = existingQuantity !== 0 && Math.sign(existingQuantity) !== (order.side === 'BUY' ? 1 : -1);
+    if (reducesPosition) {
       // Mirrors applyFill's own closingQty (`Math.min(|existingQty|, fillQty)`)
       // — recomputed here rather than widening applyFill's return, since this
       // is the one caller that needs it and applyFill stays the single
       // pure/tested source of the P&L math itself. Equal to fillQty except on
       // a close-and-flip fill, where it's the closing leg only — see the
       // Trade.closedQuantity schema comment.
-      const closedQuantity = Math.min(Math.abs(existing?.quantity ?? 0), fillQty);
+      const closedQuantity = Math.min(Math.abs(existingQuantity), fillQty);
       await tx.trade.update({
         where: { id: trade.id },
         data: { realizedPnl: Number(realizedPnlDelta.toFixed(2)), closedQuantity },

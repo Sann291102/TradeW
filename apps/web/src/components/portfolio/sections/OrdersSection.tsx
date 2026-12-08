@@ -161,6 +161,16 @@ export function OrdersSection() {
                   </td>
                   <td className="py-2.5 pr-3">
                     {o.side} {o.type}
+                    {/* The price the order was PLACED at belongs with the
+                        instruction, not under Entry: a resting SELL LIMIT is
+                        a target to exit at, and printing it as an entry price
+                        would say the opposite of what the order means. */}
+                    {(o.price || o.triggerPrice) && (
+                      <span className="ml-1 text-[11px] text-faint">
+                        {' '}@ {fmt(Number(o.price ?? o.triggerPrice))}
+                        {o.triggerPrice && !o.price ? ' trg' : ''}
+                      </span>
+                    )}
                   </td>
                   <td className="py-2.5 pr-3">
                     <OrderSourceBadge order={o} />
@@ -230,27 +240,19 @@ export function OrdersSection() {
  * (sim/round-trip.ts); nothing is inferred from the side here, since a SELL
  * opens a short as readily as it closes a long.
  *
- * An order still resting in the book shows the price it is waiting at, in
- * muted type, under Entry — that is the entry it would take, and it is the
- * only number this row honestly has.
+ * An order that has not filled leaves all four empty. Its limit or trigger
+ * price is shown beside its type instead, where it reads as the instruction
+ * it is: a resting SELL LIMIT is a price to leave at, and printing it under
+ * Entry would say the opposite.
  */
 function RoundTripCells({ order: o }: { order: OrderDto }) {
-  const pending = o.entryPrice == null && !!o.price;
   const isShort = o.direction === 'SHORT';
   const closed = o.realizedPnl != null;
 
   return (
     <>
       <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
-        {o.entryPrice != null ? (
-          fmt(o.entryPrice)
-        ) : pending ? (
-          <span className="text-faint" title="Resting order — the price it would fill at">
-            {fmt(Number(o.price))}
-          </span>
-        ) : (
-          <span className="text-faint">{NO_VALUE}</span>
-        )}
+        {o.entryPrice != null ? fmt(o.entryPrice) : <span className="text-faint">{NO_VALUE}</span>}
       </td>
 
       <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
@@ -284,7 +286,7 @@ function RoundTripCells({ order: o }: { order: OrderDto }) {
             {inr(Math.abs(o.realizedPnl), 2)}
             {!!o.investedValue && (
               <span className="ml-1 text-[10px] font-normal opacity-80">
-                ({sign(o.realizedPnl)}
+                {' '}({sign(o.realizedPnl)}
                 {Math.abs((o.realizedPnl / o.investedValue) * 100).toFixed(2)}%)
               </span>
             )}
