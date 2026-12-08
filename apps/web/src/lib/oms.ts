@@ -292,6 +292,47 @@ export function buildOptionSymbol(
   return `${underlying.toUpperCase()}:${expiryIso.replace(/-/g, '')}:${strike}:${optionType}`;
 }
 
+/**
+ * The inverse of `buildOptionSymbol` — the contract back out of the canonical
+ * symbol the OMS stores on an Order, Trade and Position.
+ *
+ * Mirrors `parseOptionSymbol` in services/api/src/sim/market-price.service.ts,
+ * deliberately down to the rejections: anything that is not exactly four
+ * colon-delimited parts with an 8-digit date, a positive numeric strike and a
+ * CE/PE tail is NOT an option symbol and returns null rather than a
+ * half-parsed guess. An equity symbol must fall through this cleanly, because
+ * the only thing distinguishing `RELIANCE` from a contract is this shape.
+ *
+ * Needed on the client now that the blotter marks an option position against
+ * the live chain itself (see lib/live/useLiveMarks): the position row knows
+ * only this symbol, and the chain is addressed by underlying + expiry +
+ * strike + type.
+ */
+export interface ParsedOptionSymbol {
+  underlying: string;
+  /** `YYYY-MM-DD`, as the bridge's /optionchain expects it. */
+  expiryIso: string;
+  strike: number;
+  optionType: 'CE' | 'PE';
+}
+
+export function parseOptionSymbol(symbol: string): ParsedOptionSymbol | null {
+  const parts = symbol.split(':');
+  if (parts.length !== 4) return null;
+  const [underlying, ymd, strikeStr, type] = parts;
+  if (!/^\d{8}$/.test(ymd)) return null;
+  if (type !== 'CE' && type !== 'PE') return null;
+  const strike = Number(strikeStr);
+  if (!Number.isFinite(strike) || strike <= 0) return null;
+  if (!underlying) return null;
+  return {
+    underlying: underlying.toUpperCase(),
+    expiryIso: `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`,
+    strike,
+    optionType: type,
+  };
+}
+
 export function placeOrder(req: PlaceOrderRequest): Promise<OrderDto> {
   return api('/sim/orders', { method: 'POST', body: JSON.stringify(req) });
 }

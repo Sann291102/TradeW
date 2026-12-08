@@ -10,6 +10,7 @@ import {
   useSignedIn,
   useInvalidateTradingData,
 } from '@/lib/query/usePortfolio';
+import { useLiveMarks } from '@/lib/live/useLiveMarks';
 import { PortfolioSubNav, type PortfolioSection } from '@/components/portfolio/PortfolioSubNav';
 import { ResetBalanceCard } from '@/components/portfolio/ResetBalanceCard';
 import { OverviewSection } from '@/components/portfolio/sections/OverviewSection';
@@ -64,7 +65,10 @@ export function PortfolioClient({ initialSection = 'overview' }: { initialSectio
   const load = useInvalidateTradingData();
 
   const summary = summaryQuery.data ?? null;
-  const positions = positionsQuery.data ?? null;
+  // Marked against the live feed between server polls, for the same reason the
+  // terminal blotter is: a positions table that is five seconds behind the
+  // chart is a P&L the trader cannot act on. See lib/live/useLiveMarks.
+  const positions = useLiveMarks(positionsQuery.data ?? null, signedIn);
   const holdings = holdingsQuery.data ?? null;
 
   // Report a failure only while there is genuinely nothing to show. A poll
