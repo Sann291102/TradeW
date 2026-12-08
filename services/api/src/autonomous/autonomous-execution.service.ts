@@ -272,7 +272,14 @@ export class AutonomousExecutionService {
       'contract',
       true,
       `${contract.tradedSymbol} — tradable R:R ${contract.tradable.rr}:1` +
-        (contract.premium ? ` (premium ${contract.tradable.entry} → ${contract.tradable.stop})` : ''),
+        (contract.premium ? ` (premium ${contract.tradable.entry} → ${contract.tradable.stop})` : '') +
+        // The spread of a contract that WAS accepted, not only of one refused.
+        // Without it the ceiling in `MAX_STRIKE_SPREAD_PCT` can only ever be
+        // reviewed against rejections, which is the half of the distribution
+        // that tells you least about whether the number is set right.
+        (contract.quotedSpreadPctOfMid === null
+          ? `, quoted spread unknown`
+          : `, quoted spread ${contract.quotedSpreadPctOfMid}% of mid`),
     );
 
     // ---- 4. Make it a real instrument and price it -------------------------

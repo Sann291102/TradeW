@@ -103,9 +103,40 @@ export interface OptionQuote {
  */
 export const PREMIUM_RR_FLOOR = 2;
 
+/**
+ * The widest bid/ask spread a strike may carry and still be tradable, as a
+ * percentage of the mid price.
+ *
+ * ## The defect this closes
+ *
+ * `selectStrike` used to test open interest and nothing else about liquidity.
+ * OI is a stock of contracts outstanding, not a statement about what you can
+ * get filled at right now — a strike can carry millions of OI from previous
+ * sessions and still be quoted 120 / 140. The selector would take it, and
+ * `translateToPremium` would then compute a 1:2 out of `ltp`, producing a plan
+ * whose entry nobody is offering. The arithmetic was right and the price was
+ * fiction.
+ *
+ * ## Why 5% and not something tighter
+ *
+ * Measured against the shape of the chains this engine actually trades: a
+ * near-the-money NIFTY weekly is quoted inside ~0.1% of mid, so 5% is nowhere
+ * near it and refuses nothing real. It is set to catch the pathology (a strike
+ * quoted 15% wide) rather than to optimise entry quality, deliberately —
+ * `PREMIUM_RR_FLOOR` above records what a gate set by intuition rather than
+ * measurement cost: six consecutive refusals nobody could see the cause of.
+ * A ceiling that never fires is a cheap mistake; one that fires on everything
+ * stops the brain dead.
+ *
+ * This is the one place to change it.
+ */
+export const MAX_STRIKE_SPREAD_PCT = 5;
+
 export type PremiumRefusalReason =
   | 'no-chain'
   | 'no-tradable-strike'
+  | 'strike-spread-too-wide'
+  | 'strike-no-two-sided-quote'
   | 'premium-unusable'
   | 'delta-unusable'
   | 'premium-stop-non-positive'
@@ -114,6 +145,8 @@ export type PremiumRefusalReason =
 export const PREMIUM_REFUSAL_LABELS: Record<PremiumRefusalReason, string> = {
   'no-chain': 'An option chain was available',
   'no-tradable-strike': 'A liquid strike exists near the money',
+  'strike-spread-too-wide': `The strike's bid/ask spread is within ${MAX_STRIKE_SPREAD_PCT}% of the mid`,
+  'strike-no-two-sided-quote': 'The strike has a two-sided quote to cross',
   'premium-unusable': 'The contract has a usable premium',
   'delta-unusable': 'The contract has a usable delta',
   'premium-stop-non-positive': 'The premium stop is above zero',
@@ -222,7 +255,59 @@ export interface StrikeSelectionInput {
   /** How far from the money a strike may sit, as a fraction of spot. */
   maxMoneyness?: number;
   minOi?: number;
+  /** Spread ceiling, percent of mid. Defaults to `MAX_STRIKE_SPREAD_PCT`. */
+  maxSpreadPct?: number;
+  /**
+   * Whether a strike with NO two-sided quote is refused.
+   *
+   * Default `false`, and that default is a deliberate, reversible choice
+   * rather than a preference. The bridge publishes `bid`/`ask` as `0` when
+   * Dhan sends no touch (`toLegOut`'s `?? 0`), and the chain fixture this
+   * module is tested against — taken from a real NIFTY read off the running
+   * bridge — carries `bid: 0, ask: 0`. So "no quote" is a state the live feed
+   * genuinely produces, and refusing on it by default would risk converting a
+   * vendor omission into a total trading halt, which is the failure
+   * `PREMIUM_RR_FLOOR` documents.
+   *
+   * With it off, an absent quote means the spread is UNKNOWN and the gate
+   * abstains — it is never read as a narrow spread. The refusal detail and the
+   * accepted-contract detail both say which of the two happened, so turning
+   * this on later is an informed decision rather than a guess.
+   */
+  requireTwoSidedQuote?: boolean;
 }
+
+/**
+ * The spread on one leg, as a percentage of the mid.
+ *
+ * Null means "not quoted", never "zero" — a missing touch is the absence of a
+ * price, and a gate that read it as a 0% spread would wave through exactly the
+ * contracts it exists to catch.
+ *
+ * Measured against the MID rather than `ltp`, because this is a question about
+ * the book as it stands, and the last trade can be minutes stale and outside
+ * the current quote. Named `spreadPctOfMid` for that reason: the paper fill
+ * model's `spreadPct` (`execution-fill.ts`) is a fraction of LTP and the two
+ * are not comparable.
+ */
+export function spreadPctOfMid(quote: Pick<OptionQuote, 'bid' | 'ask'>): number | null {
+  const { bid, ask } = quote;
+  if (!(bid > 0) || !(ask > 0) || ask < bid) return null;
+  const mid = (bid + ask) / 2;
+  if (!(mid > 0)) return null;
+  return ((ask - bid) / mid) * 100;
+}
+
+/** Why no strike could be chosen. Carried into the refusal so the admin
+ *  Execution page can separate "nothing liquid" from "quoted too wide". */
+export type StrikeSelectionFailure =
+  | 'no-tradable-strike'
+  | 'strike-spread-too-wide'
+  | 'strike-no-two-sided-quote';
+
+export type StrikeSelectionResult =
+  | { ok: true; quote: OptionQuote; spreadPctOfMid: number | null }
+  | { ok: false; reason: StrikeSelectionFailure; detail: string };
 
 /**
  * Choose the contract to express the thesis through.
@@ -234,9 +319,31 @@ export interface StrikeSelectionInput {
  * its 1:3 would be arithmetic on a premium nobody will pay.
  */
 export function selectStrike(input: StrikeSelectionInput): OptionQuote | null {
+  const result = selectStrikeDetailed(input);
+  return result.ok ? result.quote : null;
+}
+
+/**
+ * `selectStrike`, but it says why it refused.
+ *
+ * The plain version returns `null` for five unrelated outcomes, which is the
+ * same loss of information `autonomous-execution.service.ts` describes for
+ * refusal codes: grouping by it tells you nothing about the cause. Callers
+ * that write a journal should use this one and print its `detail`.
+ *
+ * Order matters. Liquidity-of-stock (OI), tradability (premium, delta) and
+ * distance are applied first, so a far OTM strike nobody quotes is reported as
+ * far OTM rather than as a spread problem. The spread gate is applied LAST, to
+ * the single strike that would otherwise have been chosen — not as a filter
+ * across the chain. Filtering on it would silently walk outward to a wider
+ * strike that happens to be quoted tighter, quietly substituting a different
+ * thesis for the one the index plan was built on.
+ */
+export function selectStrikeDetailed(input: StrikeSelectionInput): StrikeSelectionResult {
   const wantType = optionSideFor(input.direction);
   const maxMoneyness = input.maxMoneyness ?? 0.03;
   const minOi = input.minOi ?? MIN_STRIKE_OI;
+  const maxSpreadPct = input.maxSpreadPct ?? MAX_STRIKE_SPREAD_PCT;
 
   const usable = input.quotes.filter(
     (q) =>
@@ -246,11 +353,50 @@ export function selectStrike(input: StrikeSelectionInput): OptionQuote | null {
       q.oi >= minOi &&
       Math.abs(q.strike - input.spot) / input.spot <= maxMoneyness,
   );
-  if (usable.length === 0) return null;
+  if (usable.length === 0) {
+    return {
+      ok: false,
+      reason: 'no-tradable-strike',
+      detail:
+        `No ${wantType} strike within ${(maxMoneyness * 100).toFixed(1)}% of spot ${tidy(input.spot)} ` +
+        `has a traded premium, a usable delta and at least ${minOi} open interest ` +
+        `(${input.quotes.filter((q) => q.optionType === wantType).length} ${wantType} strikes were offered).`,
+    };
+  }
 
-  return usable.reduce((best, q) =>
+  const nearest = usable.reduce((best, q) =>
     Math.abs(q.strike - input.spot) < Math.abs(best.strike - input.spot) ? q : best,
   );
+
+  const spread = spreadPctOfMid(nearest);
+
+  if (spread === null) {
+    if (input.requireTwoSidedQuote) {
+      return {
+        ok: false,
+        reason: 'strike-no-two-sided-quote',
+        detail:
+          `${nearest.strike} ${nearest.optionType} is not quoted on both sides ` +
+          `(bid ${nearest.bid}, ask ${nearest.ask}), so the spread its plan would have to cross is unknown. ` +
+          `Refusing because requireTwoSidedQuote is on.`,
+      };
+    }
+    return { ok: true, quote: nearest, spreadPctOfMid: null };
+  }
+
+  if (spread > maxSpreadPct) {
+    return {
+      ok: false,
+      reason: 'strike-spread-too-wide',
+      detail:
+        `${nearest.strike} ${nearest.optionType} has ${nearest.oi} open interest but is quoted ` +
+        `${tidy(nearest.bid)} / ${tidy(nearest.ask)} — a spread of ${tidy(nearest.ask - nearest.bid)}, ` +
+        `${spread.toFixed(2)}% of mid, against a ${maxSpreadPct}% ceiling. ` +
+        `A plan priced off its last trade of ${tidy(nearest.ltp)} could not be entered at that price.`,
+    };
+  }
+
+  return { ok: true, quote: nearest, spreadPctOfMid: spread };
 }
 
 export interface TranslateInput {
