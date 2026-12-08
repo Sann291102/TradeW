@@ -102,6 +102,9 @@ function service(
 }
 
 beforeEach(() => {
+  // The source is injected in every case below, so the env var must not be
+  // able to change what these tests mean on a machine that has it set.
+  delete process.env.RESEARCH_OWNERSHIP_PROVIDER;
   // Nothing in this file may reach a bridge. A fetch here is the bug.
   vi.stubGlobal(
     'fetch',
@@ -172,6 +175,36 @@ describe('with an ownership source configured', () => {
     expect(!section.available && section.reason).toContain('which exchange XYZ trades on');
     expect(own.calls.getOwnership).toBe(0);
     expect(own.calls.covers).toEqual([]);
+  });
+});
+
+describe('the profile read the routing depends on', () => {
+  it('is shared between concurrent sections of one page', async () => {
+    // `snapshot()` awaits `profileSection` and `ownershipSection` in the same
+    // `Promise.all`, and the ownership route needs the profile to know which
+    // exchange it is attributing a register to. Unshared, one cold-cache page
+    // view spends two vendor profile calls, and Twelve Data's free tier allows
+    // eight requests a minute.
+    const fd = fundamentals('NSE');
+    const svc = service(fd.provider, ownership().source);
+    const [a, b] = await Promise.all([
+      svc.ownershipSection('RELIANCE'),
+      svc.ownershipSection('RELIANCE'),
+    ]);
+
+    expect(fd.calls.getProfile).toBe(1);
+    expect(a.available).toBe(true);
+    expect(b.available).toBe(true);
+  });
+
+  it('does not hold the shared read past settling', async () => {
+    // The in-flight map must not become a second cache with its own staleness:
+    // a later call re-reads rather than replaying the first answer.
+    const fd = fundamentals('NSE');
+    const svc = service(fd.provider, ownership().source);
+    await svc.ownershipSection('RELIANCE');
+    await svc.ownershipSection('RELIANCE');
+    expect(fd.calls.getProfile).toBe(2);
   });
 });
 
