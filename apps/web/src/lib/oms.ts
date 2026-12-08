@@ -92,6 +92,32 @@ export interface OrderDto extends OrderAttribution {
    */
   executionIntentId?: string | null;
   exitOfIntentId?: string | null;
+
+  /**
+   * The round trip this order is part of, summarised server-side from the
+   * order's own fills (`sim/round-trip.ts`). A price alone cannot say whether
+   * an order put money in or took it out; these say which.
+   *
+   * Absent (null) wherever the fills do not support the number: an order that
+   * never filled has none of them, and an order that only opened a position
+   * has no `exitPrice` or `realizedPnl` — it has not exited yet.
+   */
+  /** Where the position was entered: this order's fill on an entry, the
+   *  price being closed against on an exit. */
+  entryPrice?: number | null;
+  /** This order's fill price, set only when the order closed something. */
+  exitPrice?: number | null;
+  /** Entry price × the quantity this row accounts for. `direction` says
+   *  whether that is capital deployed (long) or credit received (short). */
+  investedValue?: number | null;
+  /** Gross of charges, matching Trade History and `Trade.realizedPnl`;
+   *  `charges` is reported separately so nothing is deducted twice. */
+  realizedPnl?: number | null;
+  /** How much of the fill closed an existing position, and how much opened
+   *  one. A close-and-flip fill does both. */
+  closedQuantity?: number;
+  openedQuantity?: number;
+  direction?: 'LONG' | 'SHORT' | null;
 }
 
 export interface PositionDto {
