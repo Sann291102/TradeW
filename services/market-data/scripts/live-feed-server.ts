@@ -983,7 +983,46 @@ function toCandles(data: DhanChartResponse, sessionSegment?: string): CandleJson
  */
 const dhanRateLimit = new RateLimitBreaker();
 
-async function dhanPost(endpoint: string, body: unknown): Promise<unknown> {
+/**
+ * Options for one metered POST.
+ *
+ * ── WHY `credentialHealthSignal` EXISTS ───────────────────────────────────
+ *
+ * `classifyDhanFault` maps 401, 403 and a body saying "not subscribed" to
+ * 'auth', and the handler below then calls `dhanCredential.invalidate()`. That
+ * is right for a token Dhan has stopped accepting, and WRONG for an endpoint
+ * the account's PLAN does not include: those two are indistinguishable from the
+ * status code, and only the first is a fact about the credential.
+ *
+ * The consequence of conflating them is severe and not obvious. `invalidate()`
+ * moves the live token to `rejectedToken`; the next read re-resolves from
+ * source, finds the SAME token (the operator has nothing to renew — it was
+ * never broken), and `dhan-credential.ts` counts an unchanged token as a failed
+ * attempt and re-arms the retry floor. `credentialBreaker()` then reports the
+ * credential dead, so `upstreamBreaker` holds open for the candle and expiry
+ * guards too. One view of a research page would stop candles and option chains
+ * for the whole process, and `/status` would tell the operator to renew a
+ * perfectly good token.
+ *
+ * So an endpoint whose refusal is plausibly about entitlement opts out of
+ * signalling credential health. It costs nothing: credential death is detected
+ * by the routes this process calls continuously, within seconds. A rarely
+ * called, plan-gated endpoint is the worst available detector and the best
+ * available source of false positives.
+ *
+ * Rate limiting is deliberately NOT opted out of — a 429 is a fact about the
+ * shared budget regardless of which route provoked it.
+ */
+interface DhanPostOptions {
+  /**
+   * Whether an 'auth' refusal on this endpoint should mark the process-wide
+   * credential bad. Defaults to true, which is every pre-existing call site.
+   */
+  credentialHealthSignal?: boolean;
+}
+
+async function dhanPost(endpoint: string, body: unknown, options: DhanPostOptions = {}): Promise<unknown> {
+  const credentialHealthSignal = options.credentialHealthSignal ?? true;
   const accessToken = await dhanCredential.get();
   if (!accessToken) {
     throw new DhanUpstreamError('auth', 0, dhanCredential.state().lastFault ?? 'no Dhan credential available', endpoint);
@@ -1014,11 +1053,19 @@ async function dhanPost(endpoint: string, body: unknown): Promise<unknown> {
       // means for its endpoint.
       return null;
     }
-    if (kind === 'auth') {
+    if (kind === 'auth' && credentialHealthSignal) {
       // The load-bearing line. Marking the credential bad is what makes the
       // next request re-read the renewed token instead of presenting the dead
       // one forever.
       dhanCredential.invalidate(`${resp.status} ${detail.slice(0, 160)}`);
+    } else if (kind === 'auth') {
+      // Reported as a fault to this caller only. See `DhanPostOptions`: the
+      // credential is not implicated, because this endpoint cannot tell a dead
+      // token from a plan that does not include it.
+      console.warn(
+        `[dhan] ${endpoint} refused with ${resp.status}; not treated as a credential fault ` +
+          `(likely a plan entitlement). Candles and chains are unaffected.`,
+      );
     }
     console.warn(`[dhan] ${endpoint} ${resp.status} (${kind}): ${detail.slice(0, 200)}`);
     const fault = new DhanUpstreamError(kind, resp.status, detail.slice(0, 300), endpoint);
@@ -1415,6 +1462,108 @@ const expiryGuard = new UpstreamGuard<string[]>({
   ttlMs: 5 * 60_000,
   isOpen: upstreamBreaker,
 });
+
+/**
+ * Company fundamentals. A six-hour TTL, which is not a tuning choice.
+ *
+ * `/data/companyinfo` answers with a quarterly filing: the shareholding
+ * pattern carries its own `REPORTING_PERIOD` and changes four times a year,
+ * and market cap / EPS move no faster than a session. So the cheapest correct
+ * refresh interval is "much longer than anything a user will sit through", and
+ * the thing worth protecting is the shared 5 req/sec Data-API budget this
+ * process spends on candles and option chains for every TradeW user at once
+ * (one designated Dhan account — see `dhan-credential.ts`).
+ *
+ * One security per upstream call is the API's own limit, so the guard is keyed
+ * per symbol and concurrent readers of the same stock share one call.
+ */
+const COMPANY_INFO_TTL_MS = 6 * 60 * 60_000;
+const companyInfoGuard = new UpstreamGuard<CompanyInfoOut | null>({
+  ttlMs: COMPANY_INFO_TTL_MS,
+  isOpen: upstreamBreaker,
+});
+
+/** Dhan's `CO`/`RATIOS`/`SHP` sections, verbatim — every value a string, as
+ *  the vendor sends them. Nothing is coerced here: the consumer owns parsing,
+ *  so an unparseable value stays visible instead of becoming a silent 0. */
+interface CompanyInfoOut {
+  symbol: string;
+  securityId: string;
+  exchangeSegment: string;
+  /** Section name → metric → raw string. Absent sections are absent keys. */
+  sections: Record<string, Record<string, string>>;
+  /** When THIS process called Dhan. The vendor stamps no time on the response,
+   *  so this is the only freshness fact that exists, and it must travel. */
+  fetchedAt: string;
+}
+
+/** Metric sections `/data/companyinfo` accepts. Anything else is rejected
+ *  before it reaches Dhan rather than being forwarded and 400'd. */
+const COMPANY_INFO_METRICS = new Set(['CO', 'RATIOS', 'SHP']);
+
+/**
+ * One equity's fundamental sections from Dhan.
+ *
+ * ## Parsed strictly, on purpose
+ *
+ * The published sample for this endpoint shows the `CO` section only, so the
+ * exact shape of `RATIOS` and `SHP` inside `data` is an INFERENCE from the
+ * documented response-parameter tables, not something this repository has seen
+ * on the wire. Everything here therefore validates rather than assumes: a
+ * section that is missing, not an object, or carries a non-string value is
+ * dropped, and a response with no usable section at all returns null so the
+ * caller reports "unavailable" instead of rendering an empty register.
+ *
+ * That is the same posture `fundamentals.contract.ts` takes — "we do not have
+ * this number" must be representable and "we have a made-up number" must not.
+ * A shareholding panel is the specific surface this matters most on: the page
+ * it replaced showed a hardcoded 50.13% promoter holding for every company.
+ */
+async function fetchCompanyInfo(
+  meta: { symbol: string; securityId: string; exchangeSegment: string },
+  metrics: string[],
+): Promise<CompanyInfoOut | null> {
+  const json = (await dhanPost(
+    '/data/companyinfo',
+    {
+      securityId: meta.securityId,
+      exchangeSegment: meta.exchangeSegment,
+      instrument: 'EQUITY',
+      metrics,
+    },
+    // No repository has made a real call to this endpoint, so a 403 here is at
+    // least as likely to mean "not on this plan" as "token dead" — and the
+    // request body itself is inferred from the docs. See `DhanPostOptions`.
+    { credentialHealthSignal: false },
+  )) as { data?: unknown } | null;
+
+  const raw = json?.data;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const sections: Record<string, Record<string, string>> = {};
+  for (const name of metrics) {
+    const section = (raw as Record<string, unknown>)[name];
+    if (!section || typeof section !== 'object' || Array.isArray(section)) continue;
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(section as Record<string, unknown>)) {
+      // Dhan documents every metric as a String. A number would still be
+      // usable, so it is accepted and stringified; an object or null is a
+      // shape we do not understand and is dropped rather than guessed at.
+      if (typeof value === 'string') out[key] = value;
+      else if (typeof value === 'number' && Number.isFinite(value)) out[key] = String(value);
+    }
+    if (Object.keys(out).length > 0) sections[name] = out;
+  }
+
+  if (Object.keys(sections).length === 0) return null;
+  return {
+    symbol: meta.symbol,
+    securityId: meta.securityId,
+    exchangeSegment: meta.exchangeSegment,
+    sections,
+    fetchedAt: new Date().toISOString(),
+  };
+}
 
 /** How a fault is reported on the wire. See `describeFault`. */
 interface FaultOut {
@@ -2008,6 +2157,80 @@ async function main(): Promise<void> {
         })
         .catch((err) => {
           res.end(JSON.stringify({ candles: [], source: 'error', ...describeFault(err) }));
+        });
+      return;
+    }
+
+    /**
+     * One equity's fundamental sections — the Dhan half of `/research`.
+     *
+     * Deliberately NOT a general fundamentals route. `/research` is served by
+     * `services/api` from Twelve Data; this answers the one question that
+     * vendor cannot ("who holds the shares"), and the consumer attributes it
+     * to Dhan separately. Two sources on one page is only honest while each
+     * value keeps its own provenance, which is why this returns `fetchedAt`
+     * and never merges itself into anything.
+     *
+     * NSE_EQ / BSE_EQ equities only, because that is the endpoint's own
+     * `exchangeSegment` enum. An index, ETF or commodity is refused here
+     * rather than sent upstream to fail.
+     */
+    if (url.pathname === '/companyinfo') {
+      res.setHeader('Content-Type', 'application/json');
+      const symbol = (url.searchParams.get('symbol') ?? '').toUpperCase();
+      const requested = (url.searchParams.get('metrics') ?? 'CO,RATIOS,SHP')
+        .split(',')
+        .map((m) => m.trim().toUpperCase())
+        .filter((m) => COMPANY_INFO_METRICS.has(m));
+
+      if (requested.length === 0) {
+        res.end(JSON.stringify({ info: null, error: 'metrics must name at least one of CO, RATIOS, SHP' }));
+        return;
+      }
+
+      const meta = resolveInstrumentMetadata(symbol);
+      if (!meta) {
+        res.end(JSON.stringify({ info: null, error: `${symbol || '(blank)'} is not in the scrip master` }));
+        return;
+      }
+      // `instrumentType` is this process's own classification, and the segment
+      // is the exchange's. Both are checked: a symbol can sit in NSE_EQ and
+      // still be an ETF, which has no company behind it to report on.
+      if (meta.instrumentType !== 'EQUITY' || (meta.exchangeSegment !== 'NSE_EQ' && meta.exchangeSegment !== 'BSE_EQ')) {
+        res.end(
+          JSON.stringify({
+            info: null,
+            error: `company fundamentals cover cash-market equities only; ${meta.symbol} is ${meta.instrumentType} on ${meta.exchangeSegment}`,
+          }),
+        );
+        return;
+      }
+
+      // Keyed by symbol AND the section set, so asking for SHP alone cannot be
+      // served a cached CO-only answer (or vice versa) with sections missing.
+      const key = `${meta.symbol}:${[...requested].sort().join(',')}`;
+      // The guard's type includes null on purpose. `fetchCompanyInfo` returns
+      // null for "Dhan published nothing usable for this company", which is a
+      // settled answer rather than a fault, and caching it for the TTL is the
+      // point — a company with no filing must not cost a Dhan call per page
+      // view. Casting the null away would have cached it anyway, just without
+      // saying so.
+      companyInfoGuard
+        .get(key, () =>
+          fetchCompanyInfo(
+            { symbol: meta.symbol, securityId: meta.securityId, exchangeSegment: meta.exchangeSegment },
+            requested,
+          ),
+        )
+        .then((info) => {
+          res.end(JSON.stringify({ info: info ?? null }));
+        })
+        .catch((err) => {
+          // Same discriminator as every other route here: a consumer must be
+          // able to tell "Dhan publishes nothing for this company" from "the
+          // call failed", because the first is a page state and the second is
+          // an outage.
+          res.end(JSON.stringify({ info: null, ...describeFault(err) }));
         });
       return;
     }
