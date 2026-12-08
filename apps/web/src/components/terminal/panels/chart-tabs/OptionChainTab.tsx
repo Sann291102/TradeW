@@ -208,10 +208,12 @@ export function OptionChainTab({ underlyingSymbol = 'NIFTY', spotPrice, initialE
       setChain(null);
       return;
     }
-    return subscribeChain(underlyingSymbol, expiry.iso, (data) => {
-      // The store holds the last good chain through a failed poll and pushes
-      // null only before its first answer, so never blank a populated table.
-      if (data) setChain(data);
+    return subscribeChain(underlyingSymbol, expiry.iso, (data, settled) => {
+      // A settled null is the bridge saying it has no chain for this series.
+      // Clearing drops the table to its clearly-labelled non-live rows, which
+      // is what it did before — holding the last good chain instead would
+      // leave the previous expiry's prices sitting under the new expiry's tab.
+      if (data || settled) setChain(data);
     });
   }, [underlyingSymbol, expiry.iso]);
 

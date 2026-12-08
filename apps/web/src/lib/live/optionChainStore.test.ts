@@ -130,26 +130,61 @@ describe('subscribeChain', () => {
     off();
   });
 
-  it('holds the last good chain through a failed poll', async () => {
+  it('publishes an empty answer instead of holding the last good chain', async () => {
     fetchDhanOptionChain.mockResolvedValueOnce(chain(93.75));
     const reader = vi.fn();
     const off = subscribeChain('NIFTY', '2026-12-08', reader);
     await flush();
-    expect(reader).toHaveBeenLastCalledWith(expect.objectContaining({ spot: 26097.4 }));
+    expect(reader).toHaveBeenLastCalledWith(expect.objectContaining({ spot: 26097.4 }), true);
 
-    // The bridge answers null when it cannot say right now. That must not
-    // blank a populated table or strand a position row without a mark.
+    // The bridge already falls back to its OWN last-good chain with live ticks
+    // overlaid, so a null here means it could produce nothing at all. Holding
+    // the previous chain on top of that would let a dead feed keep overriding
+    // an open position's mark with a price from minutes ago.
     fetchDhanOptionChain.mockResolvedValue(null);
     await vi.advanceTimersByTimeAsync(CHAIN_POLL_MS);
     await flush();
-    expect(reader).toHaveBeenLastCalledWith(expect.objectContaining({ spot: 26097.4 }));
-
-    // A new reader joining mid-outage still paints the last good chain at once.
-    const late = vi.fn();
-    const offLate = subscribeChain('NIFTY', '2026-12-08', late);
-    expect(late).toHaveBeenCalledWith(expect.objectContaining({ spot: 26097.4 }));
+    expect(reader).toHaveBeenLastCalledWith(null, true);
     off();
-    offLate();
+  });
+
+  it('distinguishes "nothing yet" from "the bridge says there is none"', async () => {
+    // Collapsing these is how a dead feed renders as a spinner that never
+    // resolves — see ChainListener.
+    let resolve!: (v: unknown) => void;
+    fetchDhanOptionChain.mockReturnValue(new Promise((r) => (resolve = r)));
+    const reader = vi.fn();
+    const off = subscribeChain('NIFTY', '2026-12-08', reader);
+    expect(reader).toHaveBeenCalledWith(null, false);
+
+    resolve(null);
+    await flush();
+    expect(reader).toHaveBeenLastCalledWith(null, true);
+    off();
+  });
+
+  it('treats a chain with no strikes as no chain', async () => {
+    fetchDhanOptionChain.mockResolvedValue({ spot: 26097.4, strikes: [] });
+    const reader = vi.fn();
+    const off = subscribeChain('NIFTY', '2026-12-08', reader);
+    await flush();
+    expect(reader).toHaveBeenLastCalledWith(null, true);
+    off();
+  });
+
+  it('survives a poll that throws', async () => {
+    fetchDhanOptionChain.mockRejectedValue(new Error('bridge down'));
+    const reader = vi.fn();
+    const off = subscribeChain('NIFTY', '2026-12-08', reader);
+    await flush();
+    expect(reader).toHaveBeenLastCalledWith(null, true);
+
+    // The interval must still be alive, or one bad poll ends the feed.
+    fetchDhanOptionChain.mockResolvedValue(chain(93.75));
+    await vi.advanceTimersByTimeAsync(CHAIN_POLL_MS);
+    await flush();
+    expect(reader).toHaveBeenLastCalledWith(expect.objectContaining({ spot: 26097.4 }), true);
+    off();
   });
 
   it('stops polling once the last reader leaves', async () => {
@@ -178,7 +213,9 @@ describe('subscribeChain', () => {
 
     const reopened = vi.fn();
     const off2 = subscribeChain('NIFTY', '2026-12-08', reopened);
-    expect(reopened).toHaveBeenCalledWith(null);
+    // `settled` false, not true: a reopened panel shows "loading", not
+    // "unavailable", because nothing has been asked yet.
+    expect(reopened).toHaveBeenCalledWith(null, false);
     off2();
   });
 });

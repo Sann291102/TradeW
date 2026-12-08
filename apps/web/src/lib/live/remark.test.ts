@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseOptionSymbol, type PositionDto } from '../oms';
 import { remarkPosition } from './remark';
+import { premiumFor } from './useLiveMarks';
 
 /**
  * The arithmetic behind the live position mark.
@@ -124,5 +125,56 @@ describe('parseOptionSymbol', () => {
     expect(parseOptionSymbol('NIFTY:20261208:abc:CE')).toBeNull();
     expect(parseOptionSymbol('NIFTY:20261208:0:CE')).toBeNull();
     expect(parseOptionSymbol('NIFTY:20261208:26050')).toBeNull();
+  });
+});
+
+describe('premiumFor', () => {
+  const leg = {
+    ltp: 93.75,
+    previousClose: 100,
+    oi: 1,
+    previousOi: 1,
+    volume: 1,
+    previousVolume: 1,
+    iv: 10,
+    bid: 93.7,
+    ask: 93.8,
+    delta: null,
+    theta: null,
+    gamma: null,
+    vega: null,
+  };
+  const chain = (over = {}) => ({
+    spot: 26097.4,
+    strikes: [{ strike: 26050, ce: leg, pe: { ...leg, ltp: 40 } }],
+    ...over,
+  });
+
+  it('reads the held leg', () => {
+    expect(premiumFor(chain(), '2026-12-08', 26050, 'CE')).toBe(93.75);
+    expect(premiumFor(chain(), '2026-12-08', 26050, 'PE')).toBe(40);
+  });
+
+  it('refuses a chain the bridge rolled to another expiry', () => {
+    // The bridge rolls an expired or delisted request forward and says so.
+    // Right for a chart, wrong for a holding: marking a 08 Dec position
+    // against the 15 Dec chain puts a real price from a real contract against
+    // the wrong one, and nothing on screen would look odd.
+    const rolled = chain({ resolvedExpiry: '2026-12-15', requestedExpiry: '2026-12-08', autoRolled: true });
+    expect(premiumFor(rolled, '2026-12-08', 26050, 'CE')).toBeNull();
+  });
+
+  it('accepts a chain that resolved to the expiry asked for', () => {
+    const same = chain({ resolvedExpiry: '2026-12-08', requestedExpiry: '2026-12-08', autoRolled: false });
+    expect(premiumFor(same, '2026-12-08', 26050, 'CE')).toBe(93.75);
+  });
+
+  it('accepts a bridge too old to stamp the expiry it served', () => {
+    expect(premiumFor(chain({ resolvedExpiry: undefined }), '2026-12-08', 26050, 'CE')).toBe(93.75);
+  });
+
+  it('is null for a strike the chain does not carry, and for no chain', () => {
+    expect(premiumFor(chain(), '2026-12-08', 26100, 'CE')).toBeNull();
+    expect(premiumFor(null, '2026-12-08', 26050, 'CE')).toBeNull();
   });
 });

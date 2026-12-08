@@ -50,14 +50,36 @@ import { fetchDhanOptionChain, type DhanOptionChain, type DhanOptionLeg } from '
 /** How often a subscribed chain is re-read from the bridge. */
 export const CHAIN_POLL_MS = 1_000;
 
-export type ChainListener = (chain: DhanOptionChain | null) => void;
+/**
+ * `settled` is false only for the synchronous push a new reader gets before
+ * this series has ever been answered, and true after any completed poll.
+ *
+ * It exists because `null` has to mean two different things to a caller:
+ * "nothing yet, keep waiting" and "the bridge answered and there is no chain".
+ * Collapsing them is how a dead feed comes to render as a spinner that never
+ * resolves, and how a freshly selected expiry inherits the previous one's rows.
+ */
+export type ChainListener = (chain: DhanOptionChain | null, settled: boolean) => void;
 
 interface Entry {
   symbol: string;
   expiryIso: string;
   listeners: Set<ChainListener>;
-  /** Last chain that actually had strikes. Held through a failed poll. */
+  /**
+   * The last ANSWER, which is null when the most recent poll produced no
+   * chain — deliberately not "the last chain that worked".
+   *
+   * The bridge already falls back to its own last-good chain, with live ticks
+   * overlaid, on every path it can (`withLiveOptionPrices`). So a null here is
+   * not a blip the client should paper over: it means the bridge itself could
+   * produce nothing. Holding the last good chain on top of that would let a
+   * dead feed keep overriding the server's mark on an open position with a
+   * price from minutes ago, which is the exact class of defect this store was
+   * written to remove.
+   */
   chain: DhanOptionChain | null;
+  /** Whether any poll has completed yet. See ChainListener. */
+  settled: boolean;
   timer: ReturnType<typeof setInterval> | null;
   /**
    * A poll is out. The bridge answers a cache hit instantly but can hold a
@@ -110,12 +132,14 @@ async function poll(key: string): Promise<void> {
   const current = entries.get(key);
   if (!current) return;
   current.inFlight = false;
-  // A null/empty answer is "the bridge could not say right now", not "this
-  // contract has no price". Keep the last good chain and let the next tick
-  // try again, exactly as the chain table has always done.
-  if (!chain || chain.strikes.length === 0) return;
-  current.chain = chain;
-  current.listeners.forEach((l) => l(chain));
+  const answer = chain && chain.strikes.length > 0 ? chain : null;
+  current.chain = answer;
+  current.settled = true;
+  // Every completed poll is published, an empty one included. Each reader
+  // decides what an outage means for it: the chain table falls back to its
+  // clearly-labelled non-live rows, the chart's quote reports 'unavailable',
+  // and a position row drops back to the server's own mark.
+  current.listeners.forEach((l) => l(answer, true));
 }
 
 /**
@@ -132,6 +156,7 @@ export function subscribeChain(symbol: string, expiryIso: string, listener: Chai
       expiryIso: expiryIso.trim(),
       listeners: new Set(),
       chain: null,
+      settled: false,
       timer: null,
       inFlight: false,
     };
@@ -141,7 +166,7 @@ export function subscribeChain(symbol: string, expiryIso: string, listener: Chai
 
   // Whatever is already known, now — a second reader joining an established
   // subscription paints at once instead of waiting out a poll.
-  listener(entry.chain);
+  listener(entry.chain, entry.settled);
 
   if (!entry.timer) {
     void poll(key);
@@ -155,6 +180,8 @@ export function subscribeChain(symbol: string, expiryIso: string, listener: Chai
     if (current.listeners.size > 0) return;
     // Last reader gone: stop the timer AND drop the entry, so a chain that is
     // re-opened minutes later cannot paint a price from the last session.
+    // Dropping the entry also resets `settled`, which is what makes a reopened
+    // panel show "loading" rather than "unavailable".
     if (current.timer) clearInterval(current.timer);
     entries.delete(key);
   };

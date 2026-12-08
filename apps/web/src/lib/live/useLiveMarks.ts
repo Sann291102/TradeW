@@ -8,6 +8,29 @@ import { chainKey, legFor, subscribeChain } from './optionChainStore';
 import { remarkPosition } from './remark';
 
 /**
+ * The premium for one held contract, or null.
+ *
+ * The expiry check is the part that is not obvious. The bridge VALIDATES a
+ * requested expiry against the live list and rolls an expired or delisted one
+ * forward, stamping what it actually served on `resolvedExpiry`. That is right
+ * for a chart, which is showing whatever series is live — and wrong for a
+ * position, which is a holding in one specific contract. Marking a 08 Dec
+ * position against a 15 Dec chain would put a real number, from a real
+ * contract, against the wrong one, and nothing on screen would look odd.
+ */
+export function premiumFor(
+  chain: Parameters<typeof legFor>[0],
+  expiryIso: string,
+  strike: number,
+  optionType: 'CE' | 'PE',
+): number | null {
+  if (!chain) return null;
+  const served = chain.resolvedExpiry;
+  if (served != null && served !== expiryIso) return null;
+  return legFor(chain, strike, optionType)?.leg.ltp ?? null;
+}
+
+/**
  * Open positions, marked to the SAME live price the rest of the screen shows.
  *
  * `/sim/positions` remains the source of truth for the account; this only
@@ -61,6 +84,8 @@ export function useLiveMarks(positions: PositionDto[] | null, enabled = true): P
     }
     const unsubscribes = seriesKey.split(',').map((key) => {
       const [symbol, expiryIso] = key.split('|');
+      // A settled null clears this series, so a position falls back to the
+      // server's own mark rather than being held at a price from minutes ago.
       return subscribeChain(symbol, expiryIso, (chain) =>
         setChains((prev) => (prev[key] === chain ? prev : { ...prev, [key]: chain })),
       );
@@ -83,8 +108,12 @@ export function useLiveMarks(positions: PositionDto[] | null, enabled = true): P
     const marked = positions.map((p) => {
       const parsed = parseOptionSymbol(p.symbol);
       const ltp = parsed
-        ? (legFor(chains[chainKey(parsed.underlying, parsed.expiryIso)] ?? null, parsed.strike, parsed.optionType)?.leg
-            .ltp ?? null)
+        ? premiumFor(
+            chains[chainKey(parsed.underlying, parsed.expiryIso)] ?? null,
+            parsed.expiryIso,
+            parsed.strike,
+            parsed.optionType,
+          )
         : (spotLtp.get(p.symbol.toUpperCase()) ?? null);
       const next = remarkPosition(p, ltp);
       if (next !== p) changed = true;

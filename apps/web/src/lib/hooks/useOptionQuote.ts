@@ -70,11 +70,16 @@ export function useOptionQuote(
      */
     setQuote(null);
 
-    return subscribeChain(underlyingSymbol, expiryIso, (chain) => {
-      // The store pushes its current value on subscribe, which is null the
-      // first time this series is opened. That is "nothing yet", not
-      // "unavailable" — leave the status on 'loading' until a poll answers.
-      if (!chain) return;
+    return subscribeChain(underlyingSymbol, expiryIso, (chain, settled) => {
+      if (!chain) {
+        // Null before any poll has answered is "nothing yet"; null after one
+        // is the bridge saying there is no chain. Only the second is
+        // 'unavailable' — reporting the first as one would make a slow first
+        // read indistinguishable from a dead feed, and leaving the second on
+        // 'loading' is a spinner that never resolves.
+        if (settled) setStatus('unavailable');
+        return;
+      }
       const hit = legFor(chain, strike, optionType);
       if (!hit) {
         // Keep whatever we last had rather than blanking the price mid-session;
