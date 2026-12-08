@@ -356,6 +356,14 @@ export default defineConfig({
       //    proposal the journal cannot settle is reported INCONCLUSIVE rather
       //    than quietly validated.
       'src/paper-execution/learning-cycle.spec.ts',
+      //  · the learning cycle's audit trail — the two properties that make it
+      //    worth having. An audit write can NEVER break the cycle (it stamps
+      //    `lastLearnedDate` only on success, so an escaping error would re-run
+      //    the cycle every five minutes for the rest of the day), and a cycle
+      //    that reviewed profiles and proposed nothing must stay
+      //    distinguishable from a cycle that never ran — the exact ambiguity
+      //    that made "are the agents learning?" take an audit to answer.
+      'src/paper-execution/learning-event.spec.ts',
       // ---- Multi-market experiment (2026-09-07) ---------------------------
       //  · market isolation — "a BTC experiment must NEVER accidentally place
       //    an Indian-market order". That held only because ONE adapter

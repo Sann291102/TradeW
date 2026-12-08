@@ -302,7 +302,10 @@ describe('something actually runs the cycle', () => {
       isLeader: () => false,
     } as unknown as LeaderElectionService;
     const service = new ExecutionSchedulerService(
-      {} as never, {} as never, {} as never, leader, {} as never,
+      // The audit-event writer is the last argument. A no-op here: this suite
+      // asserts WHICH jobs get registered, and `isLeader` returns false, so
+      // `learnTick` returns before it would emit anything.
+      {} as never, {} as never, {} as never, leader, {} as never, {} as never,
     );
     Object.defineProperty(service, 'logger', {
       value: { log: () => {}, warn: () => {}, error: () => {} },
