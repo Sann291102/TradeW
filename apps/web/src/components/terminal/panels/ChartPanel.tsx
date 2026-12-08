@@ -437,6 +437,33 @@ export default function ChartPanel({
   /** Real traded premium from Dhan's chain, or null. Never theoretical. */
   const contractLtp = contract ? realOptionLtp : null;
 
+  /**
+   * Is the premium above still being confirmed by the chain?
+   *
+   * `useOptionQuote` deliberately KEEPS its last value when a row vanishes
+   * from the chain, so the price does not flicker to "—" every time the
+   * bridge sheds a call; it reports that by setting `status` to
+   * 'unavailable'. This panel read the value and ignored the status, so the
+   * caption went on asserting "live premium … (matches the Option Chain tab)"
+   * about a number nothing had confirmed for however long the chain had been
+   * down.
+   *
+   * That is not a cosmetic inaccuracy. On 2026-12-08 a trader watched this
+   * panel read ₹94.45, pressed BUY, and was told the contract had no live
+   * price — because it was the order path, not this one, that insisted on a
+   * fresh quote. The screen and the order disagreed, and the screen was the
+   * one being untruthful. Retaining the number is right; captioning it "live"
+   * is not.
+   */
+  const optionLtpStale = contractLtp != null && optionQuoteStatus !== 'live';
+  /** The premium clause of the caption, phrased for whichever it is. */
+  const premiumNote =
+    realOptionLtp == null
+      ? null
+      : optionLtpStale
+        ? `last received premium ${fmt(realOptionLtp)} — the option chain is not responding, so this is not a live quote`
+        : `live premium ${fmt(realOptionLtp)} (matches the Option Chain tab)`;
+
   // Whether this symbol has a live options market — determined dynamically
   // per-symbol from Dhan's own Option Chain API (no hardcoded stock/
   // commodity list, see useHasOptionChain), so a stock with real listed
@@ -473,7 +500,20 @@ export default function ChartPanel({
             <span className="text-[13px] font-bold normal-case text-text">
               {q.symbol} {contract.strike} {contract.optionType}
             </span>
-            <span className="font-mono text-[12px] tabular-nums text-text">{contractLtp != null ? fmt(contractLtp) : '—'}</span>
+            {/* Dimmed and marked when the chain has stopped confirming it.
+                This is the number a trader reads before pressing BUY, so it
+                is the one that has to stop claiming more than it knows. */}
+            <span
+              className={cn('font-mono text-[12px] tabular-nums', optionLtpStale ? 'text-faint' : 'text-text')}
+              title={
+                optionLtpStale
+                  ? 'Last received premium. The option chain is not responding, so this is not a live quote and an order may be rejected.'
+                  : undefined
+              }
+            >
+              {contractLtp != null ? fmt(contractLtp) : '—'}
+              {optionLtpStale ? ' · not live' : ''}
+            </span>
             <span className="text-[10.5px] text-faint">{contract.expiryLabel} expiry</span>
           </span>
         ) : undefined
@@ -685,9 +725,9 @@ export default function ChartPanel({
           <p className="pt-2 text-center text-[10px] text-faint">
             {contract
               ? hasRealContractCandles
-                ? `${q.symbol} ${contract.strike} ${contract.optionType} · ${tf} — real traded OHLC for this contract from Dhan${realOptionLtp ? `, live premium ${fmt(realOptionLtp)} (matches the Option Chain tab)` : ''}.`
-                : realOptionLtp
-                  ? `${q.symbol} ${contract.strike} ${contract.optionType} · ${fmt(realOptionLtp)} — live premium is real (matches the Option Chain tab); Dhan has no traded candle history for this contract, so no chart is drawn.`
+                ? `${q.symbol} ${contract.strike} ${contract.optionType} · ${tf} — real traded OHLC for this contract from Dhan${premiumNote ? `, ${premiumNote}` : ''}.`
+                : premiumNote
+                  ? `${q.symbol} ${contract.strike} ${contract.optionType} · ${premiumNote}; Dhan has no traded candle history for this contract, so no chart is drawn.`
                   : `${q.symbol} ${contract.strike} ${contract.optionType} — no live chain for this contract${optionQuoteStatus === 'loading' ? ' yet' : ''}. No premium and no chart: nothing here is estimated.`
               : realCandles
                 ? `${q.symbol} · ${tf} — real OHLC history from Dhan (charting by TradingView).`
