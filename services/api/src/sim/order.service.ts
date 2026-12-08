@@ -8,6 +8,7 @@ import { nextTradingDay } from '../discipline/market-calendar';
 import { MarketPriceService } from './market-price.service';
 import { istDayKey, todayIstSessionEnd } from './ist-time.util';
 import { ATTRIBUTION_INCLUDE, attributionOf } from './order-attribution';
+import { summarizeFills } from './round-trip';
 
 export interface PlaceOrderInput {
   symbol: string;
@@ -638,13 +639,34 @@ export class OrderService {
   async orderBook(userId: string, statusFilter?: OrderStatus[]) {
     const orders = await this.prisma.order.findMany({
       where: { userId, ...(statusFilter ? { status: { in: statusFilter } } : {}) },
-      include: { instrument: true, ...ATTRIBUTION_INCLUDE },
+      include: {
+        instrument: true,
+        // The order's own fills, which are what turn a bare price into a
+        // round trip: `Trade.realizedPnl` says whether this order opened a
+        // position or closed one, and carries the P&L if it closed. Indexed
+        // by `orderId`, and capped at 200 orders above. Summarised below and
+        // never returned raw — the order book is a list of orders.
+        trades: {
+          select: { side: true, quantity: true, fillPrice: true, realizedPnl: true, closedQuantity: true },
+          orderBy: { executedAt: 'asc' },
+        },
+        ...ATTRIBUTION_INCLUDE,
+      },
       orderBy: { placedAt: 'desc' },
       take: 200,
     });
-    return orders.map(({ executionIntent, exitOfIntent, ...order }) => ({
+    return orders.map(({ executionIntent, exitOfIntent, trades, ...order }) => ({
       ...order,
       ...attributionOf({ ...order, executionIntent, exitOfIntent }),
+      ...summarizeFills(
+        trades.map((t) => ({
+          side: t.side,
+          quantity: t.quantity,
+          fillPrice: Number(t.fillPrice),
+          realizedPnl: t.realizedPnl == null ? null : Number(t.realizedPnl),
+          closedQuantity: t.closedQuantity,
+        })),
+      ),
     }));
   }
 

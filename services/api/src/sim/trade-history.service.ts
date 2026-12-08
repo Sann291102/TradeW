@@ -2,6 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { OrderSide, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ATTRIBUTION_INCLUDE, attributionOf, type OrderRole, type OrderSource } from './order-attribution';
+import { deriveEntryPrice, round2 } from './round-trip';
+
+/** Re-exported from `round-trip.ts`, where the order book reads it too. */
+export { deriveEntryPrice };
 
 const MAX_PAGE_SIZE = 200;
 const DEFAULT_PAGE_SIZE = 50;
@@ -68,28 +72,6 @@ function pickAttribution(t: ClosingTrade) {
   return { source: a.source, agent: a.agent, role: a.role, exitReason: a.exitReason };
 }
 
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
-/**
- * Algebraically recovers a closing trade's entry price — no FIFO lot
- * simulation needed. Inverts `applyFill`'s own formula (order.service.ts):
- *
- *   realizedPnlDelta = closingQty * (fillPrice - entryPrice) * sign(existingQty)
- *
- * A closing trade's side is always opposite the position it closed: a SELL
- * closes a long (sign +1) => entryPrice = fillPrice - pnl/qty; a BUY closes a
- * short (sign -1) => entryPrice = fillPrice + pnl/qty. `qty` here must be the
- * CLOSING quantity (`Trade.closedQuantity`), not the full fill quantity — see
- * that column's schema comment for why they can differ on a flip fill.
- *
- * Exported for trade-history.spec.ts only — pure, no database.
- */
-export function deriveEntryPrice(side: OrderSide, fillPrice: number, closedQuantity: number, realizedPnl: number): number {
-  const signed = realizedPnl / closedQuantity;
-  return side === 'SELL' ? fillPrice - signed : fillPrice + signed;
-}
 
 /**
  * Trade History as paired entry/exit round-trips. `Trade.realizedPnl` is

@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { Badge, EmptyState, Skeleton, buttonClasses, cn } from '@tradew/ui';
-import { fmt, inr } from '@/lib/format';
+import { NO_VALUE, fmt, inr, sign } from '@/lib/format';
 import { OrderSourceBadge } from '../OrderSourceBadge';
 import { PRODUCT_TYPE_LABELS, type OrderDto, type OrderStatus, cancelOrder, modifyOrder } from '@/lib/oms';
 import { useInvalidateTradingData, useOrders, useSignedIn } from '@/lib/query/usePortfolio';
@@ -117,7 +117,7 @@ export function OrdersSection() {
         </div>
       ) : orders && orders.length > 0 ? (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[1000px] text-left text-xs">
+          <table className="w-full min-w-[1320px] text-left text-xs">
             <thead>
               <tr className="text-[10px] uppercase tracking-wide text-faint">
                 <th className="py-2 pr-3">Symbol</th>
@@ -126,7 +126,18 @@ export function OrdersSection() {
                 <th className="py-2 pr-3">Product</th>
                 <th className="py-2 pr-3 text-right">Qty</th>
                 <th className="py-2 pr-3 text-right">Filled</th>
-                <th className="py-2 pr-3 text-right">Price</th>
+                <th className="py-2 pr-3 text-right" title="The price the position was entered at. On an exit this is the entry being closed against, not this order's own fill.">
+                  Entry
+                </th>
+                <th className="py-2 pr-3 text-right" title="The price this order exited at. Blank on an entry — it has not exited yet.">
+                  Exit
+                </th>
+                <th className="py-2 pr-3 text-right" title="Entry price × quantity: the capital put in on a long, the credit received on a short, the cost basis released on an exit.">
+                  Invested
+                </th>
+                <th className="py-2 pr-3 text-right" title="Realised profit or loss on the quantity this order closed, before charges.">
+                  P&amp;L
+                </th>
                 <th className="py-2 pr-3 text-right" title="Simulated charges on this order">Charges</th>
                 <th className="py-2 pr-3">Status</th>
                 <th className="py-2 pr-3">Time</th>
@@ -157,9 +168,7 @@ export function OrdersSection() {
                   <td className="py-2.5 pr-3">{PRODUCT_TYPE_LABELS[o.productType]}</td>
                   <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{o.quantity}</td>
                   <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{o.filledQuantity}</td>
-                  <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
-                    {o.avgFillPrice ? fmt(Number(o.avgFillPrice)) : o.price ? fmt(Number(o.price)) : 'Market'}
-                  </td>
+                  <RoundTripCells order={o} />
                   <td className="py-2.5 pr-3 text-right font-mono tabular-nums text-muted">
                     {o.status === 'FILLED' ? inr(Number(o.charges), 2) : '—'}
                   </td>
@@ -208,6 +217,83 @@ export function OrdersSection() {
         />
       )}
     </div>
+  );
+}
+
+/**
+ * The four columns that turn a price into a trade someone can read:
+ * where it went in, where it came out, what it tied up and what it made.
+ *
+ * Each cell is empty ("—") rather than zero wherever the order's fills do
+ * not support a number, because an order that has not exited and an order
+ * that exited at nothing are different facts. The server decides which
+ * (sim/round-trip.ts); nothing is inferred from the side here, since a SELL
+ * opens a short as readily as it closes a long.
+ *
+ * An order still resting in the book shows the price it is waiting at, in
+ * muted type, under Entry — that is the entry it would take, and it is the
+ * only number this row honestly has.
+ */
+function RoundTripCells({ order: o }: { order: OrderDto }) {
+  const pending = o.entryPrice == null && !!o.price;
+  const isShort = o.direction === 'SHORT';
+  const closed = o.realizedPnl != null;
+
+  return (
+    <>
+      <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
+        {o.entryPrice != null ? (
+          fmt(o.entryPrice)
+        ) : pending ? (
+          <span className="text-faint" title="Resting order — the price it would fill at">
+            {fmt(Number(o.price))}
+          </span>
+        ) : (
+          <span className="text-faint">{NO_VALUE}</span>
+        )}
+      </td>
+
+      <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
+        {o.exitPrice != null ? fmt(o.exitPrice) : <span className="text-faint">{NO_VALUE}</span>}
+      </td>
+
+      <td
+        className="py-2.5 pr-3 text-right font-mono tabular-nums text-muted"
+        title={
+          o.investedValue == null
+            ? undefined
+            : closed
+              ? 'Cost basis of the quantity this order closed'
+              : isShort
+                ? 'Credit received on opening this short'
+                : 'Capital deployed at entry'
+        }
+      >
+        {o.investedValue != null ? inr(o.investedValue, 2) : <span className="text-faint">{NO_VALUE}</span>}
+      </td>
+
+      <td
+        className={cn(
+          'py-2.5 pr-3 text-right font-mono tabular-nums font-semibold',
+          o.realizedPnl == null ? 'text-faint' : o.realizedPnl >= 0 ? 'text-up' : 'text-down',
+        )}
+      >
+        {o.realizedPnl != null ? (
+          <>
+            {sign(o.realizedPnl)}
+            {inr(Math.abs(o.realizedPnl), 2)}
+            {!!o.investedValue && (
+              <span className="ml-1 text-[10px] font-normal opacity-80">
+                ({sign(o.realizedPnl)}
+                {Math.abs((o.realizedPnl / o.investedValue) * 100).toFixed(2)}%)
+              </span>
+            )}
+          </>
+        ) : (
+          NO_VALUE
+        )}
+      </td>
+    </>
   );
 }
 
