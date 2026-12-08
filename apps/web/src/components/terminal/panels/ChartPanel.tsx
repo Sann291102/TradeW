@@ -637,8 +637,12 @@ export default function ChartPanel({
               <span className="text-sm font-bold text-text">
                 {q.symbol}
                 {contract && ` ${contract.strike} ${contract.optionType}`} · {tf}
-                <span className="ml-2 font-mono text-[13px] tabular-nums">
+                {/* Same marking as the panel title: this header sits directly
+                    above the SELL/BUY buttons below, so it is if anything the
+                    more important of the two places not to overstate. */}
+                <span className={cn('ml-2 font-mono text-[13px] tabular-nums', optionLtpStale && 'text-faint')}>
                   {contract ? (contractLtp != null ? fmt(contractLtp) : '—') : q.ltp != null ? fmt(q.ltp) : '—'}
+                  {optionLtpStale ? ' · not live' : ''}
                 </span>
               </span>
               <div className="flex items-center gap-1.5">

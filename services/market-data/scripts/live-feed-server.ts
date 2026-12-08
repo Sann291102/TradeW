@@ -2233,7 +2233,10 @@ async function main(): Promise<void> {
           // a healthy one on the wire is how this class of bug hides, and the
           // refusals are what explain a rejected order after the fact — there
           // was no log at all for the 2026-12-08 failure.
-          console.warn(`${describeDegradedChain(symbol, requestedExpiry, decision)} fault=${describeFault(err).fault}`);
+          // `iso`, not the raw query parameter: the canonical form is what the
+          // cache key and every other log line use, and an unvalidated request
+          // string does not belong in the log verbatim.
+          console.warn(`${describeDegradedChain(symbol, iso ?? 'malformed', decision)} fault=${describeFault(err).fault}`);
 
           if (decision.serve && retained && iso !== null) {
             res.end(
