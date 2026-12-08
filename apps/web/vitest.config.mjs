@@ -179,6 +179,12 @@ export default defineConfig({
       // wrong password, a mistyped API URL and a dead upstream — is how that
       // screen reported every one of those.
       'src/lib/auth-mode.test.ts',
+      // The live position mark. Pure arithmetic, and every way it can be wrong
+      // is a plausible-looking number on a trading screen: a short read the
+      // wrong way round, a dailyPnl recomputed instead of shifted, or a row
+      // marked to the 0 the feed emits for an unpriced leg — which renders a
+      // live position as a total loss.
+      'src/lib/live/*.test.ts',
       // Wake-word matching and speech text preparation: pure, no DOM. The
       // matcher's false-positive behaviour is the thing worth asserting — a
       // wake word that fires on ordinary speech is worse than none.

@@ -9,7 +9,8 @@ import { fmt, pct } from '@/lib/format';
 import { blackScholesGreeks, type Greeks } from '@/lib/black-scholes';
 import { useTradeBasketStore, useHydrateTradeBasket, contractKeyOf, type ContractKey } from '@/lib/store/tradeBasketStore';
 import { EXPIRIES, ATM_STRIKE, strikeStepFor, formatExpiryLabel, resolveExpiry } from '@/lib/mock/optionChain';
-import { fetchDhanExpiryList, fetchDhanOptionChain, type DhanOptionChain, type DhanOptionStrike } from '@/lib/dhanLiveFeed';
+import { fetchDhanExpiryList, type DhanOptionChain, type DhanOptionStrike } from '@/lib/dhanLiveFeed';
+import { subscribeChain } from '@/lib/live/optionChainStore';
 import { TradeIcon, SparkleIcon, BookmarkIcon, LayersIcon } from '@/components/shell/icons';
 import { QuickActionsDock, type QuickAction } from './QuickActionsDock';
 import { ContractAnalysisDrawer, type ContractAnalysisData } from './ContractAnalysisDrawer';
@@ -18,13 +19,6 @@ import { ContractAnalysisDrawer, type ContractAnalysisData } from './ContractAna
  *  For real Dhan data every strike the API returns is shown — traders need
  *  to scroll to far OTM strikes for hedges and spreads. */
 const SIM_STRIKE_COUNT = 41; // ATM +/- 20
-/** Dhan's option-chain REST endpoint is rate-limited to roughly one call every
- *  3s, which is the hard floor for OI/IV/Greeks refresh. Poll at that floor
- *  rather than the old 15s — the bridge's short response cache collapses
- *  duplicate requests from multiple tabs/components onto one upstream call, so
- *  polling faster here costs nothing upstream. (Per-strike LTP additionally
- *  arrives in real time over the websocket feed, which is not rate-limited.) */
-const CHAIN_REFRESH_MS = 3_000;
 const MAX_EXPIRY_TABS = 8;
 
 interface Row {
@@ -200,37 +194,27 @@ export function OptionChainTab({ underlyingSymbol = 'NIFTY', spotPrice, initialE
   const resolvedExpiry = (expiry.iso ? resolveExpiry(expiry.iso) : resolveExpiry(expiry.label)) ?? { label: expiry.label, days: EXPIRIES[0].days };
   const yearsToExpiry = resolvedExpiry.days / 365;
 
-  // Real chain data for the selected underlying + expiry, refreshed on an
-  // interval — the bridge itself caches/throttles the underlying Dhan calls,
-  // so polling here never risks the rate limit regardless of how often this
-  // fires or how many tabs are open.
+  /**
+   * Real chain data for the selected underlying + expiry.
+   *
+   * Read through the shared store rather than a private interval. This table,
+   * the contract chart's premium and an open position's mark in the blotter
+   * all want this exact series at the same moment; on three separate timers
+   * they showed three prices for one strike, each a second or two apart. One
+   * subscription means one fetch and one number. See lib/live/optionChainStore.
+   */
   useEffect(() => {
     if (!expiry.iso) {
       setChain(null);
       return;
     }
-    let cancelled = false;
-    const iso = expiry.iso;
-    const load = () =>
-      fetchDhanOptionChain(underlyingSymbol, iso)
-        .then((data) => {
-          if (!cancelled) setChain(data);
-        })
-        // The bridge being briefly unreachable is not fatal: the table falls
-        // back to its computed rows and the next tick tries again. Previously
-        // this had no catch at all, so a failure was an unhandled rejection.
-        .catch(() => undefined);
-    load();
-    // Skipped while the tab is hidden — a backgrounded terminal was refreshing
-    // the whole chain on this cadence for a screen nobody could see.
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      void load();
-    }, CHAIN_REFRESH_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
+    return subscribeChain(underlyingSymbol, expiry.iso, (data, settled) => {
+      // A settled null is the bridge saying it has no chain for this series.
+      // Clearing drops the table to its clearly-labelled non-live rows, which
+      // is what it did before — holding the last good chain instead would
+      // leave the previous expiry's prices sitting under the new expiry's tab.
+      if (data || settled) setChain(data);
+    });
   }, [underlyingSymbol, expiry.iso]);
 
   const live = chain != null && chain.strikes.length > 0;

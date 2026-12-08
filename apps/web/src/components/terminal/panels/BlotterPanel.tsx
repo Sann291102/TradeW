@@ -18,6 +18,7 @@ import {
   useSignedIn,
   useTrades,
 } from '@/lib/query/usePortfolio';
+import { useLiveMarks } from '@/lib/live/useLiveMarks';
 import { OrderSourceBadge } from '@/components/portfolio/OrderSourceBadge';
 import type { DockPanelContentProps } from './types';
 
@@ -30,9 +31,16 @@ import type { DockPanelContentProps } from './types';
  * the Portfolio page had, and the reason a filled order appeared nowhere in
  * the UI. Both are now wired to the same endpoints.
  *
- * Polls while mounted: position marks come from the live bridge price
- * server-side, and a resting order can be filled by the matching engine at any
- * time, so a one-shot read would be stale within seconds.
+ * Polls while mounted: a resting order can be filled by the matching engine at
+ * any time, so a one-shot read would be stale within seconds.
+ *
+ * Position MARKS do not wait for that poll. `/sim/positions` prices each row
+ * server-side at the instant it is served, so between ticks the row drifted up
+ * to five seconds behind the contract chart docked beside it — two different
+ * premiums for one NIFTY strike on one screen, with the P&L the trader was
+ * acting on being the older of the two. `useLiveMarks` re-prices the rows from
+ * the same live feed the chart reads, so the two cannot disagree; quantity,
+ * average price and realized P&L still come only from the server.
  *
  * That poll is now the shared cache's (lib/query/usePortfolio), which matters
  * for this panel specifically: it is docked in the terminal alongside the
@@ -64,7 +72,10 @@ export function BlotterPanel({ className, actions, collapsed }: DockPanelContent
   const tradesQuery = useTrades(live);
   const reloadAll = useInvalidateTradingData();
 
-  const positions = positionsQuery.data ?? null;
+  // The server poll is the account; the live feed is the price. Marking here
+  // is what stops this row disagreeing with the contract chart beside it —
+  // see lib/live/useLiveMarks.
+  const positions = useLiveMarks(positionsQuery.data ?? null, live);
   const orders = ordersQuery.data ?? null;
   const trades = tradesQuery.data ?? null;
 
