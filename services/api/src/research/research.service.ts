@@ -8,6 +8,7 @@ import {
   reconcileBalanceSheet,
   resolveFinancialDataProvider,
   resolveOwnershipProvider,
+  type CompanyProfile,
   type CompanyStatistics,
   type FinancialDataProvider,
   type OwnershipDataProvider,
@@ -106,6 +107,12 @@ export class ResearchService {
    *  figures, so persisting them would create a durable stale price — the one
    *  thing this surface must never show. */
   private readonly statsMemo = new Map<string, { at: number; value: CompanyStatistics }>();
+  /** In-flight profile reads, so two sections of one page share one call.
+   *  Not a cache: an entry lives only until its promise settles. */
+  private readonly profileReads = new Map<
+    string,
+    Promise<{ ok: true; value: CompanyProfile } | { ok: false; reason: string }>
+  >();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -143,7 +150,26 @@ export class ResearchService {
 
   // ───────────────────────────────── overview ────────────────────────────────
 
+  /**
+   * The company profile, with concurrent readers of one symbol sharing a call.
+   *
+   * `snapshot()` awaits this AND `ownershipSection()` in the same `Promise.all`,
+   * and the ownership route needs the profile to know which exchange it is
+   * attributing a register to. Without single-flighting, one cold-cache page
+   * view spends two vendor profile calls — and Twelve Data's free tier allows
+   * eight requests a minute, so doubling the commonest call on the page is not
+   * a rounding error. Keyed by symbol and cleared when it settles, so nothing
+   * here is a second cache with its own staleness.
+   */
   private async profileSection(symbol: string) {
+    const inFlight = this.profileReads.get(symbol);
+    if (inFlight) return inFlight;
+    const read = this.readProfile(symbol).finally(() => this.profileReads.delete(symbol));
+    this.profileReads.set(symbol, read);
+    return read;
+  }
+
+  private async readProfile(symbol: string) {
     const cached = await this.cache.readProfile(symbol, PROFILE_MAX_AGE_MS);
     if (cached) return { ok: true as const, value: cached };
     try {
