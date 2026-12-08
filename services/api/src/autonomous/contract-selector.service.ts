@@ -34,7 +34,7 @@
 
 import { Injectable, Logger } from '@nestjs/common';
 import {
-  selectStrike,
+  selectStrikeDetailed,
   translateToPremium,
   type LevelPlan,
   type OptionQuote,
@@ -81,6 +81,16 @@ export interface TradableContract {
   };
   /** Present only when a premium translation happened. */
   premium: PremiumPlan | null;
+  /**
+   * The chosen leg's bid/ask spread as a percentage of mid, at selection time.
+   *
+   * Null means the chain published no two-sided quote, NOT a spread of zero —
+   * the journal must be able to say "the spread was unknown" rather than imply
+   * a perfect book. Recorded even though the spread gate already passed,
+   * because the gate only proves it was under the ceiling; the number is what
+   * makes the ceiling reviewable against real accepted trades later.
+   */
+  quotedSpreadPctOfMid: number | null;
   rationale: string[];
 }
 
@@ -141,6 +151,10 @@ export class ContractSelectorService {
           rr: plan.plannedRR,
         },
         premium: null,
+        // No option chain is read on this path, so there is no leg quote to
+        // measure. Null is "not applicable" here, same as "not published"
+        // above — in both cases the journal must not imply a measured book.
+        quotedSpreadPctOfMid: null,
         rationale: [
           `${spec.symbol} is traded directly (${spec.executionStyle}), so the structural plan is the ` +
             `tradable plan — entry ${plan.entry}, stop ${plan.stop}, target ${plan.target} at ` +
@@ -170,16 +184,25 @@ export class ContractSelectorService {
       };
     }
 
-    const quote = selectStrike({ spot: chain.spot, direction: plan.direction, quotes: chain.quotes });
-    if (!quote) {
+    // `selectStrikeDetailed` rather than `selectStrike`: the plain version
+    // collapses "nothing liquid near the money", "quoted too wide to enter"
+    // and "not quoted on both sides" into one `null`, and those need different
+    // responses — the first is a market to skip, the second is a contract to
+    // refuse, the third is a vendor gap. Its `detail` already carries the
+    // arithmetic, so it is passed through verbatim rather than re-summarised.
+    const selection = selectStrikeDetailed({
+      spot: chain.spot,
+      direction: plan.direction,
+      quotes: chain.quotes,
+    });
+    if (!selection.ok) {
       return {
         ok: false,
-        reason: 'no-tradable-strike',
-        detail:
-          `No near-the-money ${plan.direction === 'long' ? 'CE' : 'PE'} strike for ${spec.symbol} ` +
-          `${expiry.iso} has a traded premium, a usable delta and enough open interest.`,
+        reason: selection.reason,
+        detail: `${spec.symbol} ${expiry.iso}: ${selection.detail}`,
       };
     }
+    const quote = selection.quote;
 
     // The 1:3 floor, applied in the space the account actually pays in.
     const translated = translateToPremium({
@@ -218,6 +241,8 @@ export class ContractSelectorService {
           rr: p.premiumRR,
         },
         premium: p,
+        quotedSpreadPctOfMid:
+          selection.spreadPctOfMid === null ? null : Math.round(selection.spreadPctOfMid * 100) / 100,
         rationale: p.rationale,
       },
     };

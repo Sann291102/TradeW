@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   DECAY_DAYS,
+  MAX_STRIKE_SPREAD_PCT,
   MIN_STRIKE_OI,
   PREMIUM_RR_FLOOR,
   optionSideFor,
   projectPremium,
   selectStrike,
+  selectStrikeDetailed,
+  spreadPctOfMid,
   translateToPremium,
   type OptionQuote,
 } from './option-premium';
@@ -91,14 +94,25 @@ describe('premium projection', () => {
   });
 });
 
+/**
+ * The same 2026-09-10 bridge read, as a chain. Module scope because both the
+ * strike-selection and spread-gate suites assert against it, and the two must
+ * be reading the same fixture for the "these are different causes" test to
+ * mean anything.
+ *
+ * Note `bid`/`ask` inherit `atmCall`'s zeros: that is what the bridge actually
+ * served, and it is why the spread gate abstains rather than refuses by
+ * default.
+ */
+const chain = (): OptionQuote[] => [
+  atmCall({ strike: 23300, ltp: 258.1, delta: 0.6632, oi: 568_230 }),
+  atmCall({ strike: 23400, ltp: 187.65, delta: 0.5729, oi: 1_826_955 }),
+  atmCall({ strike: 23450, ltp: 154.55, delta: 0.5216, oi: 2_364_570 }),
+  atmCall({ strike: 23500, ltp: 127.05, delta: 0.4663, oi: 8_068_840 }),
+  atmCall({ strike: 23450, optionType: 'PE', ltp: 150, delta: -0.48, oi: 900_000 }),
+];
+
 describe('strike selection', () => {
-  const chain = (): OptionQuote[] => [
-    atmCall({ strike: 23300, ltp: 258.1, delta: 0.6632, oi: 568_230 }),
-    atmCall({ strike: 23400, ltp: 187.65, delta: 0.5729, oi: 1_826_955 }),
-    atmCall({ strike: 23450, ltp: 154.55, delta: 0.5216, oi: 2_364_570 }),
-    atmCall({ strike: 23500, ltp: 127.05, delta: 0.4663, oi: 8_068_840 }),
-    atmCall({ strike: 23450, optionType: 'PE', ltp: 150, delta: -0.48, oi: 900_000 }),
-  ];
 
   it('picks the nearest-the-money strike of the right side', () => {
     const picked = selectStrike({ spot: SPOT, direction: 'long', quotes: chain() });
@@ -129,6 +143,101 @@ describe('strike selection', () => {
     // A far OTM strike is mostly a volatility bet in a directional costume.
     const far = [atmCall({ strike: 26000, ltp: 2, delta: 0.02, oi: 5_000_000 })];
     expect(selectStrike({ spot: SPOT, direction: 'long', quotes: far })).toBeNull();
+  });
+});
+
+describe('the spread gate', () => {
+  /** Deep OI and a book nobody can trade — the exact combination OI alone misses. */
+  const wideButLiquid = () => [atmCall({ bid: 120, ask: 140, oi: 5_000_000 })];
+
+  it('computes the spread against the mid, and calls an absent quote unknown', () => {
+    expect(spreadPctOfMid({ bid: 120, ask: 140 })).toBeCloseTo(15.38, 2);
+    // Null, never 0 — a missing touch is the absence of a price.
+    expect(spreadPctOfMid({ bid: 0, ask: 0 })).toBeNull();
+    expect(spreadPctOfMid({ bid: 140, ask: 0 })).toBeNull();
+    // A crossed book is not a narrow spread, it is a broken quote.
+    expect(spreadPctOfMid({ bid: 140, ask: 120 })).toBeNull();
+  });
+
+  it('refuses a strike with deep OI that is quoted too wide to enter', () => {
+    const result = selectStrikeDetailed({ spot: SPOT, direction: 'long', quotes: wideButLiquid() });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('unreachable');
+    expect(result.reason).toBe('strike-spread-too-wide');
+    // The refusal has to carry its own arithmetic: this detail is what the
+    // admin Execution page renders, and a bare code was not enough to
+    // diagnose the 2026-12 outage.
+    expect(result.detail).toContain('5_000_000'.replace(/_/g, ''));
+    expect(result.detail).toContain('120');
+    expect(result.detail).toContain('140');
+    expect(result.detail).toContain(`${MAX_STRIKE_SPREAD_PCT}%`);
+  });
+
+  it('separates "quoted too wide" from "nothing liquid near the money"', () => {
+    const illiquid = chain().map((q) => ({ ...q, oi: MIN_STRIKE_OI - 1 }));
+    const a = selectStrikeDetailed({ spot: SPOT, direction: 'long', quotes: illiquid });
+    const b = selectStrikeDetailed({ spot: SPOT, direction: 'long', quotes: wideButLiquid() });
+    expect(a.ok).toBe(false);
+    expect(b.ok).toBe(false);
+    // Two different causes must not group together — that was the whole defect.
+    expect(a.ok === false && a.reason).toBe('no-tradable-strike');
+    expect(b.ok === false && b.reason).toBe('strike-spread-too-wide');
+  });
+
+  it('accepts a tight book and reports the measured spread', () => {
+    const tight = [atmCall({ bid: 154.3, ask: 154.8, oi: 5_000_000 })];
+    const result = selectStrikeDetailed({ spot: SPOT, direction: 'long', quotes: tight });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('unreachable');
+    expect(result.spreadPctOfMid).toBeCloseTo(0.32, 2);
+  });
+
+  it('abstains rather than refusing when the chain publishes no two-sided quote', () => {
+    // The live bridge sends bid/ask as 0 when Dhan sends no touch, so this is
+    // a real feed state. Abstaining keeps a vendor omission from halting the
+    // brain; the null is what tells the journal the spread was never measured.
+    const result = selectStrikeDetailed({ spot: SPOT, direction: 'long', quotes: chain() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('unreachable');
+    expect(result.spreadPctOfMid).toBeNull();
+  });
+
+  it('refuses an unquoted strike when requireTwoSidedQuote is on', () => {
+    const result = selectStrikeDetailed({
+      spot: SPOT,
+      direction: 'long',
+      quotes: chain(),
+      requireTwoSidedQuote: true,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('unreachable');
+    expect(result.reason).toBe('strike-no-two-sided-quote');
+  });
+
+  it('applies the ceiling to the nearest strike, never walking out to a tighter one', () => {
+    // 23450 is nearest and quoted wide; 23500 is further out and quoted tight.
+    // Filtering on spread would silently swap the thesis for a different
+    // strike, so the gate refuses instead.
+    const mixed = [
+      atmCall({ strike: 23450, bid: 120, ask: 140, oi: 5_000_000 }),
+      atmCall({ strike: 23500, ltp: 130, delta: 0.47, bid: 129.9, ask: 130.1, oi: 5_000_000 }),
+    ];
+    const result = selectStrikeDetailed({ spot: SPOT, direction: 'long', quotes: mixed });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('unreachable');
+    expect(result.reason).toBe('strike-spread-too-wide');
+    expect(result.detail).toContain('23450');
+  });
+
+  it('honours a caller-supplied ceiling', () => {
+    const tight = [atmCall({ bid: 154.3, ask: 154.8, oi: 5_000_000 })];
+    const result = selectStrikeDetailed({
+      spot: SPOT,
+      direction: 'long',
+      quotes: tight,
+      maxSpreadPct: 0.1,
+    });
+    expect(result.ok).toBe(false);
   });
 });
 
