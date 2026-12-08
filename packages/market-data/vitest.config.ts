@@ -53,6 +53,13 @@ export default defineConfig({
       // requests may result in the user being blocked. Clock-injected, so the
       // backoff and its cap are asserted without waiting.
       'src/providers/dhan/rate-limit-breaker.spec.ts',
+      // The shareholding register's parser. The panel it fills showed a
+      // hardcoded "Promoters 50.13%" for every company in the market, so the
+      // failure being guarded against is not a crash but a plausible number
+      // with nothing behind it. Most of the suite asserts a REFUSAL. Offline:
+      // the bridge is a stubbed fetch, and the fixture is Dhan's own
+      // documented sample — which sums to 91.30, not 100.
+      'src/providers/fundamentals/dhan.ownership.spec.ts',
     ],
     environment: 'node',
     testTimeout: 5_000,

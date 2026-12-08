@@ -266,6 +266,13 @@ export default defineConfig({
       // The regression gate: the specific fabricated values the old page
       // rendered must never reappear in the research render path.
       'src/research/no-fabricated-values.spec.ts',
+      // Which vendor answers the shareholding section. Two sources now feed
+      // one research page, and `Provenance.source` is a per-value field, so
+      // the source must be chosen by whether it covers the listing and never
+      // by the other vendor failing. The load-bearing assertions count the
+      // calls that must NOT happen — including the bare-ticker read that would
+      // put an NSE company's register under a NYSE symbol.
+      'src/research/ownership-routing.spec.ts',
       // Telemetry attribution: an operator principal must never be written
       // into a column that foreign-keys to `User`. A `createMany` batch throws
       // as a whole, so this one mistake discarded unrelated rows too.

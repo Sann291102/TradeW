@@ -18,6 +18,19 @@ export * from './fundamentals.contract';
 export * from './ratios';
 export * from './reconciliation';
 export { TwelveDataFundamentalsProvider, clearFundamentalsMemo } from './twelvedata.fundamentals';
+/**
+ * The ownership port is exported separately from the fundamentals provider and
+ * is NOT reachable through `resolveFinancialDataProvider`. See
+ * `dhan.ownership.ts`: it covers one section, is chosen by whether it covers
+ * the listing rather than by the other vendor failing, and keeps its own
+ * provenance — which is what makes two sources on one page honest instead of
+ * a silent downgrade.
+ */
+export {
+  DhanOwnershipProvider,
+  resolveOwnershipProvider,
+  type OwnershipDataProvider,
+} from './dhan.ownership';
 
 import { FundamentalsUnavailableError, type FinancialDataProvider } from './fundamentals.contract';
 import { TwelveDataFundamentalsProvider } from './twelvedata.fundamentals';
