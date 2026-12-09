@@ -491,7 +491,26 @@ export class MarketPriceService {
     if (!instrument.underlying || !instrument.expiryDate || instrument.strikePrice == null || !instrument.optionType) {
       throw new NotFoundException(`Option contract "${instrument.symbol}" is missing its contract details`);
     }
-    const expiryIso = instrument.expiryDate.toISOString().slice(0, 10);
+    /**
+     * This contract's expiry, read from its canonical symbol first.
+     *
+     * `UNDERLYING:YYYYMMDD:STRIKE:CE|PE` states the expiry unambiguously, as a
+     * calendar date. The stored `expiryDate` is a TIMESTAMP, and which instant
+     * it holds depends on which writer set it: the scrip-master importer
+     * builds it with `new Date(v)` over a provider string, and V8 reads a
+     * non-ISO string as LOCAL time — so on an IST host its midnight is 18:30Z
+     * the day before and `toISOString()` reads a day early. `SquareOffService`
+     * takes this same precedence for the same reason, because reading it
+     * wrongly by a day would settle a contract that is still trading.
+     *
+     * Load-bearing here, not merely tidier. The bridge's auto-roll used to
+     * absorb a day-early request silently — it would resolve the real series
+     * and serve it — so the series check below would turn that quiet
+     * correction into a permanent refusal of a perfectly live contract. One
+     * value feeds both the request and the comparison, so the two cannot
+     * disagree.
+     */
+    const expiryIso = parseOptionSymbol(instrument.symbol)?.expiryIso ?? instrument.expiryDate.toISOString().slice(0, 10);
     const strike = Number(instrument.strikePrice);
     const type = instrument.optionType === 'CE' ? 'CE' : 'PE';
     const query = `symbol=${encodeURIComponent(instrument.underlying)}&expiry=${expiryIso}`;

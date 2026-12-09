@@ -172,18 +172,59 @@ describe('MarketPriceService — a premium may only come from the contract’s o
     await expect(svc.getPrice(OPTION as never)).resolves.toMatchObject({ ltp: 94.45 });
   });
 
-  it('compares against the contract’s own expiry, not the request echoed back', async () => {
-    // A bridge that echoes `requestedExpiry` correctly while resolving
-    // something else is the realistic shape of this response, and comparing
-    // the two echoed fields to each other would find them equal and price the
-    // wrong premium.
+  it('compares against the contract’s own expiry, not the bridge’s two echoed fields', async () => {
+    // Both provenance fields agree with each other here and neither is this
+    // contract's expiry. An implementation that checked the bridge's account
+    // of itself — `requestedExpiry` against `resolvedExpiry`, or `autoRolled`
+    // — finds nothing wrong and prices ₹181.20 onto an 08 DEC contract.
     const svc = service({
       spot: 26100,
       strikes: ROLLED_STRIKES,
-      requestedExpiry: '2026-12-08',
+      requestedExpiry: '2026-12-15',
       resolvedExpiry: '2026-12-15',
-      autoRolled: true,
+      autoRolled: false,
     });
     await expect(svc.getPrice(OPTION as never)).rejects.toThrow(/NIFTY 08 DEC 26050 CALL/);
+  });
+
+  it('reads the expiry from the canonical symbol, so an IST-midnight row still fills', async () => {
+    // THE regression this check could have caused. `Instrument.expiryDate` is
+    // a timestamp whose instant depends on which writer set it: the
+    // scrip-master importer parses provider strings with `new Date(v)`, and a
+    // non-ISO string is read as LOCAL time, so on an IST host midnight is
+    // 18:30Z the day before and `toISOString()` reads 2026-12-07.
+    //
+    // The bridge used to absorb that silently — it would resolve the real
+    // series and serve it — so the day-early request was invisible. Comparing
+    // the resolved expiry against the ROW would have turned every order on
+    // this live contract into "the feed has rolled", permanently. The symbol
+    // is the authority, which is also the precedence `SquareOffService` takes.
+    const istRow = { ...OPTION, expiryDate: new Date('2026-12-08T00:00:00+05:30') };
+    expect(istRow.expiryDate.toISOString().slice(0, 10)).toBe('2026-12-07');
+
+    const svc = service({ spot: 26100, strikes: STRIKES, requestedExpiry: '2026-12-08', resolvedExpiry: '2026-12-08' });
+    await expect(svc.getPrice(istRow as never)).resolves.toMatchObject({ ltp: 94.45 });
+  });
+
+  it('asks the bridge for the series it will then check, never for a different one', async () => {
+    // One value feeds the query and the comparison. Were the query built from
+    // the row while the check read the symbol, this request would go out as
+    // 2026-12-07 — and a bridge honouring it would answer about a contract
+    // nobody holds.
+    const fetchSpy = vi.fn(async (url: unknown) => {
+      const path = new URL(String(url)).pathname;
+      const bodies: Record<string, unknown> = {
+        '/optionchain': { spot: 26100, strikes: STRIKES, resolvedExpiry: '2026-12-08' },
+        '/quotes': QUOTES,
+      };
+      if (!(path in bodies)) throw new Error(`unstubbed bridge path ${path}`);
+      return { ok: true, json: async () => bodies[path] } as never;
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    const svc = new MarketPriceService({} as never);
+    await svc.getPrice({ ...OPTION, expiryDate: new Date('2026-12-08T00:00:00+05:30') } as never);
+
+    const asked = fetchSpy.mock.calls.map((c) => String(c[0])).find((u) => u.includes('/optionchain'));
+    expect(asked).toContain('expiry=2026-12-08');
   });
 });
