@@ -170,3 +170,74 @@ export function markToMarketChangeToday(unrealizedPnl: number, openUnrealized: n
 export function accountDailyPnl(todaysRealizedPnl: number, markToMarketChanges: number[]): number {
   return round2(markToMarketChanges.reduce((a, c) => a + c, todaysRealizedPnl));
 }
+
+/**
+ * A position's effective session-open basis: the quantity and average cost
+ * whose carried-in unrealized P&L is this row's baseline for today.
+ *
+ * It is the stamped snapshot for a row a fill touched today and the row's own
+ * CURRENT quantity and cost otherwise — the same choice `anchoredSessionOpenUnrealized`
+ * and `carriedSessionOpenUnrealized` already encode, pulled out as data so a
+ * caller that has to combine two rows' baselines can reason about them before
+ * either one is priced. `anchoredToday` is passed in rather than derived here
+ * so this module stays free of the IST clock, the same reason it takes prices
+ * rather than reading them.
+ *
+ * An anchored row with no `sessionOpenAvgPrice` has basis quantity 0, matching
+ * `sessionOpenUnrealized`: a snapshot with no cost cannot say what was carried
+ * in, and 0 claims none of the row's P&L for an earlier session.
+ */
+export interface SessionOpenBasis {
+  quantity: number;
+  avgPrice: number;
+}
+
+export function effectiveSessionOpenBasis(
+  quantity: number,
+  avgPrice: number,
+  sessionOpenQty: number,
+  sessionOpenAvgPrice: number | null | undefined,
+  anchoredToday: boolean,
+): SessionOpenBasis {
+  if (!anchoredToday) return { quantity, avgPrice };
+  if (sessionOpenAvgPrice == null) return { quantity: 0, avgPrice: 0 };
+  return { quantity: sessionOpenQty, avgPrice: sessionOpenAvgPrice };
+}
+
+/**
+ * Two rows' session-open bases as ONE basis — what a product-type conversion
+ * has to leave on the row it merged into, since the row it emptied is no
+ * longer summed anywhere.
+ *
+ * The quantity-weighted average is exact here, not an approximation, and that
+ * is the whole reason a single `(quantity, avgPrice)` pair can stand in for
+ * two baselines. For any mark `m`:
+ *
+ *     (m − openAvg) · openQty
+ *   = m·(qA + qB) − (qA·avgA + qB·avgB)
+ *   = (m − avgA)·qA + (m − avgB)·qB
+ *
+ * — the two baselines, summed, for EVERY m. It holds only because both rows
+ * are the same instrument and so share one previous close; two instruments
+ * would each need their own mark and no single pair could carry both.
+ *
+ * The weighting is signed, not by absolute size: a short's basis quantity is
+ * negative and the identity above needs it to stay that way. (For two
+ * same-direction rows that agrees with `mergePositionForConversion`'s
+ * absolute-value weighting, which is averaging a cost rather than a baseline.)
+ *
+ * `openQty === 0` yields a baseline of 0. Usually that is exactly right —
+ * both rows opened the session flat, so neither carried anything in. It is a
+ * genuine loss only in the one case where the bases are equal and opposite
+ * (a row that flipped direction today converting into a row that did not),
+ * whose true baseline is `qA · (avgB − avgA)`: a figure no `(quantity, avgPrice)`
+ * pair can represent at all, since the pair is multiplied by a quantity of
+ * zero. Claiming none of it follows this module's standing rule — where the
+ * baseline cannot be had, contribute 0 rather than date an earlier session's
+ * P&L to today.
+ */
+export function combineSessionOpenBases(a: SessionOpenBasis, b: SessionOpenBasis): SessionOpenBasis {
+  const quantity = a.quantity + b.quantity;
+  if (quantity === 0) return { quantity: 0, avgPrice: 0 };
+  return { quantity, avgPrice: (a.quantity * a.avgPrice + b.quantity * b.avgPrice) / quantity };
+}

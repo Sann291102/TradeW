@@ -8,7 +8,10 @@ import { istDayKey, startOfIstDay } from './ist-time.util';
 import {
   anchoredSessionOpenUnrealized,
   carriedSessionOpenUnrealized,
+  combineSessionOpenBases,
+  effectiveSessionOpenBasis,
   markToMarketChangeToday,
+  SessionOpenBasis,
   todaysWindowStart,
 } from './daily-pnl';
 
@@ -55,6 +58,19 @@ function round2(n: number): number {
 }
 
 /**
+ * Has a fill touched this row today? — the test that decides whether its
+ * stamped session-open snapshot describes the position it is sitting on.
+ *
+ * The same test `OrderService.executeFill` applies when deciding whether to
+ * re-stamp, which is what makes the stamp readable at all: if it was taken
+ * today it is this session's, and if it was not, the row has not traded since
+ * and its own quantity and cost ARE its session-open ones.
+ */
+function isAnchoredToday(sessionAnchorAt: Date | null, dayKey: string): boolean {
+  return sessionAnchorAt != null && istDayKey(sessionAnchorAt) === dayKey;
+}
+
+/**
  * Weighted-average merge of a source position into an optional existing
  * target — same reasoning as SettlementService.mergeHoldingLot, but signed
  * (a position can be short) so a same-direction merge averages correctly
@@ -75,6 +91,19 @@ export function mergePositionForConversion(
   const quantity = targetQty + sourceQty;
   const avgPrice = (Math.abs(targetQty) * targetAvgPrice + Math.abs(sourceQty) * sourceAvgPrice) / Math.abs(quantity);
   return { quantity, avgPrice, conflict: false };
+}
+
+/** A position row's effective session-open basis — the Decimal/null unwrapping
+ *  `effectiveSessionOpenBasis` is kept free of, in one place so the two rows a
+ *  conversion combines can never be read differently. */
+function basisOf(p: Position, dayKey: string): SessionOpenBasis {
+  return effectiveSessionOpenBasis(
+    p.quantity,
+    Number(p.avgPrice),
+    p.sessionOpenQty,
+    p.sessionOpenAvgPrice == null ? null : Number(p.sessionOpenAvgPrice),
+    isAnchoredToday(p.sessionAnchorAt, dayKey),
+  );
 }
 
 /**
@@ -240,7 +269,7 @@ export class PositionService {
     // row no fill has touched today is still holding exactly what it opened
     // the session with. Reading the stamp in that second case was a defect of
     // its own — see carriedSessionOpenUnrealized.
-    const anchoredToday = p.sessionAnchorAt != null && istDayKey(p.sessionAnchorAt) === istDayKey(new Date());
+    const anchoredToday = isAnchoredToday(p.sessionAnchorAt, istDayKey(new Date()));
     const mtmChangeToday = markToMarketChangeToday(
       unrealizedPnl,
       anchoredToday
@@ -289,6 +318,12 @@ export class PositionService {
   async convert(userId: string, instrumentId: string, from: ProductType, to: ProductType): Promise<PositionDto> {
     if (from === to) throw new BadRequestException('Source and target product type are the same');
 
+    // Resolved BEFORE the transaction opens, deliberately: `getPrice` reaches
+    // the live Dhan bridge over HTTP, and holding a Postgres transaction open
+    // across a network call to a service that can hang is how a conversion
+    // dialog takes a connection out of the pool for a bridge's timeout.
+    const sessionMark = await this.conversionSessionMark(instrumentId);
+
     return this.prisma.$transaction(async (tx) => {
       const source = await tx.position.findUnique({
         where: { userId_instrumentId_productType: { userId, instrumentId, productType: from } },
@@ -313,11 +348,63 @@ export class PositionService {
       );
       const releasedMargin = Number(source.marginUsed) + (target ? Number(target.marginUsed) : 0);
 
+      // ---- The session-open basis the conversion has to carry across ------
+      //
+      // A conversion moves exposure between two rows without a trade, so the
+      // carried-in unrealized P&L it moves has to move with it: whatever each
+      // row was holding when today's session began is the baseline that keeps
+      // `Trade.realizedPnl` — measured against COST BASIS, hence lifetime —
+      // from being reported as earned today. The row left at quantity 0 is
+      // summed nowhere (`list()` wants quantity != 0, and
+      // `flattenedTodayMtmChange` wants `FLATTENED`), so the row the exposure
+      // landed on has to carry BOTH baselines or the difference is credited
+      // to today.
+      //
+      // One `(quantity, avgPrice)` pair carries both exactly, because the two
+      // rows are the same instrument and therefore share one previous close —
+      // `combineSessionOpenBases` has the algebra. So the target is stamped
+      // with the combined basis and the `CONVERTED` exclusion in
+      // `flattenedTodayMtmChange` stays as it is: subtracting the source row's
+      // baseline there as well would remove it twice, since a stale-anchored
+      // target's baseline is recomputed from its POST-merge quantity and has
+      // already absorbed it.
+      const dayKey = istDayKey(new Date());
+      const sourceBasis = basisOf(source, dayKey);
+      const targetBasis = target ? basisOf(target, dayKey) : { quantity: 0, avgPrice: 0 };
+      const combinedBasis = combineSessionOpenBases(sourceBasis, targetBasis);
+      // `previousClose ?? ltp`, and `ltp` is the neutral fallback rather than
+      // a guess: with neither row traded today the combined basis then equals
+      // the merged row's unrealized P&L at that very mark, so the row
+      // contributes exactly 0 to today instead of claiming all of it. Same
+      // rule as `carriedSessionOpenUnrealized`. (The stamp is only ever read
+      // when the feed has no close at display time either — `toDto` prefers a
+      // real `previousClose` over it.)
+      const sessionBasisStamp =
+        sessionMark == null
+          ? null
+          : {
+              sessionOpenQty: combinedBasis.quantity,
+              sessionOpenAvgPrice: combinedBasis.avgPrice,
+              sessionOpenMarketPrice: sessionMark,
+              sessionAnchorAt: new Date(),
+            };
+
       let resultId: string;
       if (target) {
         const updated = await tx.position.update({
           where: { id: target.id },
-          data: { quantity: merged.quantity, avgPrice: merged.avgPrice, marginUsed: newMargin, realizedPnl: { increment: source.realizedPnl } },
+          data: {
+            quantity: merged.quantity,
+            avgPrice: merged.avgPrice,
+            marginUsed: newMargin,
+            realizedPnl: { increment: source.realizedPnl },
+            // No mark, no stamp: the target keeps its own snapshot and the
+            // source's baseline is lost, which is the behaviour this method
+            // had before the stamp existed. Degrading to the status quo beats
+            // writing a combined basis around a mark we had to invent — see
+            // `conversionSessionMark`'s warning.
+            ...(sessionBasisStamp ?? {}),
+          },
         });
         resultId = updated.id;
       } else {
@@ -330,10 +417,24 @@ export class PositionService {
             avgPrice: merged.avgPrice,
             realizedPnl: source.realizedPnl,
             marginUsed: newMargin,
-            sessionOpenQty: 0,
-            sessionOpenAvgPrice: merged.avgPrice,
-            sessionOpenMarketPrice: merged.avgPrice,
-            sessionAnchorAt: new Date(),
+            // The combined basis — which here is just the source's, there
+            // being no target to combine it with. `sessionOpenQty: 0` used to
+            // stand in for it, and that reads as "this position opened the
+            // session flat", so every rupee the source had carried in was
+            // reported as earned today.
+            //
+            // With no mark, the source's own four snapshot fields verbatim:
+            // correct whichever day its anchor is from. Stamped today, they
+            // are the basis the source itself was using; stamped earlier, the
+            // stale anchor sends `toDto` to `carriedSessionOpenUnrealized`,
+            // which reads this row's own quantity and cost — and on this path
+            // those are exactly the source's.
+            ...(sessionBasisStamp ?? {
+              sessionOpenQty: source.sessionOpenQty,
+              sessionOpenAvgPrice: source.sessionOpenAvgPrice,
+              sessionOpenMarketPrice: source.sessionOpenMarketPrice,
+              sessionAnchorAt: source.sessionAnchorAt,
+            }),
             // Deliberately NOT carried over from source: converting into CNC
             // doesn't restart or preserve a T+1 cohort — see convert()'s own
             // docstring on why this is a relabeling, not a new acquisition.
@@ -350,33 +451,23 @@ export class PositionService {
         resultId = created.id;
       }
 
-      // KNOWN GAP — a conversion loses the session-open baseline, so a
-      // position carried in from a previous day and converted today reports
-      // its whole carried-in unrealized P&L as today's.
+      // The emptied source. `closeReason: 'CONVERTED'` is what keeps it out
+      // of `flattenedTodayMtmChange`, and that is now true rather than
+      // aspirational: its baseline is on the row above, so subtracting it
+      // here as well would remove it twice.
       //
-      // Neither row left behind can account for it. This one keeps its
-      // snapshot but is excluded from `flattenedTodayMtmChange` (it has no
-      // realized P&L to offset — see that method), and the row the exposure
-      // moved to holds a baseline that covers only what IT was already
-      // holding: `sessionOpenQty: 0` on the create path above, and on the
-      // merge path a snapshot taken before the merge changed its quantity
-      // and cost. Not introduced by the daily-P&L work — the create path has
-      // always stamped a zero baseline — and not fixed by it either.
-      //
-      // The fix, when it is worth making: re-anchor BOTH rows here, each to
-      // its own pre-conversion quantity and cost against a session mark read
-      // before this transaction opens (and only where `sessionAnchorAt` is
-      // not already today, the same test `executeFill` applies), then count
-      // `CONVERTED` alongside `FLATTENED` in the removal term. The source
-      // row's baseline is then subtracted exactly once and the target's
-      // survives the merge, which is the whole of the arithmetic. Deliberately
-      // left out of the session-mark change rather than bundled into it:
-      // `convert` is a relabelling dialog, it already documents giving up a
-      // pending `settlesAt`, and widening that change to reach it would have
-      // put a second, differently-shaped fix in the same transaction.
+      // `sessionOpenQty: 0` because it no longer holds what that snapshot
+      // describes — it handed it over. The row itself is summed nowhere while
+      // it sits at quantity 0, so this matters for exactly one case: a fill
+      // reopening this product type LATER TODAY. `executeFill` leaves a
+      // snapshot taken today alone, so without this the reopened row would go
+      // on subtracting a baseline for exposure the target is already
+      // subtracting — the same double count, arriving a few minutes late.
+      // (A stale anchor would have been re-stamped from quantity 0 anyway;
+      // this makes the two cases agree.)
       await tx.position.update({
         where: { id: source.id },
-        data: { quantity: 0, marginUsed: 0, settlesAt: null, closeReason: 'CONVERTED' },
+        data: { quantity: 0, marginUsed: 0, settlesAt: null, closeReason: 'CONVERTED', sessionOpenQty: 0 },
       });
 
       const marginDelta = newMargin - releasedMargin;
@@ -390,6 +481,47 @@ export class PositionService {
       const final = await tx.position.findUniqueOrThrow({ where: { id: resultId }, include: { instrument: true } });
       return this.toDto(final, await this.walletResetAt(userId));
     });
+  }
+
+  /**
+   * The mark a conversion's combined session-open basis is expressed against:
+   * yesterday's close, or the current price when the feed has no close.
+   *
+   * `convert` takes an instrument id, so the instrument row is read here
+   * rather than off the position — the position is read inside the
+   * transaction, and this has to resolve before it opens. Both the lookup and
+   * the quote are inside the same `try`, so a pricing failure can never
+   * change which exception `convert` throws: a missing instrument still
+   * surfaces as "no open position to convert" from inside the transaction,
+   * where it always did.
+   *
+   * `null` means the basis cannot be expressed, and both call sites degrade
+   * instead of guessing — warned about rather than silent, the same way
+   * `toDto` reports a row it could not price.
+   */
+  private async conversionSessionMark(instrumentId: string): Promise<number | null> {
+    try {
+      const instrument = await this.prisma.instrument.findUniqueOrThrow({ where: { id: instrumentId } });
+      const price = await this.marketPrice.getPrice(instrument);
+      const mark = price.previousClose ?? price.ltp;
+      // `previousClose` is already guaranteed positive (`sessionOpenMarkOf`
+      // treats the bridge's absent close of 0 as absent), but `ltp` is passed
+      // straight through from the quote on the equity/index path, so a tick
+      // carrying 0 would arrive here as a price. `toDto` survives one of
+      // those because it re-reads the feed every time; this does not — the
+      // mark it writes is the row's session open for the rest of the day, and
+      // for good if a fill flattens the row, since `flattenedTodayMtmChange`
+      // reads the stamp with no re-mark. A mark of ₹0 would make the baseline
+      // `−openAvg · openQty` and hand the position's entire cost basis to
+      // today as a gain, which is the exact failure this module exists to
+      // prevent. So: not a price, no stamp.
+      return Number.isFinite(mark) && mark > 0 ? mark : null;
+    } catch (err) {
+      this.logger.warn(
+        `convert(${instrumentId}): no session mark available, the converted position's session-open basis is degraded — ${(err as Error).message}`,
+      );
+      return null;
+    }
   }
 
   /** Margin impact of a proposed conversion, without performing it — what
