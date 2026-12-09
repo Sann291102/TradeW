@@ -269,20 +269,27 @@ const INDEX_INSTRUMENTS: InstrumentMeta[] = [
  * same quote under a different key. `snapshot()` lends the existing index quote
  * to the sectors group instead — one subscription, shown in two places.
  *
- * Symbols are Dhan's own IDX_I trading symbols (verified against
- * api-scrip-master.csv, 2026-12-09); security ids are resolved live from the
- * master at boot rather than hardcoded, so a re-numbered index does not need a
- * code change. `label` is the short tile caption the UI shows.
+ * Dhan's own IDX_I trading symbols (verified against api-scrip-master.csv,
+ * 2026-12-09); security ids are resolved live from the master at boot rather
+ * than hardcoded, so a re-numbered index does not need a code change.
+ *
+ * These carry Dhan's REAL display name on the wire ("Nifty IT", "NIFTY PSU
+ * Bank"), not a shortened tile caption. The /news grid is three across and
+ * wants "IT"; the scrolling ticker sits them beside "Nifty 50" and wants
+ * "Nifty IT". Shortening here would have served the first surface and made the
+ * second read as a bare "IT" with no indication of what it is — so the short
+ * form is derived by whichever client needs it, and the feed states the
+ * instrument's actual name.
  */
-const SECTOR_INDEX_SYMBOLS: { tradingSymbol: string; label: string }[] = [
-  { tradingSymbol: 'NIFTYIT', label: 'IT' },
-  { tradingSymbol: 'NIFTY FMCG', label: 'FMCG' },
-  { tradingSymbol: 'NIFTY PHARMA', label: 'PHARMA' },
-  { tradingSymbol: 'NIFTY AUTO', label: 'AUTO' },
-  { tradingSymbol: 'NIFTY METAL', label: 'METAL' },
-  { tradingSymbol: 'NIFTY REALTY', label: 'REALTY' },
-  { tradingSymbol: 'NIFTY MEDIA', label: 'MEDIA' },
-  { tradingSymbol: 'NIFTY PSU BANK', label: 'PSU BANK' },
+const SECTOR_INDEX_SYMBOLS: string[] = [
+  'NIFTYIT',
+  'NIFTY FMCG',
+  'NIFTY PHARMA',
+  'NIFTY AUTO',
+  'NIFTY METAL',
+  'NIFTY REALTY',
+  'NIFTY MEDIA',
+  'NIFTY PSU BANK',
 ];
 
 /** The headline index that doubles as the Banking sector tile. */
@@ -381,7 +388,7 @@ interface ResolvedUniverse {
   etfs: InstrumentMeta[];
   commodities: InstrumentMeta[];
   /** The NSE sectoral indices (see SECTOR_INDEX_SYMBOLS), resolved from the
-   *  master. `displayName` is the short tile caption, not Dhan's long name. */
+   *  master, carrying Dhan's own display name. */
   sectors: InstrumentMeta[];
   /** Every NSE index / equity row from the master, keyed by trading symbol —
    *  the full market, not the curated live-feed subset below. Used to
@@ -526,15 +533,15 @@ function resolveUniverse(rows: ScripMasterRow[]): ResolvedUniverse {
   // would stream some other index's ticks under a sector's name.
   const sectors: InstrumentMeta[] = [];
   const sectorsNotFound: string[] = [];
-  for (const sector of SECTOR_INDEX_SYMBOLS) {
-    const row = indexBySymbol.get(sector.tradingSymbol.toUpperCase());
+  for (const tradingSymbol of SECTOR_INDEX_SYMBOLS) {
+    const row = indexBySymbol.get(tradingSymbol.toUpperCase());
     if (!row) {
-      sectorsNotFound.push(sector.tradingSymbol);
+      sectorsNotFound.push(tradingSymbol);
       continue;
     }
     sectors.push({
-      symbol: sector.tradingSymbol.toUpperCase(),
-      displayName: sector.label,
+      symbol: tradingSymbol.toUpperCase(),
+      displayName: row.displayName || row.symbolName,
       securityId: row.securityId,
       exchangeSegment: 'IDX_I',
     });
@@ -781,9 +788,9 @@ function snapshot() {
   }
   // Nifty Bank is a headline index AND the Banking sector index. It is
   // subscribed once, as an index, and lent to the sectors group here rather
-  // than tracked twice — see SECTOR_INDEX_SYMBOLS. Its `displayName` stays
-  // "Nifty Bank"; the sector tile's short caption is the client's business,
-  // which already has to shorten "Nifty Bank" for a 3-across grid anyway.
+  // than tracked twice — see SECTOR_INDEX_SYMBOLS. Like every other row here
+  // it carries its real name, "Nifty Bank"; short tile captions are derived
+  // client-side.
   const banking = liveQuoteFor(`index:${BANKING_SECTOR_INDEX}`);
   if (banking) sectors.push(banking);
   // The top-level flag stays NSE, deliberately. Its two consumers in

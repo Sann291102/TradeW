@@ -47,10 +47,42 @@ const SNAPSHOT_INDICES: { symbol: string; label: string }[] = [
   { symbol: 'INDIAVIX', label: 'INDIA VIX' },
 ];
 
-/** Short tile captions for the sector grid. The bridge already sends these as
- *  `displayName` for the eight sector instruments; Nifty Bank arrives under
- *  its headline-index name, so it is shortened here. */
-const SECTOR_LABEL: Record<string, string> = { BANKNIFTY: 'BANKING' };
+/**
+ * Short tile captions for the 3-across sector grid.
+ *
+ * The feed carries each index's REAL name ("Nifty IT", "NIFTY PSU Bank"),
+ * because the scrolling ticker shows the same rows beside "Nifty 50" and a
+ * bare "IT" would be meaningless there. This grid is the surface that wants
+ * the short form, so this is where it is derived.
+ *
+ * Keyed by symbol rather than by trimming the name: symbols are stable Dhan
+ * trading symbols, whereas the display names are vendor strings that have
+ * already proven inconsistent in case ("Nifty IT" but "NIFTY Auto").
+ */
+const SECTOR_LABEL: Record<string, string> = {
+  NIFTYIT: 'IT',
+  'NIFTY FMCG': 'FMCG',
+  'NIFTY PHARMA': 'PHARMA',
+  'NIFTY AUTO': 'AUTO',
+  'NIFTY METAL': 'METAL',
+  'NIFTY REALTY': 'REALTY',
+  'NIFTY MEDIA': 'MEDIA',
+  'NIFTY PSU BANK': 'PSU BANK',
+  BANKNIFTY: 'BANKING',
+};
+
+/** Fallback for a sector the map above does not name — drop a leading
+ *  "NIFTY" and upper-case what is left, so an index added to the bridge
+ *  without a caption here still renders something sane rather than a blank. */
+function sectorCaption(symbol: string, displayName: string): string {
+  const named = SECTOR_LABEL[symbol];
+  if (named) return named;
+  // `.toUpperCase()` always returns a string, so `??` would never fall
+  // through here — an index literally named "Nifty" has to be caught by
+  // checking the result, not by a nullish test that cannot fire.
+  const trimmed = displayName.replace(/^nifty\s*/i, '').trim().toUpperCase();
+  return trimmed.length > 0 ? trimmed : symbol;
+}
 
 /**
  * "As on <date>, <time>" taken from the DATA, never from the clock.
@@ -131,7 +163,7 @@ export function NewsClient() {
         })
         .map((q) => ({
           symbol: q.symbol,
-          label: SECTOR_LABEL[q.symbol] ?? q.displayName.toUpperCase(),
+          label: sectorCaption(q.symbol, q.displayName),
           changePct: q.changePct,
         }))
     : null;
