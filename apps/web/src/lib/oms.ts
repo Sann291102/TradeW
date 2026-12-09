@@ -132,6 +132,10 @@ export interface PositionDto {
   unrealizedPnl: number;
   realizedPnl: number;
   dailyPnl: number;
+  /** `dailyPnl` without the realized term — how far this position's mark has
+   *  moved since the session open. The portfolio summary sums this, never
+   *  `dailyPnl`; see services/api/src/sim/daily-pnl.ts. */
+  mtmChangeToday: number;
   mtm: number;
   positionValue: number;
   marginUsed: number;
