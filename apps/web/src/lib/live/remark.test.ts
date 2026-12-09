@@ -30,6 +30,7 @@ function position(over: Partial<PositionDto> = {}): PositionDto {
     unrealizedPnl: -2600,
     realizedPnl: 0,
     dailyPnl: -2600,
+    mtmChangeToday: -2600,
     mtm: -2600,
     positionValue: 62172.5,
     marginUsed: 64772.5,

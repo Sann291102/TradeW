@@ -149,6 +149,29 @@ export default defineConfig({
       'src/sim/trade-history.spec.ts',
       // Performance's percent-return arithmetic.
       'src/sim/performance.spec.ts',
+      // "Today's P&L" on the Portfolio overview. Both failures it guards put a
+      // plausible wrong number on the Portfolio tab while the Orders tab — one
+      // click away in the same workspace — showed the right P&L on the very
+      // same fills: an intraday round trip contributed nothing (it leaves no
+      // open position row to be summed from), and a symbol held as both MIS and
+      // NRML contributed its realised P&L once per row.
+      'src/sim/daily-pnl.spec.ts',
+      // …and its wiring: WHICH rows each query reads. The arithmetic suite
+      // above passes against the broken services, because the arithmetic was
+      // never the broken part — the account total was assembled from position
+      // rows that could not see all of the day's fills. These drive the real
+      // services against a stub Prisma and assert the `where` clauses.
+      'src/sim/daily-pnl-wiring.spec.ts',
+      // …and WHICH PRICE that figure measures today's move against. The
+      // session-open mark used to be the price of the day's first fill, which
+      // is not a session-open price: a position carried in and closed by one
+      // fill today showed ₹0.00 on Portfolio while the order book showed the
+      // whole P&L, and a row no fill touched today was measured against a
+      // snapshot from whatever day it last traded. Pins the exchange's
+      // previous close as the mark, the session test that refuses a close
+      // from a quote that has not ticked today, and the rule that every
+      // fallback contributes exactly 0 rather than a guess.
+      'src/sim/session-mark.spec.ts',
       'src/sim/order-attribution.spec.ts',
       'src/sim/square-off-policy.spec.ts',
       // Telling the three look-alike feed faults apart. The bridge is down, the

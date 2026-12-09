@@ -55,6 +55,11 @@ export function remarkPosition(position: PositionDto, ltp: number | null | undef
     mtm: unrealizedPnl,
     positionValue: round2(Math.abs(position.quantity) * ltp),
     dailyPnl: round2(position.dailyPnl + (unrealizedPnl - position.unrealizedPnl)),
+    // Shifted by the same delta, for the same reason: it is `dailyPnl`'s
+    // mark-to-market term, and the portfolio summary adds up THIS field. Left
+    // behind, a live re-mark would move the row's Today's P&L while the
+    // account total stayed on the server's last poll.
+    mtmChangeToday: round2(position.mtmChangeToday + (unrealizedPnl - position.unrealizedPnl)),
     // The server marks a row 'stale' when IT could not price the instrument.
     // A live client tick is exactly the thing that claim is about, so leaving
     // the badge up would keep warning about a price that just arrived.

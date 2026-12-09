@@ -302,7 +302,7 @@ export class OrderService {
         // from the order book, and a replayed override token collides on
         // DisciplineOverride.tokenNonce and rolls this order back with it.
         await this.discipline.recordPlacement(tx, disciplinePlan);
-        return this.executeFill(tx, order, instrument, fillPrice, input.quantity, price.ltp);
+        return this.executeFill(tx, order, instrument, fillPrice, input.quantity, price.ltp, price.previousClose);
       });
     }
 
@@ -414,6 +414,22 @@ export class OrderService {
      *  slippage is reported as 0 (the fill happened exactly at the
      *  triggered price by construction). */
     referenceLtp?: number,
+    /**
+     * Yesterday's close for this instrument, when the caller's quote carried
+     * one (`LivePrice.previousClose`) — the mark to stamp as this position's
+     * session open on the first fill of a new day.
+     *
+     * It belongs here rather than being read back at display time because a
+     * fill can take a position to zero, and a closed position's share of
+     * Today's P&L must be settled at the moment it closes: if it were
+     * re-derived later, an instrument the feed had since stopped pricing
+     * would quietly change a figure that was already final, and Portfolio
+     * would disagree with the order book again — intermittently, which is
+     * worse. Omitted on the square-off/settlement path, which has no quote;
+     * the fill price is the fallback there, and it makes the position
+     * contribute nothing to today rather than contributing a guess.
+     */
+    sessionOpenMark?: number | null,
   ): Promise<Order> {
     const gross = fillPrice * fillQty;
     const charges = Number((gross * CHARGES_RATE).toFixed(2));
@@ -496,6 +512,9 @@ export class OrderService {
           avgPrice: newAvgPrice,
           realizedPnl: newRealizedTotal,
           marginUsed: newMargin,
+          // A position that did not exist a moment ago opened the session
+          // flat, so `sessionOpenQty: 0` — and with no quantity to apply it
+          // to, the mark here cannot affect Today's P&L either way.
           sessionOpenQty: 0,
           sessionOpenAvgPrice: newAvgPrice,
           sessionOpenMarketPrice: fillPrice,
@@ -514,11 +533,22 @@ export class OrderService {
           ...settlementFields,
           // First trade of a new IST day snapshots yesterday's carry-forward
           // baseline for PositionService's daily-P&L split; otherwise unchanged.
+          //
+          // The mark is yesterday's close when the caller had a quote that
+          // carried one, and the fill price only when it did not. That order
+          // matters: the fill price is not a session-open price, so measuring
+          // against it credits today with none of the move from the close to
+          // the fill. On a position carried in and closed by this very fill
+          // that made Today's P&L read 0.00 while the order book showed the
+          // whole P&L — the two screens disagreeing about one fill. The fill
+          // price stays the fallback precisely because it is neutral: it
+          // cancels this fill's realized P&L instead of dating P&L earned in
+          // earlier sessions to today.
           ...(anchorStale
             ? {
                 sessionOpenQty: existing.quantity,
                 sessionOpenAvgPrice: existing.avgPrice,
-                sessionOpenMarketPrice: fillPrice,
+                sessionOpenMarketPrice: sessionOpenMark ?? fillPrice,
                 sessionAnchorAt: new Date(),
               }
             : {}),
@@ -760,6 +790,13 @@ export class OrderService {
           quantity: qty,
         },
       });
+      // No session-open mark, and none obtainable: the chain this contract
+      // priced is gone (that is why it is being settled), so its close at
+      // yesterday's session cannot be read back from anywhere. `executeFill`
+      // falls back to the settlement price, which makes an expired position
+      // carried in from an earlier day contribute 0 to Today's P&L while its
+      // settlement order shows the realized P&L in full. Deliberate: the
+      // alternative is to date the whole position's lifetime P&L to today.
       return this.executeFill(tx, order, position.instrument, settlementPrice, qty);
     });
   }

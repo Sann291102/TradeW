@@ -2,6 +2,7 @@ import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Instrument, InstrumentType } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { classifyFeedHealth, type FeedHealthRead } from './feed-health';
+import { istDayKey } from './ist-time.util';
 
 const DHAN_LIVE_URL = process.env.DHAN_LIVE_URL || 'http://localhost:4600';
 /** Snapshot cache — the OMS may need a price for several orders within the
@@ -22,6 +23,23 @@ export interface LivePrice {
    * the order path.
    */
   underlyingSpot?: number;
+  /**
+   * The close to measure TODAY'S move against, or `null` when this feed
+   * cannot be trusted to supply one right now.
+   *
+   * Not a raw pass-through of the exchange's `previousClose`: that field is
+   * only the session-open mark while `ltp` itself belongs to today's
+   * session. `mergeObservation` (packages/market-data) rolls a session only
+   * when a VALID price arrives in a later trading day, so before today's
+   * first tick — pre-open, a weekend, a holiday, a dead socket — `ltp` is
+   * still the last session's close and `previousClose` is the close BEFORE
+   * that. Measuring against it there would report the last session's whole
+   * move as today's. Each path below applies its own test and reports
+   * `null` rather than a close it cannot vouch for; `sessionOpenBasis`
+   * (sim/daily-pnl.ts) then falls back to a mark that contributes nothing to
+   * Today's P&L.
+   */
+  previousClose?: number | null;
 }
 
 interface BridgeQuote {
@@ -30,6 +48,13 @@ interface BridgeQuote {
   bid: number;
   ask: number;
   marketStatus: 'open' | 'closed';
+  /** The previous session's close as the exchange reported it, `null` when
+   *  no valid one has ever been observed. Read together with `session` —
+   *  see LivePrice.previousClose for why the pair is needed. */
+  previousClose?: number | null;
+  /** The IST trading day (YYYY-MM-DD) this quote's `ltp` was observed in,
+   *  `null` on a cold start. Same format as `istDayKey`. */
+  session?: string | null;
   /**
    * When the bridge last received a tick for this instrument, ISO.
    *
@@ -146,10 +171,49 @@ interface BridgeOptionLeg {
   ltp: number;
   bid: number;
   ask: number;
+  /** The contract's previous close. The bridge builds this as
+   *  `previous_close_price ?? 0`, so 0 means ABSENT, never a real price. */
+  previousClose?: number;
 }
 interface BridgeOptionChain {
   spot: number | null;
   strikes: Array<{ strike: number; ce: BridgeOptionLeg | null; pe: BridgeOptionLeg | null }>;
+  /**
+   * Why the bridge has nothing, when it has nothing. Present ONLY on the
+   * empty-chain responses, and the whole point of reading it here: a shed or
+   * refused upstream call is not a fact about the contract, and reporting it
+   * as one tells a trader their strike has no price when the market is fine.
+   * See `describeFault` in the bridge.
+   */
+  fault?: 'auth' | 'rate-limit' | 'upstream';
+  error?: string;
+  /** True when only an operator can clear it — typically a renewed Dhan token. */
+  needsOperator?: boolean;
+  /** Which series this actually is. Null means the bridge found none live. */
+  resolvedExpiry?: string | null;
+  /** True when the chain was served from the bridge's retained copy because the
+   *  expiry lookup was shed. The premiums still carry the live websocket
+   *  overlay; only the confirmation that the contract is listed is missing. */
+  degraded?: boolean;
+  /** Why a degraded answer was refused, when one was. */
+  degradedRefusal?: string | null;
+}
+
+/**
+ * The close to measure today's move against, given what session a quote's
+ * `ltp` came from: the exchange's `previousClose` only while that session IS
+ * today, `null` otherwise. See LivePrice.previousClose for why.
+ *
+ * Pure, and exported for market-price-session.spec.ts.
+ */
+export function sessionOpenMarkOf(
+  quotedSession: string | null | undefined,
+  previousClose: number | null | undefined,
+  today: string,
+): number | null {
+  if (!quotedSession || quotedSession !== today) return null;
+  if (previousClose == null || !(previousClose > 0)) return null;
+  return previousClose;
 }
 
 /**
@@ -404,6 +468,11 @@ export class MarketPriceService {
       bid: quote.bid > 0 ? quote.bid : quote.ltp * 0.9995,
       ask: quote.ask > 0 ? quote.ask : quote.ltp * 1.0005,
       marketOpen: quote.marketStatus === 'open',
+      // Only while `ltp` itself belongs to today's session — see
+      // LivePrice.previousClose. An older `session` means no valid tick has
+      // arrived today, so `ltp` IS a previous session's close and there is no
+      // "today's move" to measure.
+      previousClose: sessionOpenMarkOf(quote.session, quote.previousClose, istDayKey(new Date())),
     };
   }
 
@@ -429,17 +498,92 @@ export class MarketPriceService {
       throw new NotFoundException('Market data is temporarily unavailable — try again shortly');
     }
 
+    /**
+     * Four different situations used to share one message.
+     *
+     * "No live price for NIFTY 08 DEC 26050 CALL right now" is a statement
+     * about the CONTRACT, and it is true in exactly one of the cases below.
+     * In the others it is false and actively misleading: on 2026-12-08 a
+     * trader was told it while the chain was healthy and cached and the chart
+     * was showing ₹94.45 — the bridge had merely shed a reference-data call
+     * for a few seconds. Someone reading that message reasonably concludes
+     * the strike is untradeable and goes looking at their strikes, which is
+     * the wrong place entirely.
+     *
+     * So each case now says what actually happened, and the two transient
+     * ones say they are transient. The exception class is deliberately
+     * unchanged — the matching engine leaves a resting order alone and retries
+     * it next tick on any throw from here (see matching-engine.service.ts),
+     * and that is the right behaviour for every case below.
+     */
     const row = chain.strikes?.find((s) => Math.abs(s.strike - strike) < 0.001);
     const leg = type === 'CE' ? row?.ce : row?.pe;
+
     if (!leg || !(leg.ltp > 0)) {
-      // A real but illiquid strike can legitimately have no premium right now —
-      // reject rather than fill a paper trade at ₹0.
-      throw new NotFoundException(`No live price for ${instrument.displayName} right now`);
+      // Logged on every branch. There was no log at all for this throw before,
+      // which is why the 2026-12-08 rejection had to be diagnosed from the
+      // bridge's counters rather than from the service that refused the order.
+      const where = `getOptionPrice(${instrument.symbol})`;
+
+      if (chain.fault || chain.error) {
+        this.logger.warn(
+          `${where}: upstream fault from the live-feed bridge — ` +
+            `fault=${chain.fault ?? 'unknown'} needsOperator=${chain.needsOperator ?? false} ` +
+            `refusal=${chain.degradedRefusal ?? 'none'} detail=${chain.error ?? ''}`,
+        );
+        throw new NotFoundException(
+          chain.needsOperator
+            ? `The market-data feed needs attention before ${instrument.displayName} can be priced — the Dhan connection was refused.`
+            : `The market-data feed is catching up and did not price ${instrument.displayName} in time — try again in a few seconds.`,
+        );
+      }
+
+      if (!chain.strikes?.length) {
+        // No fault, and the bridge still had nothing. `resolvedExpiry: null` is
+        // its definitive "no live series for this underlying"; anything else is
+        // a momentary empty.
+        const dead = chain.resolvedExpiry === null;
+        this.logger.warn(`${where}: empty chain for ${expiryIso}, resolvedExpiry=${chain.resolvedExpiry ?? 'null'}`);
+        throw new NotFoundException(
+          dead
+            ? `${instrument.displayName} is not a live contract — its series has no expiry still trading.`
+            : `No option chain for ${instrument.underlying} ${expiryIso} right now — try again in a few seconds.`,
+        );
+      }
+
+      if (!leg) {
+        this.logger.warn(`${where}: strike ${strike} ${type} absent from a chain of ${chain.strikes.length} strikes`);
+        throw new NotFoundException(
+          `${instrument.displayName} is not in the live option chain for ${instrument.underlying} ${expiryIso}.`,
+        );
+      }
+
+      // The one case the old message was right about: a real, listed, but
+      // illiquid strike with no premium. Reject rather than fill at ₹0.
+      this.logger.warn(`${where}: strike is listed but has no premium (ltp=${leg.ltp})`);
+      throw new NotFoundException(`No live price for ${instrument.displayName} right now — it has not traded today.`);
+    }
+
+    if (chain.degraded) {
+      // Served from the bridge's retained chain: the premium carries the live
+      // websocket overlay, but nothing confirmed the contract is still listed.
+      // Worth a line next to the fill it priced.
+      this.logger.warn(`getOptionPrice(${instrument.symbol}): priced from a degraded chain (expiry unverified)`);
     }
 
     let marketOpen = false;
+    // The session THIS CONTRACT'S underlying last ticked in — the session test
+    // for `previousClose` below. A contract and its underlying trade in the
+    // same session on the same venue, and the chain publishes no session of
+    // its own, so the underlying's is the honest proxy. `null` when the
+    // underlying is not tracked on the bridge, which makes the close unusable
+    // and the position's contribution to today zero.
+    let underlyingSession: string | null = null;
     try {
-      marketOpen = (await this.getSnapshot()).marketOpen;
+      const snapshot = await this.getSnapshot();
+      marketOpen = snapshot.marketOpen;
+      const all = [...snapshot.indices, ...snapshot.stocks, ...snapshot.etfs, ...snapshot.commodities];
+      underlyingSession = all.find((q) => q.symbol === instrument.underlying)?.session ?? null;
     } catch {
       // Non-fatal: a missing market-open flag must not block a placeable order;
       // the matching engine's own market-hours guard is the authority anyway.
@@ -453,6 +597,18 @@ export class MarketPriceService {
       // underlying price the Option Chain table displays, so the margin a
       // trader is charged is derived from the number on their screen.
       underlyingSpot: chain.spot != null && chain.spot > 0 ? chain.spot : undefined,
+      // Same session test as the snapshot path, against the underlying's
+      // session. It would be tempting to skip it: `toLegOut` sets a leg's
+      // `ltp` TO its previous close when the contract has not printed a trade
+      // in the session, which would make mark and close coincide and the
+      // contribution zero on its own. But `withLiveOptionPrices` then
+      // OVERRIDES that `ltp` with the last price the websocket streamed for
+      // the contract, which survives the weekend — so without this test an
+      // option position would report Friday's move as today's from Friday's
+      // close until Monday's first tick, while every equity row correctly
+      // reported nothing. 0 is the bridge's absent value for the close
+      // (`previous_close_price ?? 0`), never a real premium.
+      previousClose: sessionOpenMarkOf(underlyingSession, leg.previousClose, istDayKey(new Date())),
     };
   }
 }

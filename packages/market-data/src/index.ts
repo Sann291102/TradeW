@@ -44,6 +44,9 @@ export * from './providers/dhan/dhan.feed';
 export * from './providers/dhan/dhan-fault';
 export * from './providers/dhan/dhan-credential';
 export * from './providers/dhan/upstream-guard';
+// When the guard above sheds the expiry lookup, this decides whether the
+// chain route may still answer from the chain it is already holding.
+export * from './providers/dhan/degraded-chain';
 // Binance — crypto only, public/keyless, read-only. Unlike the Dhan provider
 // this needs no secret and no persistent subscription set, so it is consumed
 // directly by services/api rather than through the standalone feed bridge.

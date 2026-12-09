@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { OrderService } from './order.service';
 import { PositionService } from './position.service';
 import { HoldingsService } from './holdings.service';
+import { accountDailyPnl } from './daily-pnl';
 
 export interface PortfolioSummary {
   startingBalance: number;
@@ -15,6 +16,14 @@ export interface PortfolioSummary {
    *  positions-only now that Holdings exist. See positionsUnrealizedPnl /
    *  holdingsUnrealizedPnl for the split. */
   unrealizedPnl: number;
+  /**
+   * Today's P&L for the whole account: every closing fill since the day began
+   * plus the open positions' mark-to-market movement since the session open.
+   *
+   * Built account-wide, NOT by summing the open rows' own `dailyPnl` — that
+   * dropped an intraday round trip (no open row survives it) and double-counted
+   * a symbol held under two product types. See daily-pnl.ts.
+   */
   dailyPnl: number;
   /** Open positions' current market value only — see currentValue for
    *  positions + holdings combined. */
@@ -71,16 +80,36 @@ export class PortfolioService {
   ) {}
 
   async summary(userId: string): Promise<PortfolioSummary> {
-    const [wallet, openPositions, holdingRows] = await Promise.all([
+    const [wallet, openPositions, holdingRows, todaysRealizedPnl] = await Promise.all([
       this.orders.ensureWallet(userId),
       this.positions.list(userId),
       this.holdings.list(userId),
+      this.positions.todaysRealizedPnlForAccount(userId),
     ]);
+    const markToMarketChanges = await this.positions.todaysMarkToMarketChanges(userId, openPositions);
 
     const positionsUnrealizedPnl = round2(openPositions.reduce((a, p) => a + p.unrealizedPnl, 0));
     const holdingsUnrealizedPnl = round2(holdingRows.reduce((a, h) => a + h.overallPnl, 0));
     const unrealizedPnl = round2(positionsUnrealizedPnl + holdingsUnrealizedPnl);
-    const dailyPnl = round2(openPositions.reduce((a, p) => a + p.dailyPnl, 0));
+    // Today's realized P&L comes from the account's trades; the rows supply
+    // only the mark-to-market term. Summing the rows' own `dailyPnl` instead
+    // put a number here that the order book — one click away in the same
+    // workspace — contradicted on the very same fills: a position opened and
+    // closed today leaves no open row to be summed from, and a symbol held as
+    // both MIS and NRML contributed its realized P&L once per row.
+    //
+    // `todaysMarkToMarketChanges` includes the session-open baseline of
+    // positions a fill flattened today, which is what keeps a carried-in
+    // gain realized today from being reported as earned today. See
+    // daily-pnl.ts for the algebra and the worked cases.
+    //
+    // Known limitation: a settled Holding has no session-open mark anywhere
+    // in the schema, so selling one puts its whole multi-day gain into the
+    // day it was sold. It is counted — `HoldingsService.sell` writes a Trade
+    // and an Order, so the order book shows that P&L and this number now
+    // agrees with it — but the day it lands on is the sale's, not the days
+    // the gain accrued over.
+    const dailyPnl = accountDailyPnl(todaysRealizedPnl, markToMarketChanges);
     const positionValue = round2(openPositions.reduce((a, p) => a + p.positionValue, 0));
     const holdingsValue = round2(holdingRows.reduce((a, h) => a + h.currentValue, 0));
 

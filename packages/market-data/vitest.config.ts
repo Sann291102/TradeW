@@ -53,6 +53,13 @@ export default defineConfig({
       // requests may result in the user being blocked. Clock-injected, so the
       // backoff and its cap are asserted without waiting.
       'src/providers/dhan/rate-limit-breaker.spec.ts',
+      // The 2026-12-08 rejected order: the breaker above shed a five-minute
+      // expiry-list read, and the chain route answered "no strikes" without
+      // consulting the warm chain it was holding — so a paper order was
+      // refused as having no live price while the chart showed ₹94.45. These
+      // assert both halves: that the retained chain IS served for a live
+      // expiry, and the three conditions under which it must not be.
+      'src/providers/dhan/degraded-chain.spec.ts',
       // The shareholding register's parser. The panel it fills showed a
       // hardcoded "Promoters 50.13%" for every company in the market, so the
       // failure being guarded against is not a crash but a plausible number
