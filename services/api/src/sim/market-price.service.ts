@@ -178,6 +178,25 @@ interface BridgeOptionLeg {
 interface BridgeOptionChain {
   spot: number | null;
   strikes: Array<{ strike: number; ce: BridgeOptionLeg | null; pe: BridgeOptionLeg | null }>;
+  /**
+   * Why the bridge has nothing, when it has nothing. Present ONLY on the
+   * empty-chain responses, and the whole point of reading it here: a shed or
+   * refused upstream call is not a fact about the contract, and reporting it
+   * as one tells a trader their strike has no price when the market is fine.
+   * See `describeFault` in the bridge.
+   */
+  fault?: 'auth' | 'rate-limit' | 'upstream';
+  error?: string;
+  /** True when only an operator can clear it — typically a renewed Dhan token. */
+  needsOperator?: boolean;
+  /** Which series this actually is. Null means the bridge found none live. */
+  resolvedExpiry?: string | null;
+  /** True when the chain was served from the bridge's retained copy because the
+   *  expiry lookup was shed. The premiums still carry the live websocket
+   *  overlay; only the confirmation that the contract is listed is missing. */
+  degraded?: boolean;
+  /** Why a degraded answer was refused, when one was. */
+  degradedRefusal?: string | null;
 }
 
 /**
@@ -479,12 +498,77 @@ export class MarketPriceService {
       throw new NotFoundException('Market data is temporarily unavailable — try again shortly');
     }
 
+    /**
+     * Four different situations used to share one message.
+     *
+     * "No live price for NIFTY 08 DEC 26050 CALL right now" is a statement
+     * about the CONTRACT, and it is true in exactly one of the cases below.
+     * In the others it is false and actively misleading: on 2026-12-08 a
+     * trader was told it while the chain was healthy and cached and the chart
+     * was showing ₹94.45 — the bridge had merely shed a reference-data call
+     * for a few seconds. Someone reading that message reasonably concludes
+     * the strike is untradeable and goes looking at their strikes, which is
+     * the wrong place entirely.
+     *
+     * So each case now says what actually happened, and the two transient
+     * ones say they are transient. The exception class is deliberately
+     * unchanged — the matching engine leaves a resting order alone and retries
+     * it next tick on any throw from here (see matching-engine.service.ts),
+     * and that is the right behaviour for every case below.
+     */
     const row = chain.strikes?.find((s) => Math.abs(s.strike - strike) < 0.001);
     const leg = type === 'CE' ? row?.ce : row?.pe;
+
     if (!leg || !(leg.ltp > 0)) {
-      // A real but illiquid strike can legitimately have no premium right now —
-      // reject rather than fill a paper trade at ₹0.
-      throw new NotFoundException(`No live price for ${instrument.displayName} right now`);
+      // Logged on every branch. There was no log at all for this throw before,
+      // which is why the 2026-12-08 rejection had to be diagnosed from the
+      // bridge's counters rather than from the service that refused the order.
+      const where = `getOptionPrice(${instrument.symbol})`;
+
+      if (chain.fault || chain.error) {
+        this.logger.warn(
+          `${where}: upstream fault from the live-feed bridge — ` +
+            `fault=${chain.fault ?? 'unknown'} needsOperator=${chain.needsOperator ?? false} ` +
+            `refusal=${chain.degradedRefusal ?? 'none'} detail=${chain.error ?? ''}`,
+        );
+        throw new NotFoundException(
+          chain.needsOperator
+            ? `The market-data feed needs attention before ${instrument.displayName} can be priced — the Dhan connection was refused.`
+            : `The market-data feed is catching up and did not price ${instrument.displayName} in time — try again in a few seconds.`,
+        );
+      }
+
+      if (!chain.strikes?.length) {
+        // No fault, and the bridge still had nothing. `resolvedExpiry: null` is
+        // its definitive "no live series for this underlying"; anything else is
+        // a momentary empty.
+        const dead = chain.resolvedExpiry === null;
+        this.logger.warn(`${where}: empty chain for ${expiryIso}, resolvedExpiry=${chain.resolvedExpiry ?? 'null'}`);
+        throw new NotFoundException(
+          dead
+            ? `${instrument.displayName} is not a live contract — its series has no expiry still trading.`
+            : `No option chain for ${instrument.underlying} ${expiryIso} right now — try again in a few seconds.`,
+        );
+      }
+
+      if (!leg) {
+        this.logger.warn(`${where}: strike ${strike} ${type} absent from a chain of ${chain.strikes.length} strikes`);
+        throw new NotFoundException(
+          `${instrument.displayName} is not in the live option chain for ${instrument.underlying} ${expiryIso}.`,
+        );
+      }
+
+      // The one case the old message was right about: a real, listed, but
+      // illiquid strike with no premium. Reject rather than fill at ₹0.
+      this.logger.warn(`${where}: strike is listed but has no premium (ltp=${leg.ltp})`);
+      throw new NotFoundException(`No live price for ${instrument.displayName} right now — it has not traded today.`);
+    }
+
+    if (chain.degraded) {
+      // Served from the bridge's retained chain: the premium carries the live
+      // websocket overlay, but nothing confirmed the contract is still listed.
+      // Worth a line next to the fill it priced.
+      this.logger.warn(`getOptionPrice(${instrument.symbol}): priced from a degraded chain (expiry unverified)`);
     }
 
     let marketOpen = false;

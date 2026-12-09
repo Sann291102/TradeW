@@ -15,6 +15,8 @@ import {
   UpstreamGuard,
   WebSocketLike,
   classifyDhanFault,
+  decideDegradedChain,
+  describeDegradedChain,
   isBrokerAddressable,
   isValidPrice,
   isVenueOpen,
@@ -29,6 +31,7 @@ import {
 import {
   describeExpiryResolution,
   liveExpiries,
+  normaliseExpiry,
   resolveActiveExpiry,
   tradingDateIso,
   type ExpiryResolution,
@@ -1680,8 +1683,16 @@ async function main(): Promise<void> {
   const optionChainInFlight = new Map<string, Promise<{ spot: number | null; strikes: OptionStrikeOut[] }>>();
   /** Last non-empty chain per underlying+expiry. A rate-limited or failed
    *  refresh serves this (with live websocket prices overlaid) rather than an
-   *  empty chain — a blank table reads as "the market stopped". */
-  const lastGoodChain = new Map<string, { spot: number | null; strikes: OptionStrikeOut[] }>();
+   *  empty chain — a blank table reads as "the market stopped".
+   *
+   *  Stamped with `at` because one consumer of this map now has to answer
+   *  "how old?" rather than only "is there one?": when the EXPIRY LOOKUP is
+   *  what got shed, `decideDegradedChain` serves this chain without any
+   *  upstream confirmation, and an unbounded version of that would keep
+   *  pricing paper fills off one frozen chain for as long as the fault lasted.
+   *  The refresh paths below are unaffected — they have a live answer in hand
+   *  and only need the last good shape to overlay it onto. */
+  const lastGoodChain = new Map<string, { at: number; payload: { spot: number | null; strikes: OptionStrikeOut[] } }>();
 
   // -------------------------------------------------------------------------
   // Per-contract option index. The scrip master already carries every listed
@@ -2385,14 +2396,14 @@ async function main(): Promise<void> {
                 res.end(
                   JSON.stringify(
                     lastGood
-                      ? { ...withLiveOptionPrices(symbol, expiry, lastGood), ...provenance }
+                      ? { ...withLiveOptionPrices(symbol, expiry, lastGood.payload), ...provenance }
                       : { spot: null, strikes: [], ...provenance },
                   ),
                 );
                 return;
               }
               optionChainCache.set(cacheKey, { at: Date.now(), payload });
-              lastGoodChain.set(cacheKey, payload);
+              lastGoodChain.set(cacheKey, { at: Date.now(), payload });
               // Start streaming this window's strikes so subsequent responses (and
               // the overlay above) carry real-time prices rather than REST-cadence ones.
               ensureOptionSubscription(symbol, expiry, payload.strikes, payload.spot);
@@ -2401,7 +2412,7 @@ async function main(): Promise<void> {
             .catch((err) => {
               const lastGood = lastGoodChain.get(cacheKey);
               if (lastGood) {
-                res.end(JSON.stringify({ ...withLiveOptionPrices(symbol, expiry, lastGood), ...provenance }));
+                res.end(JSON.stringify({ ...withLiveOptionPrices(symbol, expiry, lastGood.payload), ...provenance }));
                 return;
               }
               res.end(
@@ -2416,8 +2427,73 @@ async function main(): Promise<void> {
         })
         .catch((err) => {
           // The expiry list itself could not be read — a named upstream fault,
-          // not a statement about the contract. Reported as a fault so the
-          // consumer keeps the distinction `describeFault` exists to preserve.
+          // not a statement about the contract.
+          //
+          // This is the ONE path on this route that used to answer `strikes: []`
+          // without consulting `lastGoodChain`, and the omission was not
+          // deliberate: the two branches above both fall back, and the
+          // `resolvedExpiry === null` branch refuses on purpose because it has
+          // a definitive answer that the series is dead. Here there is no
+          // answer at all. Five-minute reference data was shed by the breaker
+          // and a warm, healthy chain went unserved with it — which is how a
+          // NIFTY 26050 CE order was rejected as having "no live price" on
+          // 2026-12-08 while the chart showed ₹94.45 and the chain sat in
+          // memory. See `decideDegradedChain` for why it is safe and where it
+          // stops.
+          const tradingDate = tradingDateIso();
+          // Normalised once, here, and used for BOTH the lookup key and the
+          // decision — the canonical resolver owns what a valid expiry is, and
+          // `decideDegradedChain` deliberately does not repeat it.
+          const iso = normaliseExpiry(requestedExpiry);
+          const retained = iso === null ? undefined : lastGoodChain.get(`${symbol}:${iso}`);
+          const decision = decideDegradedChain({
+            expiry: iso,
+            tradingDate,
+            retainedAt: retained?.at ?? null,
+            now: Date.now(),
+          });
+          // Always logged, both ways. A degraded answer that looks identical to
+          // a healthy one on the wire is how this class of bug hides, and the
+          // refusals are what explain a rejected order after the fact — there
+          // was no log at all for the 2026-12-08 failure.
+          // `iso`, not the raw query parameter: the canonical form is what the
+          // cache key and every other log line use, and an unvalidated request
+          // string does not belong in the log verbatim.
+          console.warn(`${describeDegradedChain(symbol, iso ?? 'malformed', decision)} fault=${describeFault(err).fault}`);
+
+          if (decision.serve && retained && iso !== null) {
+            res.end(
+              JSON.stringify({
+                // Live websocket prices are overlaid as usual. The feed is a
+                // separate connection from the REST surface the breaker is
+                // shedding, so these premiums are typically current even though
+                // the chain's shape is a few seconds old. `iso`, not the raw
+                // request: `optionContract` keys the per-contract index on the
+                // canonical form, so an unnormalised date would overlay nothing.
+                ...withLiveOptionPrices(symbol, iso, retained.payload),
+                requestedExpiry,
+                resolvedExpiry: iso,
+                // Honoured exactly as asked — no substitute series can reach
+                // here, because the lookup above is keyed on the REQUESTED
+                // expiry and a rolled-over series simply misses it.
+                expirySource: 'requested',
+                autoRolled: false,
+                tradingDate,
+                // The honest part of the stamp: the exchange's current expiry
+                // list could not be read, so nothing confirmed this contract is
+                // still listed. A client that cares can refuse to act on it.
+                expiryVerified: false,
+                degraded: true,
+                retainedAgeMs: decision.ageMs,
+                expiryFault: describeFault(err),
+              }),
+            );
+            return;
+          }
+
+          // Nothing serveable. Reported as a fault so the consumer keeps the
+          // distinction `describeFault` exists to preserve: "the read failed"
+          // is not "this contract has no price".
           res.end(
             JSON.stringify({
               spot: null,
@@ -2426,6 +2502,7 @@ async function main(): Promise<void> {
               resolvedExpiry: null,
               expirySource: 'none',
               autoRolled: false,
+              degradedRefusal: decision.serve ? null : decision.reason,
               ...describeFault(err),
             }),
           );

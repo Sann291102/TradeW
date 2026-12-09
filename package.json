@@ -30,6 +30,8 @@
     "dev:sentinel": "npm run start:dev -w @tradew/sentinel",
     "dev:sentinel-py": "cd services/sentinel-py && python -m uvicorn app.main:app --reload --port 4011",
     "dev:ai": "npm run start:dev -w @tradew/tradew-ai",
+    "//predev:market-data": "Rebuilds @tradew/market-data when its src/ changed. The bridge is the quietest consumer of any package here: live:server runs under `ts-node -T` (transpile only, so no typecheck at startup) and resolves the package through dist/index.js. Add an export and start the bridge without rebuilding, and the import is `undefined` at runtime with no module error and no type error — the first call that reaches it throws inside whichever handler uses it, while tsc --noEmit and the package's vitest (both reading src/) stay green. Same guard, same reason, as predev:api and predev:sentinel.",
+    "predev:market-data": "npm run build:if-stale -w @tradew/market-data",
     "dev:market-data": "npm run live:server -w @tradew/market-data-service",
     "dev:admin": "npm run dev -w @tradew/admin",
     "ontology:validate": "npm run ontology:validate -w @tradew/sentinel",
