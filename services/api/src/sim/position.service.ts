@@ -4,8 +4,13 @@ import { PrismaService } from '../prisma/prisma.service';
 import { MarketPriceService } from './market-price.service';
 import { SettlementService } from './settlement.service';
 import { computeMargin } from './order.service';
-import { startOfIstDay } from './ist-time.util';
-import { markToMarketChangeToday, sessionOpenUnrealized, todaysWindowStart } from './daily-pnl';
+import { istDayKey, startOfIstDay } from './ist-time.util';
+import {
+  anchoredSessionOpenUnrealized,
+  carriedSessionOpenUnrealized,
+  markToMarketChangeToday,
+  todaysWindowStart,
+} from './daily-pnl';
 
 type PositionWithInstrument = Prisma.PositionGetPayload<{ include: { instrument: true } }>;
 
@@ -164,15 +169,24 @@ export class PositionService {
       },
       select: { sessionOpenAvgPrice: true, sessionOpenMarketPrice: true, sessionOpenQty: true },
     });
+    // The stamp, with no live re-mark — the same function `toDto` runs, so a
+    // row listed by `closed()` and the account total can never disagree about
+    // it. Deliberately NOT re-marked from the feed: a closed position's
+    // contribution to today is settled history, and looking its previous
+    // close up again would let an instrument the feed has since dropped (a
+    // shed expired chain) silently change a figure that is already final.
+    // `executeFill` stamps the real session-open mark at the moment of the
+    // fill for exactly this reason.
     return rows.reduce(
       (total, r) =>
         total +
         markToMarketChangeToday(
           0,
-          sessionOpenUnrealized(
+          anchoredSessionOpenUnrealized(
             r.sessionOpenAvgPrice == null ? null : Number(r.sessionOpenAvgPrice),
             r.sessionOpenMarketPrice == null ? null : Number(r.sessionOpenMarketPrice),
             r.sessionOpenQty,
+            null,
           ),
         ),
       0,
@@ -198,11 +212,13 @@ export class PositionService {
   private async toDto(p: PositionWithInstrument, resetAt: Date | null): Promise<PositionDto> {
     const avgPrice = Number(p.avgPrice);
     let ltp = avgPrice;
+    let previousClose: number | null = null;
     let priceStatus: PositionDto['priceStatus'] = 'stale';
     if (p.quantity !== 0) {
       try {
         const price = await this.marketPrice.getPrice(p.instrument);
         ltp = price.ltp;
+        previousClose = price.previousClose ?? null;
         priceStatus = 'live';
       } catch (err) {
         // Never let one unpriceable symbol break the whole positions list —
@@ -217,15 +233,24 @@ export class PositionService {
     const todaysRealized = await this.todaysRealizedPnl(p.userId, p.instrumentId, p.productType, resetAt);
 
     // Daily P&L = today's realized + the CHANGE in unrealized P&L since the
-    // session-open snapshot (see order.service.ts's sessionOpen* fields) —
-    // isolates today's contribution from P&L carried in from prior sessions.
+    // session open — isolates today's contribution from P&L carried in from
+    // prior sessions. Which baseline that is depends on whether a fill has
+    // touched this row today: the stamped snapshot if one has, and otherwise
+    // the row's own quantity and cost against yesterday's close, because a
+    // row no fill has touched today is still holding exactly what it opened
+    // the session with. Reading the stamp in that second case was a defect of
+    // its own — see carriedSessionOpenUnrealized.
+    const anchoredToday = p.sessionAnchorAt != null && istDayKey(p.sessionAnchorAt) === istDayKey(new Date());
     const mtmChangeToday = markToMarketChangeToday(
       unrealizedPnl,
-      sessionOpenUnrealized(
-        p.sessionOpenAvgPrice == null ? null : Number(p.sessionOpenAvgPrice),
-        p.sessionOpenMarketPrice == null ? null : Number(p.sessionOpenMarketPrice),
-        p.sessionOpenQty,
-      ),
+      anchoredToday
+        ? anchoredSessionOpenUnrealized(
+            p.sessionOpenAvgPrice == null ? null : Number(p.sessionOpenAvgPrice),
+            p.sessionOpenMarketPrice == null ? null : Number(p.sessionOpenMarketPrice),
+            p.sessionOpenQty,
+            previousClose,
+          )
+        : carriedSessionOpenUnrealized(avgPrice, p.quantity, ltp, previousClose),
     );
     const dailyPnl = round2(todaysRealized + mtmChangeToday);
 
@@ -325,6 +350,30 @@ export class PositionService {
         resultId = created.id;
       }
 
+      // KNOWN GAP — a conversion loses the session-open baseline, so a
+      // position carried in from a previous day and converted today reports
+      // its whole carried-in unrealized P&L as today's.
+      //
+      // Neither row left behind can account for it. This one keeps its
+      // snapshot but is excluded from `flattenedTodayMtmChange` (it has no
+      // realized P&L to offset — see that method), and the row the exposure
+      // moved to holds a baseline that covers only what IT was already
+      // holding: `sessionOpenQty: 0` on the create path above, and on the
+      // merge path a snapshot taken before the merge changed its quantity
+      // and cost. Not introduced by the daily-P&L work — the create path has
+      // always stamped a zero baseline — and not fixed by it either.
+      //
+      // The fix, when it is worth making: re-anchor BOTH rows here, each to
+      // its own pre-conversion quantity and cost against a session mark read
+      // before this transaction opens (and only where `sessionAnchorAt` is
+      // not already today, the same test `executeFill` applies), then count
+      // `CONVERTED` alongside `FLATTENED` in the removal term. The source
+      // row's baseline is then subtracted exactly once and the target's
+      // survives the merge, which is the whole of the arithmetic. Deliberately
+      // left out of the session-mark change rather than bundled into it:
+      // `convert` is a relabelling dialog, it already documents giving up a
+      // pending `settlesAt`, and widening that change to reach it would have
+      // put a second, differently-shaped fix in the same transaction.
       await tx.position.update({
         where: { id: source.id },
         data: { quantity: 0, marginUsed: 0, settlesAt: null, closeReason: 'CONVERTED' },
