@@ -4,6 +4,11 @@ import { useState } from 'react';
 import { Badge, Card, Skeleton, cn } from '@tradew/ui';
 import { newsTime } from '@/lib/news';
 import { useNews } from '@/lib/query/useNews';
+import { HeadlineLink } from '@/components/news/HeadlineLink';
+import { useDhanLiveFeed } from '@/lib/hooks/useDhanLiveFeed';
+import { directionClass, directionOf, toDisplayRow } from '@/lib/markets/quoteDisplay';
+import type { DhanLiveQuote } from '@/lib/dhanLiveFeed';
+import { pctOrDash } from '@/lib/format';
 
 /**
  * Market News — real headlines from Indian financial newswires.
@@ -22,12 +27,104 @@ const CATEGORY_TONE: Record<string, 'neutral' | 'brand' | 'warning'> = {
   STOCKS: 'brand',
   BUSINESS: 'neutral',
   ECONOMY: 'warning',
+  // Reachable only via Dhan's categories (see DHAN_CATEGORY in news.service).
+  COMMODITIES: 'neutral',
+  GLOBAL: 'neutral',
+  POLICY: 'warning',
 };
+
+/**
+ * The four cards in Market Snapshot, named by the bridge's index symbols.
+ *
+ * `displayName` is NOT used for the caption: the bridge calls them "Nifty 50",
+ * "BSE Sensex", "Nifty Bank" and "India VIX", and this grid wants the short
+ * upper-case forms the rest of the page uses.
+ */
+const SNAPSHOT_INDICES: { symbol: string; label: string }[] = [
+  { symbol: 'NIFTY', label: 'NIFTY 50' },
+  { symbol: 'SENSEX', label: 'SENSEX' },
+  { symbol: 'BANKNIFTY', label: 'NIFTY BANK' },
+  { symbol: 'INDIAVIX', label: 'INDIA VIX' },
+];
+
+/** Short tile captions for the sector grid. The bridge already sends these as
+ *  `displayName` for the eight sector instruments; Nifty Bank arrives under
+ *  its headline-index name, so it is shortened here. */
+const SECTOR_LABEL: Record<string, string> = { BANKNIFTY: 'BANKING' };
+
+/**
+ * "As on <date>, <time>" taken from the DATA, never from the clock.
+ *
+ * The card previously read "As on 05 Jun 2025, 3:30 PM" — a string literal,
+ * six months stale, sitting above four hardcoded prices. Using `new Date()`
+ * instead would have been a different lie: it would stamp the moment of RENDER
+ * onto numbers that are a carried-forward previous close whenever the market
+ * is shut. So the label reports when the feed last observed these quotes.
+ */
+function observedAt(quotes: DhanLiveQuote[]): string | null {
+  const stamps = quotes
+    .map((q) => (q.updatedAt ? Date.parse(q.updatedAt) : NaN))
+    .filter((t) => Number.isFinite(t));
+  if (stamps.length === 0) return null;
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(new Date(Math.max(...stamps)));
+}
+
+/** The shared "the feed is not answering" note, so both widgets say the same
+ *  thing rather than one of them quietly keeping yesterday's numbers. */
+function FeedUnavailable({ what }: { what: string }) {
+  return (
+    <p className="py-3 text-center text-xs leading-relaxed text-faint">
+      {what} is unavailable — the market-data feed could not be reached.
+    </p>
+  );
+}
 
 export function NewsClient() {
   const [activeCat, setActiveCat] = useState<string>('All News');
   // Shares one cached request with the dashboard card and the terminal panel.
   const { items, error, refetch } = useNews();
+  // The same shared bridge connection the ticker and dashboard already use —
+  // no extra request for these two widgets.
+  const { quotes, sectors, status } = useDhanLiveFeed();
+
+  const feedDown = status === 'unreachable';
+  const snapshotRows = quotes
+    ? SNAPSHOT_INDICES.map(({ symbol, label }) => {
+        const quote = quotes.find((q) => q.symbol === symbol);
+        return { symbol, label, row: quote ? toDisplayRow(quote) : null };
+      })
+    : null;
+  const observed = quotes ? observedAt(quotes) : null;
+
+  // A snapshot arrived but carries no `sectors` key: the bridge is a build
+  // older than this feature. That is "unavailable", NOT "still loading" —
+  // without this the grid would spin forever against a bridge that is
+  // otherwise perfectly healthy, until someone restarted it.
+  const sectorsUnsupported = quotes !== null && sectors === null;
+
+  // Best-performing sector first. Unknown moves sort last rather than being
+  // treated as 0% — a sector with no price is not a flat sector.
+  const sectorRows = sectors
+    ? [...sectors]
+        .sort((a, b) => {
+          const av = typeof a.changePct === 'number' ? a.changePct : Number.NEGATIVE_INFINITY;
+          const bv = typeof b.changePct === 'number' ? b.changePct : Number.NEGATIVE_INFINITY;
+          return bv - av;
+        })
+        .map((q) => ({
+          symbol: q.symbol,
+          label: SECTOR_LABEL[q.symbol] ?? q.displayName.toUpperCase(),
+          changePct: q.changePct,
+        }))
+    : null;
 
   const categories = ['All News', 'Market', 'Economy', 'Stocks', 'Commodities', 'Global', 'Policy', 'Results'];
 
@@ -115,14 +212,13 @@ export function NewsClient() {
                           </Badge>
                           <span className="text-[10.5px] text-faint">{newsTime(n.publishedAt)}</span>
                         </div>
-                        <a
-                          href={n.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="mt-1 block text-sm font-bold leading-snug text-text transition-colors hover:text-teal"
+                        <HeadlineLink
+                          url={n.url}
+                          className="mt-1 block text-sm font-bold leading-snug text-text transition-colors"
+                          linkClassName="hover:text-teal"
                         >
                           {n.title}
-                        </a>
+                        </HeadlineLink>
                         {n.summary && <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted">{n.summary}</p>}
                       </div>
                       <div className="mt-2 flex items-center justify-between text-[11px] text-faint">
@@ -142,75 +238,75 @@ export function NewsClient() {
 
         {/* Right column: Right Rail Widgets */}
         <div className="space-y-4">
-          {/* Market Snapshot */}
-          <Card title="Market Snapshot" subtitle="As on 05 Jun 2025, 3:30 PM">
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <div className="rounded-lg border border-border/80 bg-bg p-2">
-                <div className="text-[10px] text-faint">NIFTY 50</div>
-                <div className="font-mono font-bold text-text">24,834.85</div>
-                <div className="text-[10px] font-bold text-down">-0.12%</div>
+          {/* Market Snapshot — live, from the Dhan bridge */}
+          <Card
+            title="Market Snapshot"
+            subtitle={observed ? `As on ${observed}` : undefined}
+          >
+            {feedDown || (quotes && snapshotRows && snapshotRows.every((r) => !r.row)) ? (
+              <FeedUnavailable what="The market snapshot" />
+            ) : !snapshotRows ? (
+              <div className="grid grid-cols-2 gap-2">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <Skeleton key={i} className="h-[58px] w-full" />
+                ))}
               </div>
-              <div className="rounded-lg border border-border/80 bg-bg p-2">
-                <div className="text-[10px] text-faint">SENSEX</div>
-                <div className="font-mono font-bold text-text">78,581.00</div>
-                <div className="text-[10px] font-bold text-down">-0.60%</div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {snapshotRows.map(({ symbol, label, row }) => (
+                  <div key={symbol} className="rounded-lg border border-border/80 bg-bg p-2">
+                    <div className="text-[10px] text-faint">{label}</div>
+                    <div className="font-mono font-bold text-text">{row ? row.price : '—'}</div>
+                    <div
+                      className={cn(
+                        'text-[10px] font-bold',
+                        directionClass(row ? row.direction : 'neutral'),
+                      )}
+                    >
+                      {row ? row.changePctText : '—'}
+                    </div>
+                  </div>
+                ))}
               </div>
-              <div className="rounded-lg border border-border/80 bg-bg p-2">
-                <div className="text-[10px] text-faint">NIFTY BANK</div>
-                <div className="font-mono font-bold text-text">52,134.30</div>
-                <div className="text-[10px] font-bold text-up">+0.32%</div>
-              </div>
-              <div className="rounded-lg border border-border/80 bg-bg p-2">
-                <div className="text-[10px] text-faint">INDIA VIX</div>
-                <div className="font-mono font-bold text-text">12.06</div>
-                <div className="text-[10px] font-bold text-down">-1.07%</div>
-              </div>
-            </div>
+            )}
             <a href="/markets" className="mt-3 block text-center text-xs font-bold text-teal hover:underline">
               View More Market Data →
             </a>
           </Card>
 
-          {/* Top Sectors 3x3 */}
-          <Card title="Top Sectors" subtitle="NIFTY 500">
-            <div className="grid grid-cols-3 gap-1.5 text-center text-xs">
-              <div className="rounded-md bg-up-bg p-2">
-                <div className="text-[10px] font-bold text-text">IT</div>
-                <div className="text-[10.5px] font-bold text-up">+1.25%</div>
+          {/* Top Sectors — live NSE sectoral indices, best first */}
+          <Card title="Top Sectors" subtitle="NSE sectoral indices">
+            {feedDown || sectorsUnsupported || (sectorRows && sectorRows.length === 0) ? (
+              <FeedUnavailable what="Sector performance" />
+            ) : !sectorRows ? (
+              <div className="grid grid-cols-3 gap-1.5">
+                {Array.from({ length: 9 }).map((_, i) => (
+                  <Skeleton key={i} className="h-[46px] w-full" />
+                ))}
               </div>
-              <div className="rounded-md bg-up-bg p-2">
-                <div className="text-[10px] font-bold text-text">FMCG</div>
-                <div className="text-[10.5px] font-bold text-up">+0.68%</div>
+            ) : (
+              <div className="grid grid-cols-3 gap-1.5 text-center text-xs">
+                {sectorRows.map((sector) => {
+                  const direction = directionOf(sector.changePct);
+                  return (
+                    <div
+                      key={sector.symbol}
+                      className={cn(
+                        'rounded-md p-2',
+                        direction === 'up' ? 'bg-up-bg' : direction === 'down' ? 'bg-down-bg' : 'bg-bg',
+                      )}
+                    >
+                      <div className="truncate text-[10px] font-bold text-text" title={sector.label}>
+                        {sector.label}
+                      </div>
+                      <div className={cn('text-[10.5px] font-bold', directionClass(direction))}>
+                        {pctOrDash(sector.changePct)}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="rounded-md bg-up-bg p-2">
-                <div className="text-[10px] font-bold text-text">PHARMA</div>
-                <div className="text-[10.5px] font-bold text-up">+0.32%</div>
-              </div>
-              <div className="rounded-md bg-down-bg p-2">
-                <div className="text-[10px] font-bold text-text">BANKING</div>
-                <div className="text-[10.5px] font-bold text-down">-0.24%</div>
-              </div>
-              <div className="rounded-md bg-down-bg p-2">
-                <div className="text-[10px] font-bold text-text">AUTO</div>
-                <div className="text-[10.5px] font-bold text-down">-0.37%</div>
-              </div>
-              <div className="rounded-md bg-down-bg p-2">
-                <div className="text-[10px] font-bold text-text">METAL</div>
-                <div className="text-[10.5px] font-bold text-down">-0.68%</div>
-              </div>
-              <div className="rounded-md bg-down-bg p-2">
-                <div className="text-[10px] font-bold text-text">REALTY</div>
-                <div className="text-[10.5px] font-bold text-down">-1.02%</div>
-              </div>
-              <div className="rounded-md bg-down-bg p-2">
-                <div className="text-[10px] font-bold text-text">MEDIA</div>
-                <div className="text-[10.5px] font-bold text-down">-1.28%</div>
-              </div>
-              <div className="rounded-md bg-down-bg p-2">
-                <div className="text-[10px] font-bold text-text">PSU BANK</div>
-                <div className="text-[10.5px] font-bold text-down">-1.45%</div>
-              </div>
-            </div>
+            )}
           </Card>
 
           {/* Trending Topics */}

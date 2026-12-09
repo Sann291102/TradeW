@@ -57,6 +57,21 @@ export interface DhanLiveSnapshot {
   stocks: DhanLiveQuote[];
   etfs: DhanLiveQuote[];
   commodities: DhanLiveQuote[];
+  /**
+   * The NSE sectoral indices (NIFTY IT, FMCG, PHARMA, AUTO, METAL, REALTY,
+   * MEDIA, PSU BANK, plus Nifty Bank, which is both a headline index and the
+   * Banking sector).
+   *
+   * OPTIONAL, and it must stay optional. A bridge built before 2026-12-09
+   * does not send this key, and the owner's bridge is whatever build is
+   * running until it is restarted — so a consumer that assumes an array here
+   * would crash the page against a perfectly healthy older bridge rather than
+   * showing one widget as unavailable.
+   *
+   * Kept apart from `indices` on purpose: that array is "the headline index
+   * strip" to a dozen surfaces, and in services/api it prices orders.
+   */
+  sectors?: DhanLiveQuote[];
 }
 
 export async function fetchDhanQuotes(): Promise<DhanLiveSnapshot> {

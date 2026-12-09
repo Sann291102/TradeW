@@ -15,8 +15,17 @@ import { validateFeedUrl } from './feed-url';
  * on this plan (404, verified 2026-07-28). RSS is the honest keyless option and
  * these are the wires Indian traders actually read.
  *
+ * Dhan's own `/data/newsheadline` was added alongside them (2026-12-09) — read
+ * through the live-feed bridge, which holds the broker credential and the
+ * shared Data-API rate budget. It is ONE MORE SOURCE, never the only one: the
+ * endpoint is on Dhan's Pro Traders Plan, so an account without it simply
+ * contributes nothing and the newswires carry the page unchanged. Its items
+ * carry no permalink, which is why `url` below is nullable.
+ *
  * NOT classified, scored or ranked. Headlines are passed through with their
- * source and timestamp, newest first. `packages/ai-core` contains a 13-category
+ * source and timestamp, newest first. Dhan ships an `overallSentiment` on every
+ * item; the bridge drops it before it ever reaches this service, for the reason
+ * in the next paragraph. `packages/ai-core` contains a 13-category
  * LLM news classifier and the schema has a NewsEvent model, but wiring either
  * would mean the platform asserting what a headline MEANS for an instrument —
  * a short step from a recommendation, and it needs its own compliance review
@@ -57,7 +66,17 @@ export interface NewsItemDto {
   id: string;
   title: string;
   summary: string;
-  url: string;
+  /**
+   * The publisher's permalink, or null when the source publishes none.
+   *
+   * Nullable because of Dhan: its news API returns a headline and a body with
+   * no link to anything. The alternative — synthesising a URL, or dropping
+   * every Dhan item — would be inventing a destination or discarding real
+   * news. Clients MUST render a null as plain text rather than an anchor; an
+   * `<a href={undefined}>` is a link to the current page, which is a worse lie
+   * than no link at all.
+   */
+  url: string | null;
   publishedAt: string;
   category: string;
   publisher: string;
@@ -68,6 +87,52 @@ export interface NewsItemDto {
 const CACHE_TTL_MS = 5 * 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
 const MAX_ITEMS = 60;
+
+/** The live-feed bridge, which owns the Dhan credential. Same env var every
+ *  other services/api consumer of the bridge reads (see DhanBridgeSource). */
+const BRIDGE_URL = (process.env.DHAN_LIVE_URL || 'http://localhost:4600').replace(/\/$/, '');
+
+/**
+ * Dhan's category enums mapped onto the badge vocabulary this feed already
+ * speaks (MARKETS / STOCKS / BUSINESS / ECONOMY, plus the pills the /news page
+ * offers but nothing filled until now: COMMODITIES, GLOBAL, POLICY).
+ *
+ * Mapped rather than passed through because the page filters with a substring
+ * match on this string: raw `COMPANIES` matches none of the pills, so those
+ * items would have been invisible under every filter except "All News".
+ */
+const DHAN_CATEGORY: Record<string, string> = {
+  COMPANIES: 'STOCKS',
+  EQUITY_MARKETS: 'MARKETS',
+  DEBT_MARKETS: 'MARKETS',
+  IPO: 'MARKETS',
+  CURRENCY: 'MARKETS',
+  CRYPTOCURRENCIES: 'MARKETS',
+  INVESTMENT_IDEAS: 'MARKETS',
+  MUTUAL_FUNDS: 'MARKETS',
+  COMMODITIES: 'COMMODITIES',
+  GLOBAL: 'GLOBAL',
+  INTERNATIONAL_TRADE: 'GLOBAL',
+  INDIAN_ECONOMY: 'ECONOMY',
+  GLOBAL_ECONOMY: 'ECONOMY',
+  GOVERNMENT_POLICY_AND_REGULATION: 'POLICY',
+  INFRASTRUCTURE: 'BUSINESS',
+  REAL_ESTATE: 'BUSINESS',
+  STARTUPS: 'BUSINESS',
+  TECHNOLOGY: 'BUSINESS',
+};
+
+/** One item as the bridge's `/news` route publishes it. Sentiment is already
+ *  dropped there — see that route's header. */
+interface BridgeNewsItem {
+  id: string;
+  title: string;
+  summary: string;
+  publishedAt: string;
+  category: string;
+  stockName: string | null;
+  symbol: string | null;
+}
 
 @Injectable()
 export class NewsService {
@@ -80,7 +145,10 @@ export class NewsService {
     }
 
     // One slow or dead publisher must not take the whole feed down with it.
-    const settled = await Promise.allSettled(FEEDS.map((f) => this.loadFeed(f)));
+    // Dhan rides in the same list: it is a source, not a special case, so an
+    // account without the Pro Traders Plan costs exactly one rejected promise.
+    const sources = [...FEEDS.map((f) => () => this.loadFeed(f)), () => this.loadDhanNews()];
+    const settled = await Promise.allSettled(sources.map((run) => run()));
     const items = settled
       .filter((r): r is PromiseFulfilledResult<NewsItemDto[]> => r.status === 'fulfilled')
       .flatMap((r) => r.value);
@@ -88,19 +156,26 @@ export class NewsService {
     const failures = settled.filter((r) => r.status === 'rejected').length;
     if (items.length === 0) {
       throw new ServiceUnavailableException(
-        `No market news available — all ${FEEDS.length} newswires were unreachable.`,
+        `No market news available — all ${sources.length} news sources were unreachable.`,
       );
     }
-    if (failures > 0) this.logger.warn(`${failures}/${FEEDS.length} news feeds failed; serving the rest`);
+    if (failures > 0) this.logger.warn(`${failures}/${sources.length} news sources failed; serving the rest`);
 
-    // Newest first across all sources, de-duplicated by URL (the same story is
-    // routinely carried by more than one of these feeds).
+    // Newest first across all sources, de-duplicated by ID.
+    //
+    // This used to de-duplicate on `url`, which worked only while every item
+    // had one: Dhan publishes no permalink, so every Dhan headline shares the
+    // same null "URL" and the whole set would have collapsed to a single item.
+    // `id` is unique per item from every source (the publisher's guid, the
+    // validated link, or the composite the bridge builds), and the same story
+    // carried by two RSS feeds still de-duplicates because both carry the
+    // publisher's own guid — or, failing that, the identical link as the id.
     const seen = new Set<string>();
     const merged = items
       .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
       .filter((i) => {
-        if (seen.has(i.url)) return false;
-        seen.add(i.url);
+        if (seen.has(i.id)) return false;
+        seen.add(i.id);
         return true;
       })
       .slice(0, MAX_ITEMS);
@@ -120,6 +195,53 @@ export class NewsService {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return parseRss(await res.text(), feed);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Dhan's own headlines, via the bridge's `/news` route.
+   *
+   * THROWS on a fault so the caller counts it as a failed source, exactly like
+   * an unreachable newswire. The one case that is not a fault is an empty
+   * list: Dhan answered and had nothing, which is an answer.
+   *
+   * A `fault` in the body is the bridge naming an upstream problem — most
+   * likely `auth` on an account without the Pro Traders Plan. That is logged
+   * once per cache miss (so at most every five minutes, not per request) and
+   * is otherwise unremarkable: the page is still full of newswire headlines.
+   */
+  private async loadDhanNews(): Promise<NewsItemDto[]> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${BRIDGE_URL}/news?limit=50`, { signal: controller.signal });
+      if (!res.ok) throw new Error(`bridge HTTP ${res.status}`);
+      const body = (await res.json()) as { items?: BridgeNewsItem[]; fault?: string; error?: string };
+
+      if (body.fault) {
+        this.logger.warn(
+          `Dhan news unavailable (${body.fault}): ${body.error ?? 'no detail'} — serving newswires only. ` +
+            `/data/newsheadline needs an active Data API subscription on the Pro Traders Plan.`,
+        );
+        throw new Error(`dhan news ${body.fault}`);
+      }
+      if (!Array.isArray(body.items)) throw new Error('bridge returned no news array');
+
+      return body.items.map((item) => ({
+        id: item.id,
+        // Dhan names the stock separately from the headline. Prefixing it is
+        // the publisher's own convention on a company item and makes a bare
+        // "Q2 profit rises 14%" legible in a mixed list.
+        title: item.stockName && !item.title.includes(item.stockName) ? `${item.stockName}: ${item.title}` : item.title,
+        summary: item.summary,
+        // No permalink exists. See NewsItemDto.url — null, never a stand-in.
+        url: null,
+        publishedAt: item.publishedAt,
+        category: DHAN_CATEGORY[item.category] ?? 'MARKETS',
+        publisher: 'Dhan',
+      }));
     } finally {
       clearTimeout(timer);
     }

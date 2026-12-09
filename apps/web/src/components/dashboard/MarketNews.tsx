@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { Card, Badge, Skeleton, EmptyState } from '@tradew/ui';
 import { newsTime } from '@/lib/news';
 import { useNews } from '@/lib/query/useNews';
+import { HeadlineLink } from '@/components/news/HeadlineLink';
 
 const CATEGORY_TONE: Record<string, 'neutral' | 'brand' | 'warning'> = {
   MARKETS: 'brand',
@@ -58,11 +59,10 @@ export function MarketNews() {
         <ul className="divide-y divide-border">
           {items.map((n) => (
             <li key={n.id} className="py-2 first:pt-0 last:pb-0">
-              <a
-                href={n.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="group block rounded-lg px-1 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+              <HeadlineLink
+                url={n.url}
+                className="group block rounded-lg px-1 py-0.5"
+                linkClassName="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
               >
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={CATEGORY_TONE[n.category] ?? 'neutral'} className="px-1.5 py-0 text-[9px]">
@@ -73,7 +73,7 @@ export function MarketNews() {
                 <div className="mt-1 font-mono text-[10px] tabular-nums text-faint">
                   {newsTime(n.publishedAt)} · {n.publisher}
                 </div>
-              </a>
+              </HeadlineLink>
             </li>
           ))}
         </ul>

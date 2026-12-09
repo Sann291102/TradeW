@@ -251,6 +251,44 @@ const INDEX_INSTRUMENTS: InstrumentMeta[] = [
 ];
 
 /**
+ * The NSE sectoral indices, streamed as their own group.
+ *
+ * ── WHY A SEPARATE GROUP AND NOT MORE `INDEX_INSTRUMENTS` ──────────────────
+ *
+ * `indices` is consumed as "the headline index strip" by a dozen surfaces —
+ * the scrolling Ticker, IndexOverview, DashboardHero, MarketsWorkspace,
+ * ChartPanel — and, in services/api, by `market-price.service`, which prices
+ * ORDERS from it. Appending nine sector indices there would silently push
+ * NIFTY METAL into the ticker and into the order-pricing map, which is a
+ * change nobody asked for in either place. A new group is additive: a surface
+ * sees sector rows only by asking for them.
+ *
+ * `BANKNIFTY` is deliberately ABSENT from this list even though Banking is one
+ * of the nine tiles. It is already tracked as a headline index, and a second
+ * entry would mean a second websocket subscription and a second copy of the
+ * same quote under a different key. `snapshot()` lends the existing index quote
+ * to the sectors group instead — one subscription, shown in two places.
+ *
+ * Symbols are Dhan's own IDX_I trading symbols (verified against
+ * api-scrip-master.csv, 2026-12-09); security ids are resolved live from the
+ * master at boot rather than hardcoded, so a re-numbered index does not need a
+ * code change. `label` is the short tile caption the UI shows.
+ */
+const SECTOR_INDEX_SYMBOLS: { tradingSymbol: string; label: string }[] = [
+  { tradingSymbol: 'NIFTYIT', label: 'IT' },
+  { tradingSymbol: 'NIFTY FMCG', label: 'FMCG' },
+  { tradingSymbol: 'NIFTY PHARMA', label: 'PHARMA' },
+  { tradingSymbol: 'NIFTY AUTO', label: 'AUTO' },
+  { tradingSymbol: 'NIFTY METAL', label: 'METAL' },
+  { tradingSymbol: 'NIFTY REALTY', label: 'REALTY' },
+  { tradingSymbol: 'NIFTY MEDIA', label: 'MEDIA' },
+  { tradingSymbol: 'NIFTY PSU BANK', label: 'PSU BANK' },
+];
+
+/** The headline index that doubles as the Banking sector tile. */
+const BANKING_SECTOR_INDEX = 'BANKNIFTY';
+
+/**
  * The NSE F&O-eligible stock universe — same list (and source: NSE's
  * `NSE_FO_SosScheme.csv` strike-scheme export) as
  * `apps/web/src/lib/mock/foUniverse.ts`. Duplicated rather than imported:
@@ -342,6 +380,9 @@ interface ResolvedUniverse {
   stocks: InstrumentMeta[];
   etfs: InstrumentMeta[];
   commodities: InstrumentMeta[];
+  /** The NSE sectoral indices (see SECTOR_INDEX_SYMBOLS), resolved from the
+   *  master. `displayName` is the short tile caption, not Dhan's long name. */
+  sectors: InstrumentMeta[];
   /** Every NSE index / equity row from the master, keyed by trading symbol —
    *  the full market, not the curated live-feed subset below. Used to
    *  resolve option-chain underlyings for ANY symbol dynamically (see
@@ -479,8 +520,31 @@ function resolveUniverse(rows: ScripMasterRow[]): ResolvedUniverse {
     commodityRowBySymbol.set(underlying.symbol, front);
   }
 
-  console.log(`[scrip-master] resolved ${stocks.length}/${FO_STOCK_SYMBOLS.length + LEGACY_STOCK_ALIASES.length} stocks, ${etfs.length} ETFs, ${commodities.length}/${COMMODITY_UNDERLYINGS.length} commodities, ${indexBySymbol.size} indices and ${equityBySymbol.size} equities available for option-chain lookup, ${derivativeLotSizeByUnderlying.size} derivative lot sizes`);
-  return { stocks, etfs, commodities, indexBySymbol, equityBySymbol, etfBySymbol, commodityRowBySymbol, derivativeLotSizeByUnderlying };
+  // Sectoral indices, resolved by trading symbol like everything else rather
+  // than carrying hardcoded security ids. One that the master does not list is
+  // SKIPPED with a warning: a missing tile is honest, a guessed security id
+  // would stream some other index's ticks under a sector's name.
+  const sectors: InstrumentMeta[] = [];
+  const sectorsNotFound: string[] = [];
+  for (const sector of SECTOR_INDEX_SYMBOLS) {
+    const row = indexBySymbol.get(sector.tradingSymbol.toUpperCase());
+    if (!row) {
+      sectorsNotFound.push(sector.tradingSymbol);
+      continue;
+    }
+    sectors.push({
+      symbol: sector.tradingSymbol.toUpperCase(),
+      displayName: sector.label,
+      securityId: row.securityId,
+      exchangeSegment: 'IDX_I',
+    });
+  }
+  if (sectorsNotFound.length > 0) {
+    console.warn(`[scrip-master] ${sectorsNotFound.length} sector index/indices not found in the master (skipped): ${sectorsNotFound.join(', ')}`);
+  }
+
+  console.log(`[scrip-master] resolved ${stocks.length}/${FO_STOCK_SYMBOLS.length + LEGACY_STOCK_ALIASES.length} stocks, ${etfs.length} ETFs, ${commodities.length}/${COMMODITY_UNDERLYINGS.length} commodities, ${sectors.length}/${SECTOR_INDEX_SYMBOLS.length} sector indices, ${indexBySymbol.size} indices and ${equityBySymbol.size} equities available for option-chain lookup, ${derivativeLotSizeByUnderlying.size} derivative lot sizes`);
+  return { stocks, etfs, commodities, sectors, indexBySymbol, equityBySymbol, etfBySymbol, commodityRowBySymbol, derivativeLotSizeByUnderlying };
 }
 
 interface LiveQuote {
@@ -539,7 +603,7 @@ const lastPrices = new LastPriceStore();
 const metaByKey = new Map<string, { meta: InstrumentMeta; kind: QuoteKind }>();
 const sseClients = new Set<http.ServerResponse>();
 
-type QuoteKind = 'index' | 'stock' | 'etf' | 'commodity';
+type QuoteKind = 'index' | 'stock' | 'etf' | 'commodity' | 'sector';
 
 /**
  * Where the last valid prices are kept between runs.
@@ -705,14 +769,23 @@ function snapshot() {
   const stocks: LiveQuote[] = [];
   const etfs: LiveQuote[] = [];
   const commodities: LiveQuote[] = [];
+  const sectors: LiveQuote[] = [];
   for (const [key, { kind }] of metaByKey) {
     const quote = liveQuoteFor(key);
     if (!quote) continue;
     if (kind === 'index') indices.push(quote);
     else if (kind === 'stock') stocks.push(quote);
     else if (kind === 'etf') etfs.push(quote);
+    else if (kind === 'sector') sectors.push(quote);
     else commodities.push(quote);
   }
+  // Nifty Bank is a headline index AND the Banking sector index. It is
+  // subscribed once, as an index, and lent to the sectors group here rather
+  // than tracked twice — see SECTOR_INDEX_SYMBOLS. Its `displayName` stays
+  // "Nifty Bank"; the sector tile's short caption is the client's business,
+  // which already has to shorten "Nifty Bank" for a 3-across grid anyway.
+  const banking = liveQuoteFor(`index:${BANKING_SECTOR_INDEX}`);
+  if (banking) sectors.push(banking);
   // The top-level flag stays NSE, deliberately. Its two consumers in
   // services/api are `getOptionPrice` (NSE/BSE index options, correct) and
   // `feedFreshness` (which asks "should ticks be advancing", and the index feed
@@ -720,7 +793,7 @@ function snapshot() {
   // `marketStatus`, which is now venue-correct — a single scalar cannot answer
   // "is the market open" once the snapshot spans two exchanges with different
   // sessions, and pretending it can is the bug fixed above.
-  return { marketOpen: isMarketOpen(), indices, stocks, etfs, commodities };
+  return { marketOpen: isMarketOpen(), indices, sectors, stocks, etfs, commodities };
 }
 
 function broadcast() {
@@ -1483,6 +1556,131 @@ const companyInfoGuard = new UpstreamGuard<CompanyInfoOut | null>({
   isOpen: upstreamBreaker,
 });
 
+/**
+ * Live news headlines from Dhan's `/data/newsheadline`.
+ *
+ * ── WHY THE BRIDGE AND NOT services/api ───────────────────────────────────
+ *
+ * This process already holds the Dhan credential (see `dhan-credential.ts`)
+ * and already owns the shared Data-API rate budget. services/api holds
+ * neither, so having IT call Dhan directly would mean a second copy of the
+ * credential and a second, uncoordinated consumer of the same 5 req/sec.
+ * `NewsService` fetches this route over localhost instead.
+ *
+ * ── THE ENTITLEMENT CAVEAT ────────────────────────────────────────────────
+ *
+ * `/data/newsheadline` is documented as a **Pro Traders Plan** endpoint. An
+ * account without it gets a 4xx, which is why this call sets
+ * `credentialHealthSignal: false`: a refusal here says nothing about whether
+ * the token is alive, and marking the process-wide credential bad would take
+ * quotes, candles and option chains down with it over a plan the account
+ * never had. The route reports the fault and the newswire feeds carry on —
+ * Dhan is one more source in `NewsService`, never the only one.
+ *
+ * Five minutes matches the RSS cache in `NewsService`: headlines move on the
+ * order of minutes, and polling faster only re-reads the same list.
+ */
+const NEWS_TTL_MS = 5 * 60_000;
+const newsGuard = new UpstreamGuard<DhanNewsItemOut[]>({
+  ttlMs: NEWS_TTL_MS,
+  isOpen: upstreamBreaker,
+});
+
+/**
+ * One headline, as this bridge publishes it.
+ *
+ * `overallSentiment` is read off the wire and DELIBERATELY NOT carried. Dhan
+ * labels each item BULLISH/BEARISH/NEUTRAL for a named stock, and republishing
+ * that is the platform asserting what a headline MEANS for an instrument — a
+ * short step from a recommendation, and the exact thing `NewsService`'s header
+ * says needs a compliance review before it goes near a user. Reporting what
+ * was published is not that. If the review ever happens, the field is one line
+ * away; until then it must not leak through by accident.
+ */
+interface DhanNewsItemOut {
+  id: string;
+  title: string;
+  summary: string;
+  /** ISO-8601. Dhan sends a naive "YYYY-MM-DD HH:mm:ss" in IST. */
+  publishedAt: string;
+  /** Dhan's own category enum, e.g. COMPANIES / EQUITY_MARKETS / IPO. */
+  category: string;
+  /** The stock the item is about, when it names one. */
+  stockName: string | null;
+  symbol: string | null;
+}
+
+/**
+ * Dhan's `publishDate` carries NO timezone — "2026-11-13 10:42:00" — and it is
+ * exchange-local, i.e. IST. `new Date(...)` on that string is parsed as the
+ * SERVER's local time, so the same headline would be stamped differently on a
+ * laptop in Mumbai and a container in UTC, and on the latter every item would
+ * read five and a half hours early. IST has no DST and India has one civil
+ * offset, so the correct conversion is a fixed +05:30 — stated here rather
+ * than inherited from wherever the process happens to run.
+ */
+function istTimestampToIso(raw: string): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw.trim());
+  if (!match) return null;
+  const [, y, mo, d, h, mi, sec] = match;
+  const parsed = new Date(`${y}-${mo}-${d}T${h}:${mi}:${sec ?? '00'}+05:30`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+async function fetchDhanNews(limit: number): Promise<DhanNewsItemOut[]> {
+  const json = (await dhanPost(
+    '/data/newsheadline',
+    {
+      dhanClientId: process.env.DHAN_CLIENT_ID ?? '',
+      categories: ['ALL'],
+      limit,
+    },
+    // Pro Traders Plan endpoint — see the guard's header. A refusal here is
+    // not evidence that the credential is dead.
+    { credentialHealthSignal: false },
+  )) as { data?: { latestNews?: unknown } } | null;
+
+  const latest = json?.data?.latestNews;
+  if (!Array.isArray(latest)) return [];
+
+  const out: DhanNewsItemOut[] = [];
+  for (const entry of latest) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as Record<string, unknown>;
+    const newsObject = (row.newsObject ?? {}) as Record<string, unknown>;
+
+    const title = typeof newsObject.title === 'string' ? newsObject.title.trim() : '';
+    // A headline with no title is not renderable, and inventing one from the
+    // body would be writing the news rather than reporting it.
+    if (!title) continue;
+
+    const publishedRaw = typeof row.publishDate === 'string' ? row.publishDate : '';
+    const publishedAt = publishedRaw ? istTimestampToIso(publishedRaw) : null;
+    // An item whose timestamp cannot be read is DROPPED rather than stamped
+    // with `now`: these are merged newest-first with the newswires, so a
+    // fabricated "now" would not just be wrong, it would sort itself to the
+    // top of the page.
+    if (!publishedAt) continue;
+
+    const symbol = typeof row.smSymbol === 'string' && row.smSymbol.trim() ? row.smSymbol.trim() : null;
+    const stockName = typeof row.stockName === 'string' && row.stockName.trim() ? row.stockName.trim() : null;
+
+    out.push({
+      // Dhan publishes no id and no permalink, so identity is composed from
+      // the fields that do distinguish an item. `NewsService` de-duplicates on
+      // this, which is why it must not collapse across different headlines.
+      id: `dhan:${publishedAt}:${symbol ?? 'mkt'}:${title.slice(0, 80)}`,
+      title,
+      summary: typeof newsObject.text === 'string' ? newsObject.text.trim().slice(0, 400) : '',
+      publishedAt,
+      category: typeof row.category === 'string' ? row.category : 'ALL',
+      stockName,
+      symbol,
+    });
+  }
+  return out;
+}
+
 /** Dhan's `CO`/`RATIOS`/`SHP` sections, verbatim — every value a string, as
  *  the vendor sends them. Nothing is coerced here: the consumer owns parsing,
  *  so an unparseable value stays visible instead of becoming a silent 0. */
@@ -1595,17 +1793,19 @@ async function main(): Promise<void> {
   // surfaces a misconfigured token at boot rather than on the first request.
   await dhanCredential.get();
   const rows = await loadScripMaster();
-  const { stocks, etfs, commodities, indexBySymbol, equityBySymbol, etfBySymbol, commodityRowBySymbol, derivativeLotSizeByUnderlying } =
+  const { stocks, etfs, commodities, sectors, indexBySymbol, equityBySymbol, etfBySymbol, commodityRowBySymbol, derivativeLotSizeByUnderlying } =
     resolveUniverse(rows);
-  const ALL_INSTRUMENTS: InstrumentMeta[] = [...INDEX_INSTRUMENTS, ...stocks, ...etfs, ...commodities];
+  const ALL_INSTRUMENTS: InstrumentMeta[] = [...INDEX_INSTRUMENTS, ...sectors, ...stocks, ...etfs, ...commodities];
   const stockSymbols = new Set(stocks.map((m) => m.symbol));
   const etfSymbols = new Set(etfs.map((m) => m.symbol));
   const commoditySymbols = new Set(commodities.map((m) => m.symbol));
+  const sectorSymbols = new Set(sectors.map((m) => m.symbol));
 
-  function kindOf(meta: InstrumentMeta): 'index' | 'stock' | 'etf' | 'commodity' {
+  function kindOf(meta: InstrumentMeta): QuoteKind {
     if (stockSymbols.has(meta.symbol)) return 'stock';
     if (etfSymbols.has(meta.symbol)) return 'etf';
     if (commoditySymbols.has(meta.symbol)) return 'commodity';
+    if (sectorSymbols.has(meta.symbol)) return 'sector';
     return 'index';
   }
 
@@ -1850,7 +2050,13 @@ async function main(): Promise<void> {
   // close — the store refuses that.
   const toDate = new Date();
   const fromDate = istMidnightDaysAgo(toDate, 10);
-  for (const idx of INDEX_INSTRUMENTS) {
+  // Sector indices are backfilled on the same terms as the headline ones.
+  // Without this the Top Sectors grid comes up as nine dashes on a weekend or
+  // a cold start — the same gap the headline cards had before this loop
+  // existed. The key must carry the instrument's OWN kind, or the quote would
+  // be filed under `index:` and never reach the sectors group.
+  for (const idx of [...INDEX_INSTRUMENTS, ...sectors]) {
+    const storeKey = `${kindOf(idx)}:${idx.symbol}`;
     fetchDhanCandles(idx, '5m', fromDate, toDate)
       .then((candles) => {
         if (!candles || candles.length === 0) return;
@@ -1862,7 +2068,7 @@ async function main(): Promise<void> {
         const priorSession = candles.filter((c) => istYmd(new Date(c.timestamp)) < lastDay);
         const previousClose = priorSession.length > 0 ? priorSession[priorSession.length - 1].close : undefined;
         const sameDay = candles.filter((c) => istYmd(new Date(c.timestamp)) === lastDay);
-        lastPrices.backfill(`index:${idx.symbol}`, {
+        lastPrices.backfill(storeKey, {
           ltp: last.close,
           previousClose,
           open: sameDay[0]?.open,
@@ -2235,6 +2441,31 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (url.pathname === '/news') {
+      res.setHeader('Content-Type', 'application/json');
+      // Dhan caps this endpoint at 50. Clamped rather than passed through, so
+      // a caller asking for 500 gets the most the vendor allows instead of a
+      // 4xx that looks like an outage.
+      const askedFor = Number(url.searchParams.get('limit'));
+      const limit = Number.isFinite(askedFor) && askedFor > 0 ? Math.min(Math.trunc(askedFor), 50) : 50;
+
+      // Keyed by limit: a cached 50-item answer could serve a request for 10,
+      // but not the other way round, and the guard does not slice.
+      newsGuard
+        .get(`news:${limit}`, () => fetchDhanNews(limit))
+        .then((items) => {
+          res.end(JSON.stringify({ items }));
+        })
+        .catch((err) => {
+          // Same discriminator as every other route here. `NewsService` needs
+          // to tell "Dhan is not on this plan / is down" from "Dhan published
+          // nothing", because the first must not blank a page the newswires
+          // can still fill.
+          res.end(JSON.stringify({ items: [], ...describeFault(err) }));
+        });
+      return;
+    }
+
     if (url.pathname === '/optionchain/expirylist') {
       res.setHeader('Content-Type', 'application/json');
       const symbol = url.searchParams.get('symbol') ?? '';
@@ -2469,7 +2700,7 @@ async function main(): Promise<void> {
   const HOST = process.env.DHAN_LIVE_HOST || '127.0.0.1';
   server.listen(PORT, HOST, () => {
     console.log(`Dhan live-feed bridge listening on http://${HOST}:${PORT} (no DB, no auth — demo bridge only)`);
-    console.log(`tracking ${ALL_INSTRUMENTS.length} instruments: ${INDEX_INSTRUMENTS.length} indices, ${stocks.length} stocks, ${etfs.length} ETFs, ${commodities.length} commodities`);
+    console.log(`tracking ${ALL_INSTRUMENTS.length} instruments: ${INDEX_INSTRUMENTS.length} indices, ${sectors.length} sector indices, ${stocks.length} stocks, ${etfs.length} ETFs, ${commodities.length} commodities`);
   });
 
   process.on('SIGINT', async () => {
