@@ -503,7 +503,19 @@ export class PositionService {
     try {
       const instrument = await this.prisma.instrument.findUniqueOrThrow({ where: { id: instrumentId } });
       const price = await this.marketPrice.getPrice(instrument);
-      return price.previousClose ?? price.ltp;
+      const mark = price.previousClose ?? price.ltp;
+      // `previousClose` is already guaranteed positive (`sessionOpenMarkOf`
+      // treats the bridge's absent close of 0 as absent), but `ltp` is passed
+      // straight through from the quote on the equity/index path, so a tick
+      // carrying 0 would arrive here as a price. `toDto` survives one of
+      // those because it re-reads the feed every time; this does not — the
+      // mark it writes is the row's session open for the rest of the day, and
+      // for good if a fill flattens the row, since `flattenedTodayMtmChange`
+      // reads the stamp with no re-mark. A mark of ₹0 would make the baseline
+      // `−openAvg · openQty` and hand the position's entire cost basis to
+      // today as a gain, which is the exact failure this module exists to
+      // prevent. So: not a price, no stamp.
+      return Number.isFinite(mark) && mark > 0 ? mark : null;
     } catch (err) {
       this.logger.warn(
         `convert(${instrumentId}): no session mark available, the converted position's session-open basis is degraded — ${(err as Error).message}`,

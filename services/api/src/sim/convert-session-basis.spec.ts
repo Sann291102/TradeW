@@ -409,6 +409,18 @@ describe('PositionService.convert — the mark it measures against', () => {
     expect(dto.mtmChangeToday).toBe(0);
   });
 
+  it('refuses a quote of 0 as a mark, and degrades instead', async () => {
+    // The equity/index path passes `ltp` through from the quote with no
+    // positivity test of its own, and `toDto` gets away with that because it
+    // re-reads the feed every time. This does not: the mark it writes is the
+    // row's session open for the rest of the day, and for good if a fill
+    // flattens it. A mark of ₹0 would make the baseline `−openAvg · openQty`
+    // and report the position's whole cost basis as a gain earned today.
+    const h = harness({ rows: [row({ sessionAnchorAt: TODAY })], prices: [{ ltp: 0, previousClose: null }] });
+    await h.service.convert('u1', 'i1', 'MIS', 'NRML');
+    expect(h.written.creates[0]).toMatchObject({ sessionOpenQty: 40, sessionOpenAvgPrice: 480, sessionOpenMarketPrice: 495 });
+  });
+
   it('reads the mark BEFORE opening the transaction', async () => {
     // A bridge call inside a Postgres transaction holds a pooled connection
     // for as long as the bridge takes to answer.
