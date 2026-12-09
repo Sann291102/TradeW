@@ -189,7 +189,15 @@ interface BridgeOptionChain {
   error?: string;
   /** True when only an operator can clear it — typically a renewed Dhan token. */
   needsOperator?: boolean;
-  /** Which series this actually is. Null means the bridge found none live. */
+  /**
+   * Which series this chain ACTUALLY is.
+   *
+   * Load-bearing, not informational: the bridge serves the earliest live
+   * expiry when the one asked for has expired or is not listed, so this is
+   * the only field that says whether the premiums below belong to the
+   * contract that was requested. `null` is its "no live series at all".
+   * See the series check in `getOptionPrice`.
+   */
   resolvedExpiry?: string | null;
   /** True when the chain was served from the bridge's retained copy because the
    *  expiry lookup was shed. The premiums still carry the live websocket
@@ -499,6 +507,66 @@ export class MarketPriceService {
     }
 
     /**
+     * Is this chain even about the contract we asked for?
+     *
+     * ── THE HOLE THIS CLOSES ──────────────────────────────────────────────
+     *
+     * The bridge does not promise the series it was asked for. It validates
+     * the request against the live expiry list and, when the request names a
+     * series that has expired or is not listed, it serves the earliest LIVE
+     * one instead and says so — `resolvedExpiry`, `autoRolled`; see
+     * `resolveRequestedExpiry` in live-feed-server.ts. That auto-roll exists
+     * for the workspace, where showing next week's chain beats showing an
+     * empty one, and it is reported rather than silent precisely so a
+     * consumer can refuse it.
+     *
+     * Nothing here read it. So the morning after an expiry, a resting order
+     * on the dead series was priced against NEXT week's chain: the same
+     * strike is listed there at a quite different premium, the lookup below
+     * found it, and the paper fill went through at it. The position then
+     * carried a price its own contract never traded at — along with a
+     * `previousClose` and an `underlyingSpot` from the wrong series.
+     *
+     * Checked BEFORE the strike lookup, because on a rolled chain that
+     * lookup SUCCEEDS. That success is the bug. The fault and empty-chain
+     * branches below are about a chain that is missing, which is a different
+     * thing and keeps its own words.
+     *
+     * Compared against `expiryIso` — this contract's own expiry, from its
+     * Instrument row — rather than against the bridge's `autoRolled` flag.
+     * The question is not whether the bridge substituted something; it is
+     * whether these premiums describe THIS contract, and the two expiries
+     * are the only honest way to ask it. Both are canonical ISO
+     * `YYYY-MM-DD`: `expiryIso` from a Date, `resolvedExpiry` from
+     * `resolveActiveExpiry`, which normalises before it answers.
+     *
+     * A missing `resolvedExpiry` proves nothing either way, so it is NOT
+     * treated as a mismatch — an older bridge would otherwise be unable to
+     * fill any option order at all. It is logged where the price is
+     * returned, below, because an unverified series is worth a line next to
+     * the fill it produced. `null` is the bridge's "no live series", which
+     * belongs to the empty-chain branch that says so in plain words.
+     *
+     * Also `NotFoundException`, like every refusal here, so the matching
+     * engine leaves a resting order resting and retries next tick. For a
+     * rolled series that retry will keep failing, which is correct: the
+     * contract is gone, and an order on it must not fill. Expired POSITIONS
+     * are not stranded by this — `SquareOffService.settle` cash-settles them
+     * at intrinsic value against the UNDERLYING's close and never reads the
+     * option chain.
+     */
+    if (typeof chain.resolvedExpiry === 'string' && chain.resolvedExpiry !== expiryIso) {
+      this.logger.warn(
+        `getOptionPrice(${instrument.symbol}): asked for ${expiryIso}, the bridge served ${chain.resolvedExpiry} — ` +
+          'refusing to price one series off another',
+      );
+      throw new NotFoundException(
+        `${instrument.displayName} is no longer on the live option chain — the feed has rolled to the ` +
+          `${chain.resolvedExpiry} series, and a premium from another expiry is not this contract's price.`,
+      );
+    }
+
+    /**
      * Four different situations used to share one message.
      *
      * "No live price for NIFTY 08 DEC 26050 CALL right now" is a statement
@@ -569,6 +637,15 @@ export class MarketPriceService {
       // websocket overlay, but nothing confirmed the contract is still listed.
       // Worth a line next to the fill it priced.
       this.logger.warn(`getOptionPrice(${instrument.symbol}): priced from a degraded chain (expiry unverified)`);
+    }
+
+    if (chain.resolvedExpiry == null) {
+      // About to price a chain that never said which series it is, so the
+      // check above could not run. The bridge in this repo stamps every
+      // response that carries strikes, so this means something else answered
+      // `/optionchain` — and an unverified series is worth a line next to the
+      // fill it priced, for the same reason `degraded` is.
+      this.logger.warn(`getOptionPrice(${instrument.symbol}): chain named no series — priced ${expiryIso} unverified`);
     }
 
     let marketOpen = false;

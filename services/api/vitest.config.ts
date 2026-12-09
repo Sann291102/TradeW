@@ -172,6 +172,13 @@ export default defineConfig({
       // from a quote that has not ticked today, and the rule that every
       // fallback contributes exactly 0 rather than a guess.
       'src/sim/session-mark.spec.ts',
+      // WHICH SERIES a paper fill was priced from. The bridge serves the
+      // earliest live expiry when the one asked for has expired, and says so;
+      // nothing in the API read it, so the morning after an expiry a resting
+      // order was filled at next week's premium for the same strike. Silent
+      // by construction — the chain was healthy, the strike was present and
+      // the premium was real, it just belonged to another contract.
+      'src/sim/option-series.spec.ts',
       'src/sim/order-attribution.spec.ts',
       'src/sim/square-off-policy.spec.ts',
       // Telling the three look-alike feed faults apart. The bridge is down, the
