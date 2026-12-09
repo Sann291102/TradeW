@@ -44,7 +44,26 @@ export function IndexOverview() {
 
   return (
     <section aria-label="Index overview" className="space-y-2">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+      {/* The column count follows the row count, because the row count is not
+          fixed: the bridge publishes six headline indices, a bridge too old to
+          carry MIDCPNIFTY publishes five, and the unreachable-bridge PREVIEW
+          falls back to INDEX_QUOTES, which is five. Six cards in a five-column
+          grid strand one alone on a second row.
+
+          Both strings are written out in full rather than interpolated —
+          Tailwind scans source text for class names and never generates one
+          assembled at runtime, so a built-up "lg:grid-cols-" + n would emit no CSS.
+
+          Six go three-across at lg and six-across only at xl: at 1024px the
+          sidebar leaves too little width for six cards to hold
+          "+38.90 (+0.15%)" without wrapping. Five keep exactly the classes
+          they have always had, so nothing moves on the old-bridge path. */}
+      <div
+        className={cn(
+          'grid grid-cols-2 gap-3 sm:grid-cols-3',
+          rows.length === 6 ? 'lg:grid-cols-3 xl:grid-cols-6' : 'lg:grid-cols-5',
+        )}
+      >
         {rows.map((q) => (
           <Link key={q.symbol} href={`/trade?symbol=${q.symbol}`} onClick={() => logChartClick(q.symbol, 'dashboard_index_card')}>
             <Surface elevation={2} interactive className="px-3.5 py-3">

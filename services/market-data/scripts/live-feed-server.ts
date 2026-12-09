@@ -239,13 +239,24 @@ async function resolveDhanCredential(): Promise<ResolvedCredential | null> {
 type InstrumentMeta = { symbol: string; displayName: string; securityId: string; exchangeSegment: 'IDX_I' | 'NSE_EQ' | 'MCX_COMM' };
 
 // Security ids confirmed against Dhan's own published scrip master
-// (api-scrip-master-detailed.csv), NSE/BSE index segment. Indices are a
-// small, stable set (no roll-forward, no renames) so this stays hardcoded —
-// everything else below is resolved live from the scrip master at boot.
+// (api-scrip-master.csv, IDX_I rows; MIDCPNIFTY re-confirmed 2026-12-10).
+// Indices are a small, stable set (no roll-forward, no renames) so this stays
+// hardcoded — everything else below is resolved live from the scrip master at
+// boot. Hardcoded rather than resolved deliberately: the headline strip is the
+// one group that must still appear if the master fetch degrades.
 const INDEX_INSTRUMENTS: InstrumentMeta[] = [
   { symbol: 'NIFTY', displayName: 'Nifty 50', securityId: '13', exchangeSegment: 'IDX_I' },
   { symbol: 'BANKNIFTY', displayName: 'Nifty Bank', securityId: '25', exchangeSegment: 'IDX_I' },
   { symbol: 'FINNIFTY', displayName: 'Fin Nifty', securityId: '27', exchangeSegment: 'IDX_I' },
+  // Nifty Midcap Select. Already a first-class symbol everywhere ELSE in the
+  // product — DASHBOARD_INDEX_SYMBOLS, DEFAULT_ALLOWED_SYMBOLS for paper
+  // execution, the option-chain lot-size and strike-step tables, the search
+  // catalog — and it was the one of those five the feed did not carry, so
+  // `MarketPriceService.getPrice` answered a MIDCPNIFTY spot order with
+  // "No live quote for MIDCPNIFTY right now" while the ticker showed it a
+  // hardcoded 13,120.50. Its OPTIONS were never affected: those price from
+  // /optionchain, which resolves any underlying from the full scrip master.
+  { symbol: 'MIDCPNIFTY', displayName: 'Midcap Select', securityId: '442', exchangeSegment: 'IDX_I' },
   { symbol: 'SENSEX', displayName: 'BSE Sensex', securityId: '51', exchangeSegment: 'IDX_I' },
   { symbol: 'INDIAVIX', displayName: 'India VIX', securityId: '21', exchangeSegment: 'IDX_I' },
 ];
