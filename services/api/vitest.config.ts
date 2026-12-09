@@ -205,6 +205,17 @@ export default defineConfig({
       'src/sim/wallet-reset.spec.ts',
       // Position Management "Convert product type" merge math.
       'src/sim/position-convert.spec.ts',
+      // …and the session-open baseline that conversion used to throw away.
+      // A relabelling moves exposure between two rows with no trade and no
+      // price, and the baseline that converts lifetime P&L into today's moved
+      // with neither of them: the create path stamped "opened the session
+      // flat", so a position carried in from an earlier day reported its
+      // whole carried-in gain as today's, and on the merge path the target
+      // kept a snapshot of what it alone had held while its quantity and cost
+      // now included the source's. Pins the combined basis, the mark read
+      // before the transaction opens, and the two ways it degrades to 0
+      // rather than guessing.
+      'src/sim/convert-session-basis.spec.ts',
       // Sentinel paper execution. Two pure modules, both load-bearing:
       //
       //  · identity — the idempotency guarantee. One Sentinel decision must
