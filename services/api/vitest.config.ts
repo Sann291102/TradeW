@@ -162,6 +162,16 @@ export default defineConfig({
       // rows that could not see all of the day's fills. These drive the real
       // services against a stub Prisma and assert the `where` clauses.
       'src/sim/daily-pnl-wiring.spec.ts',
+      // …and WHICH PRICE that figure measures today's move against. The
+      // session-open mark used to be the price of the day's first fill, which
+      // is not a session-open price: a position carried in and closed by one
+      // fill today showed ₹0.00 on Portfolio while the order book showed the
+      // whole P&L, and a row no fill touched today was measured against a
+      // snapshot from whatever day it last traded. Pins the exchange's
+      // previous close as the mark, the session test that refuses a close
+      // from a quote that has not ticked today, and the rule that every
+      // fallback contributes exactly 0 rather than a guess.
+      'src/sim/session-mark.spec.ts',
       'src/sim/order-attribution.spec.ts',
       'src/sim/square-off-policy.spec.ts',
       // Telling the three look-alike feed faults apart. The bridge is down, the

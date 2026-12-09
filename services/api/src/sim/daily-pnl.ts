@@ -73,6 +73,63 @@ export function sessionOpenUnrealized(
 }
 
 /**
+ * The session-open baseline for a row a fill TOUCHED today.
+ *
+ * `sessionOpenQty`/`sessionOpenAvgPrice` are the row's state just before that
+ * first fill, stamped by `executeFill`, and they are the right ones: no later
+ * fill can change what the position held when the session began. The stamped
+ * MARK is only a fallback — prefer the real previous close whenever the feed
+ * can vouch for one (`LivePrice.previousClose`), because the stamp is the
+ * price of that first fill, not a session-open price.
+ *
+ * What the difference is worth: a position of 100 carried in at an average of
+ * ₹500, with yesterday's close at ₹530, sold today in one fill at ₹540.
+ * Against the real close the baseline is ₹3,000 and Today's P&L is ₹1,000 —
+ * today's ₹10 move. Against the fill price the baseline is ₹4,000 and Today's
+ * P&L is ₹0, which is the figure that disagreed with the order book. Without
+ * any baseline it is ₹4,000: five earlier sessions' gains, dated today.
+ *
+ * Zero when the row opened today (`sessionOpenQty === 0`) — then every rupee
+ * of its P&L is today's and there is nothing to subtract, whatever the mark.
+ */
+export function anchoredSessionOpenUnrealized(
+  sessionOpenAvgPrice: number | null | undefined,
+  sessionOpenMarketPrice: number | null | undefined,
+  sessionOpenQty: number,
+  previousClose: number | null | undefined,
+): number {
+  if (sessionOpenQty === 0) return 0;
+  return sessionOpenUnrealized(sessionOpenAvgPrice, previousClose ?? sessionOpenMarketPrice, sessionOpenQty);
+}
+
+/**
+ * The session-open baseline for an open row with NO fill today — `sessionAnchorAt`
+ * is from an earlier day, or missing.
+ *
+ * No fill today means the row's quantity and average cost are still exactly
+ * the ones it began the session with, so they ARE the snapshot and the
+ * stamped one must be ignored: that was taken on whatever day the position
+ * last traded, and measuring against it reports days of movement as today's.
+ * That was a real defect — a position carried in untouched showed its whole
+ * move since its last fill, however many sessions back, as Today's P&L.
+ *
+ * Falls back to `ltp`, the mark its unrealized P&L was just computed at, when
+ * no previous close can be had. That makes today's contribution exactly zero,
+ * which is the honest answer: with no close to compare against there is no
+ * way to tell how much of this position's P&L belongs to today, and claiming
+ * none of it beats claiming all of it. Same rule as `HoldingsService`'s
+ * `dayChange`, which reports 0 rather than guessing.
+ */
+export function carriedSessionOpenUnrealized(
+  avgPrice: number,
+  quantity: number,
+  ltp: number,
+  previousClose: number | null | undefined,
+): number {
+  return sessionOpenUnrealized(avgPrice, previousClose ?? ltp, quantity);
+}
+
+/**
  * How far one open position's mark has moved today: its unrealized P&L now,
  * less whatever it was carrying at the session open.
  *

@@ -95,7 +95,7 @@ export class MatchingEngineService implements OnModuleInit, OnModuleDestroy {
 
       if (order.type === 'SL_M') {
         const fillPrice = order.side === 'BUY' ? price.ask : price.bid;
-        await this.doFill(order, fillPrice, price.ltp);
+        await this.doFill(order, fillPrice, price.ltp, price.previousClose);
         return;
       }
 
@@ -113,13 +113,21 @@ export class MatchingEngineService implements OnModuleInit, OnModuleDestroy {
       // Fill at the limit price or better — the market can gap through a
       // limit, but the user is never filled worse than what they asked for.
       const fillPrice = order.side === 'BUY' ? Math.min(limitPrice, price.ask) : Math.max(limitPrice, price.bid);
-      await this.doFill(order, fillPrice, price.ltp);
+      await this.doFill(order, fillPrice, price.ltp, price.previousClose);
     }
   }
 
-  private async doFill(order: OrderWithInstrument, fillPrice: number, referenceLtp: number): Promise<void> {
+  /** `sessionOpenMark` is yesterday's close from the same quote that decided
+   *  this fill — `executeFill` stamps it as the position's session open on
+   *  the first fill of a new day. */
+  private async doFill(
+    order: OrderWithInstrument,
+    fillPrice: number,
+    referenceLtp: number,
+    sessionOpenMark?: number | null,
+  ): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
-      await this.orders.executeFill(tx, order, order.instrument, fillPrice, order.quantity, referenceLtp);
+      await this.orders.executeFill(tx, order, order.instrument, fillPrice, order.quantity, referenceLtp, sessionOpenMark);
     });
   }
 
