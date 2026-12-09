@@ -822,7 +822,7 @@ let lttEncoding: string | null = null;
 
 async function startFeed(
   allInstruments: InstrumentMeta[],
-  kindOf: (meta: InstrumentMeta) => 'index' | 'stock' | 'etf' | 'commodity',
+  kindOf: (meta: InstrumentMeta) => QuoteKind,
 ) {
   const accessToken = await dhanCredential.get();
   const clientId = process.env.DHAN_CLIENT_ID;
@@ -1642,8 +1642,10 @@ async function fetchDhanNews(limit: number): Promise<DhanNewsItemOut[]> {
 
   const latest = json?.data?.latestNews;
   if (!Array.isArray(latest)) return [];
+  if (latest.length === 0) return [];
 
   const out: DhanNewsItemOut[] = [];
+  let kept = 0;
   for (const entry of latest) {
     if (!entry || typeof entry !== 'object') continue;
     const row = entry as Record<string, unknown>;
@@ -1665,6 +1667,7 @@ async function fetchDhanNews(limit: number): Promise<DhanNewsItemOut[]> {
     const symbol = typeof row.smSymbol === 'string' && row.smSymbol.trim() ? row.smSymbol.trim() : null;
     const stockName = typeof row.stockName === 'string' && row.stockName.trim() ? row.stockName.trim() : null;
 
+    kept += 1;
     out.push({
       // Dhan publishes no id and no permalink, so identity is composed from
       // the fields that do distinguish an item. `NewsService` de-duplicates on
@@ -1677,6 +1680,23 @@ async function fetchDhanNews(limit: number): Promise<DhanNewsItemOut[]> {
       stockName,
       symbol,
     });
+  }
+
+  // Dhan answered with headlines and NOT ONE of them survived parsing. That is
+  // not "no news": it means every item was rejected by the title or timestamp
+  // check above, which in practice means the response shape has moved —
+  // most likely `publishDate` no longer matching `istTimestampToIso`.
+  //
+  // Worth a loud line because the failure is otherwise invisible: an empty
+  // array is indistinguishable from a quiet news day, and `NewsService` would
+  // go on serving newswire headlines forever without anything suggesting the
+  // Dhan source had silently stopped contributing.
+  if (kept === 0) {
+    const sample = (latest[0] as Record<string, unknown> | undefined)?.publishDate;
+    console.warn(
+      `[dhan] /data/newsheadline returned ${latest.length} item(s) but none were usable — ` +
+        `the response shape may have changed (first publishDate: ${JSON.stringify(sample)})`,
+    );
   }
   return out;
 }
@@ -2055,9 +2075,26 @@ async function main(): Promise<void> {
   // a cold start — the same gap the headline cards had before this loop
   // existed. The key must carry the instrument's OWN kind, or the quote would
   // be filed under `index:` and never reach the sectors group.
-  for (const idx of [...INDEX_INSTRUMENTS, ...sectors]) {
+  //
+  // ── WHY THIS IS NOW PACED, AND WAS NOT BEFORE ─────────────────────────────
+  //
+  // This was a fire-and-forget loop that launched every backfill at once. At
+  // five indices that was within Dhan's ~5 req/sec Data-API budget by luck
+  // rather than design. Adding the sector indices takes it to thirteen
+  // simultaneous `/charts/intraday` calls at boot, and `fetchDhanCandles` does
+  // NOT go through `queueDhanCall` — only the option-chain family does. A
+  // rate-limit refusal is not a local failure either: `dhanRateLimit.note`
+  // pauses the WHOLE REST surface, so a burst here would have stalled candles
+  // and option chains for every user of this process, at startup, for a
+  // cosmetic weekend backfill.
+  //
+  // So they run one at a time with a floor gap. The whole sequence is still
+  // fire-and-forget — nothing waits on it — it simply stops being a burst.
+  const BACKFILL_GAP_MS = 250;
+  void (async () => {
+    for (const idx of [...INDEX_INSTRUMENTS, ...sectors]) {
     const storeKey = `${kindOf(idx)}:${idx.symbol}`;
-    fetchDhanCandles(idx, '5m', fromDate, toDate)
+    await fetchDhanCandles(idx, '5m', fromDate, toDate)
       .then((candles) => {
         if (!candles || candles.length === 0) return;
         const last = candles[candles.length - 1];
@@ -2083,7 +2120,9 @@ async function main(): Promise<void> {
       .catch(() => {
         // non-blocking fallback
       });
-  }
+    await new Promise((resolve) => setTimeout(resolve, BACKFILL_GAP_MS));
+    }
+  })();
 
   // Checkpoint the last valid prices so a restart recovers them. Every five
   // minutes while running, and once on the way out.

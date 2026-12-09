@@ -61,8 +61,8 @@ export function MarketNews() {
             <li key={n.id} className="py-2 first:pt-0 last:pb-0">
               <HeadlineLink
                 url={n.url}
-                className="group block rounded-lg px-1 py-0.5"
-                linkClassName="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                className="block rounded-lg px-1 py-0.5"
+                linkClassName="group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
               >
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={CATEGORY_TONE[n.category] ?? 'neutral'} className="px-1.5 py-0 text-[9px]">

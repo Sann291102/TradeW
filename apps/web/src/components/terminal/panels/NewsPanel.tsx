@@ -58,8 +58,8 @@ export function NewsPanel({ className, actions, collapsed }: DockPanelContentPro
               </Badge>
               <HeadlineLink
                 url={n.url}
-                className="group min-w-0 rounded"
-                linkClassName="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                className="min-w-0 rounded"
+                linkClassName="group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
               >
                 <p className="text-[12px] leading-snug text-text group-hover:text-teal">{n.title}</p>
                 <span className="font-mono text-[10px] tabular-nums text-faint">

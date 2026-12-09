@@ -161,21 +161,26 @@ export class NewsService {
     }
     if (failures > 0) this.logger.warn(`${failures}/${sources.length} news sources failed; serving the rest`);
 
-    // Newest first across all sources, de-duplicated by ID.
+    // Newest first across all sources, de-duplicated on the URL where there is
+    // one and the id where there is not.
     //
-    // This used to de-duplicate on `url`, which worked only while every item
-    // had one: Dhan publishes no permalink, so every Dhan headline shares the
-    // same null "URL" and the whole set would have collapsed to a single item.
-    // `id` is unique per item from every source (the publisher's guid, the
-    // validated link, or the composite the bridge builds), and the same story
-    // carried by two RSS feeds still de-duplicates because both carry the
-    // publisher's own guid — or, failing that, the identical link as the id.
+    // It used to be `url` alone, which worked only while every item had one.
+    // Dhan publishes no permalink, so every Dhan headline would have shared
+    // the same null "URL" and the whole set would have collapsed into a single
+    // item. Switching to `id` alone is the other wrong answer: the same story
+    // carried by two of these RSS feeds de-duplicates TODAY because both
+    // publishers emit the same link, and their `guid` values are not
+    // guaranteed to agree — so an id-only key would start showing the same
+    // headline twice. Keying on the URL when present keeps that behaviour
+    // exactly as it was and only changes it for items that have no URL to key
+    // on, which is the only case that needed changing.
     const seen = new Set<string>();
     const merged = items
       .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
       .filter((i) => {
-        if (seen.has(i.id)) return false;
-        seen.add(i.id);
+        const key = i.url ?? i.id;
+        if (seen.has(key)) return false;
+        seen.add(key);
         return true;
       })
       .slice(0, MAX_ITEMS);

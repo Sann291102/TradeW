@@ -77,12 +77,22 @@ function observedAt(quotes: DhanLiveQuote[]): string | null {
   }).format(new Date(Math.max(...stamps)));
 }
 
-/** The shared "the feed is not answering" note, so both widgets say the same
- *  thing rather than one of them quietly keeping yesterday's numbers. */
-function FeedUnavailable({ what }: { what: string }) {
+/**
+ * The shared "no data" note, so both widgets say the same thing rather than
+ * one of them quietly keeping yesterday's numbers.
+ *
+ * `reason` is separate because the two cases are genuinely different and
+ * saying the wrong one is its own small lie: a bridge that is running but too
+ * old to publish sectors was very much REACHED, and telling the owner it could
+ * not be would send them looking for a network fault instead of restarting it.
+ */
+function FeedUnavailable({ what, reason }: { what: string; reason: 'unreachable' | 'unsupported' }) {
   return (
     <p className="py-3 text-center text-xs leading-relaxed text-faint">
-      {what} is unavailable — the market-data feed could not be reached.
+      {what} is unavailable —{' '}
+      {reason === 'unreachable'
+        ? 'the market-data feed could not be reached.'
+        : 'the market-data feed is running an older build that does not publish sector indices. Restarting it will fix this.'}
     </p>
   );
 }
@@ -244,7 +254,7 @@ export function NewsClient() {
             subtitle={observed ? `As on ${observed}` : undefined}
           >
             {feedDown || (quotes && snapshotRows && snapshotRows.every((r) => !r.row)) ? (
-              <FeedUnavailable what="The market snapshot" />
+              <FeedUnavailable what="The market snapshot" reason="unreachable" />
             ) : !snapshotRows ? (
               <div className="grid grid-cols-2 gap-2">
                 {Array.from({ length: 4 }).map((_, i) => (
@@ -277,7 +287,10 @@ export function NewsClient() {
           {/* Top Sectors — live NSE sectoral indices, best first */}
           <Card title="Top Sectors" subtitle="NSE sectoral indices">
             {feedDown || sectorsUnsupported || (sectorRows && sectorRows.length === 0) ? (
-              <FeedUnavailable what="Sector performance" />
+              <FeedUnavailable
+                what="Sector performance"
+                reason={sectorsUnsupported && !feedDown ? 'unsupported' : 'unreachable'}
+              />
             ) : !sectorRows ? (
               <div className="grid grid-cols-3 gap-1.5">
                 {Array.from({ length: 9 }).map((_, i) => (
