@@ -47,7 +47,8 @@ export interface NavItem {
  * Sidebar navigation is DRIVEN BY THIS CONFIG (Milestone 2, Step 2) — pages are
  * never hardcoded in the Sidebar component. Adding a workspace = adding a row
  * here. Order and grouping are the navigation contract; the icon rail renders
- * exactly this list.
+ * this list minus its `hidden` rows (see `RAIL_ITEMS` below), and the page
+ * title, the search palette and the assistant's destinations read all of it.
  *
  * Items map to real routes: some already exist (trade, sentinel, profile),
  * some are new in M2 (dashboard, markets, portfolio, learning, settings).
