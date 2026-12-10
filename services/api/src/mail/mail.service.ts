@@ -133,9 +133,9 @@ export class MailService {
       // 465 is implicit TLS; 587 upgrades via STARTTLS. Deriving this from the
       // port avoids a second env var that can disagree with the first.
       secure: port === 465,
-      auth: { user, pass },
+      ...(user && pass ? { auth: { user, pass } } : {}),
     });
-    this.logger.log(`SMTP ready: ${user} via ${host}:${port}`);
+    this.logger.log(`SMTP ready: ${user ? `${user} via ` : ''}${host}:${port}`);
   }
 
   async send(to: string, subject: string, text: string, html?: string): Promise<SendResult> {

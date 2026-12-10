@@ -5,9 +5,11 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { NotificationService } from '../notification/notification.service';
 import { securityLog } from '../common/security-log';
 import {
   createState,
@@ -137,7 +139,10 @@ const DISCONNECTED: DhanCredentialStatus = {
 export class DhanAuthService {
   private readonly logger = new Logger(DhanAuthService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly notifications?: NotificationService,
+  ) {}
 
   private credentials(): { appId: string; appSecret: string; clientId: string } {
     const appId = process.env.DHAN_APP_ID;
@@ -369,6 +374,17 @@ export class DhanAuthService {
         keyId: sealed.keyId,
       },
     });
+
+    void this.notifications
+      ?.create(stateRow.userId, {
+        category: 'broker',
+        title: 'Dhan broker connected',
+        body: data.expiresAt
+          ? `Your Dhan session is active until ${data.expiresAt.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })} IST.`
+          : 'Your Dhan broker session is connected.',
+        metadata: { provider: PROVIDER, expiresAt: data.expiresAt?.toISOString() ?? null, link: '/settings/integrations' },
+      })
+      .catch(() => undefined);
 
     return { status: await this.status(stateRow.userId), userId: stateRow.userId };
   }

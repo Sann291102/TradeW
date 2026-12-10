@@ -126,9 +126,10 @@ export class MatchingEngineService implements OnModuleInit, OnModuleDestroy {
     referenceLtp: number,
     sessionOpenMark?: number | null,
   ): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await this.orders.executeFill(tx, order, order.instrument, fillPrice, order.quantity, referenceLtp, sessionOpenMark);
+    const filled = await this.prisma.$transaction(async (tx) => {
+      return this.orders.executeFill(tx, order, order.instrument, fillPrice, order.quantity, referenceLtp, sessionOpenMark);
     });
+    this.orders.notifyOrderFilled(filled, order.instrument.symbol);
   }
 
   private async expireOrder(order: OrderWithInstrument): Promise<void> {

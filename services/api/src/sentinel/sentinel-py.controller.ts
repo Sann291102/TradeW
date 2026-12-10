@@ -4,12 +4,15 @@ import {
   Controller,
   Headers,
   Logger,
+  Optional,
   Post,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
+import { Prisma } from '@prisma/client';
 import { timingSafeEqual } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { NotificationService } from '../notification/notification.service';
 import { istDateKey } from '../discipline/market-calendar';
 
 /**
@@ -47,7 +50,10 @@ const MIN_TOKEN_LENGTH = 24;
 export class SentinelPyController {
   private readonly logger = new Logger(SentinelPyController.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly notifications?: NotificationService,
+  ) {}
 
   @Post('notify')
   async notify(@Headers('x-service-token') token: string | undefined, @Body() body: NotifyBody) {
@@ -74,43 +80,57 @@ export class SentinelPyController {
       return { written: 0, deduped: true };
     }
 
-    await this.prisma.notification.create({
-      data: {
-        userId,
-        // The Python service is observation-only, same as the TS one; its
-        // alerts belong in the existing 'sentinel' category rather than a new
-        // enum member that would need a migration.
-        category: 'sentinel' as const,
-        title,
-        body: text,
-        // Named explicitly rather than spread, matching
-        // SentinelEventDispatcher.toNotification: the set of things that can
-        // reach the database is exactly the set written here, whatever else
-        // sentinel-py starts sending.
-        metadata: {
-          source: 'sentinel-py',
-          dedupeKey,
-          tradingDate,
-          watchSessionId: metadata.watchSessionId ?? null,
-          strategyId: metadata.strategyId ?? null,
-          symbol: metadata.symbol ?? null,
-          strike: metadata.strike ?? null,
-          optionType: metadata.optionType ?? null,
-          state: metadata.state ?? null,
-          previousState: metadata.previousState ?? null,
-          tier: metadata.tier ?? null,
-          reason: metadata.reason ?? null,
-          // In-trade fields (P4). Without these three the drawer cannot tell a
-          // milestone from an invalidation — every in-trade alert arrives with
-          // tier 'in_trade' and nothing else to distinguish it. All three
-          // describe something that already happened; sentinel-py's compliance
-          // guard is what keeps entry/stop/target levels out of this payload.
-          event: metadata.event ?? null,
-          rMultiple: metadata.rMultiple ?? null,
-          milestone: metadata.milestone ?? null,
+    const rowDedupeKey = dedupeKey ? `sentinel-py:${dedupeKey}:${tradingDate}` : undefined;
+    let created;
+    try {
+      created = await this.prisma.notification.create({
+        data: {
+          userId,
+          // The Python service is observation-only, same as the TS one; its
+          // alerts belong in the existing 'sentinel' category rather than a new
+          // enum member that would need a migration.
+          category: 'sentinel' as const,
+          title,
+          body: text,
+          ...(rowDedupeKey ? { dedupeKey: rowDedupeKey } : {}),
+          // Named explicitly rather than spread, matching
+          // SentinelEventDispatcher.toNotification: the set of things that can
+          // reach the database is exactly the set written here, whatever else
+          // sentinel-py starts sending.
+          metadata: {
+            source: 'sentinel-py',
+            dedupeKey,
+            tradingDate,
+            watchSessionId: metadata.watchSessionId ?? null,
+            strategyId: metadata.strategyId ?? null,
+            symbol: metadata.symbol ?? null,
+            strike: metadata.strike ?? null,
+            optionType: metadata.optionType ?? null,
+            state: metadata.state ?? null,
+            previousState: metadata.previousState ?? null,
+            tier: metadata.tier ?? null,
+            reason: metadata.reason ?? null,
+            // In-trade fields (P4). Without these three the drawer cannot tell a
+            // milestone from an invalidation — every in-trade alert arrives with
+            // tier 'in_trade' and nothing else to distinguish it. All three
+            // describe something that already happened; sentinel-py's compliance
+            // guard is what keeps entry/stop/target levels out of this payload.
+            event: metadata.event ?? null,
+            rMultiple: metadata.rMultiple ?? null,
+            milestone: metadata.milestone ?? null,
+          },
         },
-      },
-    });
+      });
+    } catch (err) {
+      if (rowDedupeKey && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        return { written: 0, deduped: true };
+      }
+      throw err;
+    }
+
+    if (created && this.notifications) {
+      this.notifications.pushToStream(userId, this.notifications.toItem(created));
+    }
 
     return { written: 1, deduped: false };
   }

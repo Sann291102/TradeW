@@ -19,13 +19,14 @@ export interface MailConfig {
   provider: MailProvider;
   /** RFC 5322 From header, e.g. `TradeW <no-reply@example.com>`. */
   from: string;
-  smtp?: { host: string; port: number; user: string; pass: string };
+  smtp?: { host: string; port: number; user?: string; pass?: string };
   sendgridKey?: string;
   /** Why the resolved provider differs from the requested one, if it does. */
   warning?: string;
 }
 
 const DEFAULT_FROM = 'TradeW <no-reply@tradew.local>';
+const LOCAL_SMTP_HOSTS = new Set(['localhost', '127.0.0.1', '::1', 'mailpit']);
 
 export function resolveMailConfig(env: NodeJS.ProcessEnv = process.env): MailConfig {
   const requested = (env.EMAIL_PROVIDER || '').trim().toLowerCase();
@@ -47,7 +48,8 @@ export function resolveMailConfig(env: NodeJS.ProcessEnv = process.env): MailCon
       : fromAddress
     : env.MAIL_FROM || DEFAULT_FROM;
 
-  const smtp = host && user && pass ? { host, port, user, pass } : undefined;
+  const isLocalSmtp = Boolean(host && LOCAL_SMTP_HOSTS.has(host.trim().toLowerCase()));
+  const smtp = host && ((user && pass) || isLocalSmtp) ? { host, port, ...(user && pass ? { user, pass } : {}) } : undefined;
 
   if (requested === 'console') return { provider: 'console', from };
   if (requested === 'smtp') {
