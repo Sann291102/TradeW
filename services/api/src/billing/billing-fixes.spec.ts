@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SubscriptionStatus } from '@prisma/client';
-import type Stripe = require('stripe');
+import { ServiceUnavailableException } from '@nestjs/common';
+import Stripe = require('stripe');
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { StripeWebhookService } from './stripe-webhook.service';
 import { BillingFulfilmentService } from './billing-fulfilment.service';
@@ -392,6 +393,91 @@ describe('Billing & Entitlements fixes', () => {
         'u1',
         expect.objectContaining({ category: 'billing', title: 'Subscription plan updated' }),
       );
+    });
+
+    it('falls back to automatic_tax=false in Test Mode when Stripe Tax head office address is not configured', async () => {
+      const prisma = {
+        customerAddress: {
+          findUnique: vi.fn().mockResolvedValue({
+            line1: '1 Main St',
+            city: 'Miryalguda',
+            state: 'TG',
+            postalCode: '508207',
+            country: 'IN',
+            stripeSyncError: null,
+          }),
+        },
+      };
+      const taxErr = new Stripe.errors.StripeInvalidRequestError({
+        type: 'invalid_request_error',
+        message: 'You must have a valid head office address to enable automatic tax calculation in test mode.',
+      } as never);
+      const createPreview = vi
+        .fn()
+        .mockRejectedValueOnce(taxErr)
+        .mockResolvedValueOnce({
+          currency: 'usd',
+          subtotal: 24594,
+          total: 24594,
+          total_taxes: [],
+          total_discount_amounts: [],
+        });
+      const gateway = {
+        mode: 'test',
+        enabled: true,
+        stripe: { invoices: { createPreview } },
+      };
+      const svc = new CheckoutService(
+        prisma as never,
+        gateway as never,
+        { ensureCustomer: vi.fn().mockResolvedValue('cus_1') } as never,
+        { resolve: vi.fn().mockResolvedValue({ id: 'price_6m' }) } as never,
+        {} as never,
+        {} as never,
+        baseCustomerProfile as never,
+      );
+
+      const q = await svc.quote('u1', 'sentinel_6m');
+      expect(createPreview).toHaveBeenCalledTimes(2);
+      expect(createPreview).toHaveBeenLastCalledWith(expect.objectContaining({ automatic_tax: { enabled: false } }));
+      expect(q.totalMinor).toBe(24594);
+      expect(q.taxMinor).toBe(0);
+      expect(q.taxNote).toContain('Stripe Tax head office address');
+    });
+
+    it('keeps throwing 503 tax_not_configured in Live Mode when Stripe Tax is unconfigured', async () => {
+      const prisma = {
+        customerAddress: {
+          findUnique: vi.fn().mockResolvedValue({
+            line1: '1 Main St',
+            city: 'New York',
+            state: 'NY',
+            postalCode: '10001',
+            country: 'US',
+            stripeSyncError: null,
+          }),
+        },
+      };
+      const taxErr = new Stripe.errors.StripeInvalidRequestError({
+        type: 'invalid_request_error',
+        message: 'You must have a valid head office address to enable automatic tax calculation.',
+      } as never);
+      const gateway = {
+        mode: 'live',
+        enabled: true,
+        stripe: { invoices: { createPreview: vi.fn().mockRejectedValue(taxErr) } },
+      };
+      const svc = new CheckoutService(
+        prisma as never,
+        gateway as never,
+        { ensureCustomer: vi.fn().mockResolvedValue('cus_1') } as never,
+        { resolve: vi.fn().mockResolvedValue({ id: 'price_6m' }) } as never,
+        {} as never,
+        {} as never,
+        baseCustomerProfile as never,
+      );
+
+      await expect(svc.quote('u1', 'sentinel_6m')).rejects.toBeInstanceOf(ServiceUnavailableException);
     });
   });
 });
