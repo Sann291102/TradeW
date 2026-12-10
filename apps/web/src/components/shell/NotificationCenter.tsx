@@ -1,12 +1,19 @@
 'use client';
 
+import { useRouter } from 'next/navigation';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Badge, panelSlide } from '@tradew/ui';
 import { useWorkspaceStore, NOTIFICATION_CATEGORY_TONE } from '@/lib/store/workspaceStore';
-import { markNotificationRead as apiMarkRead, markAllNotificationsRead as apiMarkAllRead } from '@/lib/notifications';
+import { useMarkAllNotificationsRead, useMarkNotificationRead } from '@/lib/query/useNotifications';
 import { alertRMultiple, alertTier } from '@/lib/sentinel/alertTier';
 import { formatRMultiple } from '@/lib/sentinel/watchModel';
 import { CloseIcon, InboxIcon } from './icons';
+
+function notificationLink(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return null;
+  const link = (metadata as { link?: unknown }).link;
+  return typeof link === 'string' && link.startsWith('/') ? link : null;
+}
 
 /**
  * Notification Center (Milestone 3 §10) — the Trade/Sentinel/Learning/Research/
@@ -19,24 +26,29 @@ import { CloseIcon, InboxIcon } from './icons';
  * mark-read survives reload; the mute toggle silences the TradeW arrival chime.
  */
 export function NotificationCenter() {
+  const router = useRouter();
   const open = useWorkspaceStore((s) => s.notificationCenterOpen);
   const setOpen = useWorkspaceStore((s) => s.setNotificationCenterOpen);
   const notifications = useWorkspaceStore((s) => s.notifications);
   const markRead = useWorkspaceStore((s) => s.markNotificationRead);
   const markAllRead = useWorkspaceStore((s) => s.markAllNotificationsRead);
+  const markReadMutation = useMarkNotificationRead();
+  const markAllMutation = useMarkAllNotificationsRead();
   const muted = useWorkspaceStore((s) => s.notificationsMuted);
   const toggleMuted = useWorkspaceStore((s) => s.toggleNotificationsMuted);
   const unread = notifications.filter((n) => !n.read).length;
 
-  // Optimistic locally, durable on the server. A failed PATCH is swallowed —
-  // the next NotificationSync poll re-reconciles from the backend.
-  const handleRead = (id: string) => {
+  const handleRead = (id: string, link: string | null) => {
     markRead(id);
-    void apiMarkRead(id).catch(() => undefined);
+    markReadMutation.mutate(id);
+    if (link) {
+      setOpen(false);
+      router.push(link);
+    }
   };
   const handleAllRead = () => {
     markAllRead();
-    void apiMarkAllRead().catch(() => undefined);
+    markAllMutation.mutate();
   };
 
   return (
@@ -103,11 +115,12 @@ export function NotificationCenter() {
                 // now; anything else keeps the plain category pill it always had.
                 const tier = alertTier(n);
                 const r = tier ? alertRMultiple(n) : null;
+                const link = notificationLink(n.metadata);
                 return (
                   <li key={n.id}>
                     <button
                       type="button"
-                      onClick={() => handleRead(n.id)}
+                      onClick={() => handleRead(n.id, link)}
                       className="flex w-full flex-col items-start gap-1 px-4 py-3 text-left transition-colors duration-micro hover:bg-hover"
                     >
                       <div className="flex w-full items-center gap-2">

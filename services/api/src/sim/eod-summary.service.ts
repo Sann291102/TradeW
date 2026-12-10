@@ -95,12 +95,14 @@ export class EodSummaryService implements OnModuleInit, OnModuleDestroy {
     if (!user?.email || user.email.endsWith('@phone.tradew.local')) return;
 
     const prefs = await this.prisma.userPreference.findMany({
-      where: { userId, key: { in: [LAST_SENT_PREF, OPT_OUT_PREF] } },
+      where: { userId, key: { in: [LAST_SENT_PREF, OPT_OUT_PREF, 'notifications'] } },
     });
     const lastSent = prefs.find((p) => p.key === LAST_SENT_PREF)?.value as { dateKey?: string } | undefined;
     if (lastSent?.dateKey === todayKey) return; // already sent today
     const optOut = prefs.find((p) => p.key === OPT_OUT_PREF)?.value;
     if (optOut === false) return; // user disabled it
+    const notifPref = prefs.find((p) => p.key === 'notifications')?.value as { eodSummary?: boolean } | undefined;
+    if (notifPref?.eodSummary === false) return;
 
     const [summary, orders] = await Promise.all([this.portfolio.summary(userId), this.todaysOrders(userId, todayKey)]);
     const dateLabel = new Date().toLocaleDateString('en-IN', { dateStyle: 'medium' } as Intl.DateTimeFormatOptions);

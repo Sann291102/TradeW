@@ -78,11 +78,13 @@ export interface Quote {
   kind: 'recurring' | 'one_time';
   currency: string;
   subtotalMinor: number;
+  discountMinor: number;
   taxMinor: number;
   totalMinor: number;
   taxLines: TaxLine[];
   taxNote: string | null;
   billingAddressSummary: string;
+  promotionCode: string | null;
 }
 
 export interface CheckoutSession {
@@ -116,13 +118,21 @@ export interface Order {
   taxLines: TaxLine[];
   savePaymentMethod: boolean;
   failureReason: string | null;
+  hostedInvoiceUrl: string | null;
+  invoicePdf: string | null;
   paidAt: string | null;
   createdAt: string;
   accessPath: string;
 }
 
-export function fetchQuote(itemId: string): Promise<Quote> {
-  return api('/checkout/quote', { method: 'POST', body: JSON.stringify({ itemId }) });
+export function fetchQuote(itemId: string, promotionCode?: string): Promise<Quote> {
+  return api('/checkout/quote', {
+    method: 'POST',
+    body: JSON.stringify({
+      itemId,
+      ...(promotionCode?.trim() ? { promotionCode: promotionCode.trim() } : {}),
+    }),
+  });
 }
 
 export function createCheckout(input: {
@@ -130,6 +140,7 @@ export function createCheckout(input: {
   idempotencyKey: string;
   savePaymentMethod?: boolean;
   paymentMethodId?: string;
+  promotionCode?: string;
 }): Promise<CheckoutSession> {
   return api('/checkout/create', { method: 'POST', body: JSON.stringify(input) });
 }
@@ -152,6 +163,7 @@ export interface SubscriptionView {
   planCode: string;
   status: string;
   provider: string;
+  stripePriceId: string | null;
   renews: boolean;
   cancelAtPeriodEnd: boolean;
   expiresAt: string | null;
@@ -168,6 +180,13 @@ export function cancelSubscription(id: string): Promise<{ subscriptions: Subscri
 
 export function resumeSubscription(id: string): Promise<{ subscriptions: SubscriptionView[] }> {
   return api(`/checkout/subscriptions/${encodeURIComponent(id)}/resume`, { method: 'POST' });
+}
+
+export function changeSubscriptionPlan(id: string, itemId: string): Promise<{ subscriptions: SubscriptionView[] }> {
+  return api(`/checkout/subscriptions/${encodeURIComponent(id)}/change-plan`, {
+    method: 'POST',
+    body: JSON.stringify({ itemId }),
+  });
 }
 
 // ------------------------------------------------------------------ cards

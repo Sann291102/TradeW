@@ -1,11 +1,14 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { API_URL, getToken } from '@/lib/api';
 import { useSessionStore } from '@/lib/store/sessionStore';
 import { useWorkspaceStore } from '@/lib/store/workspaceStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
 import { playNotificationSound } from '@/lib/notificationSound';
 import { useNotifications } from '@/lib/query/useNotifications';
+import { qk } from '@/lib/query/keys';
 
 /**
  * Keeps the workspace store's notification list in sync with the real backend
@@ -32,6 +35,7 @@ import { useNotifications } from '@/lib/query/useNotifications';
 export function NotificationSync() {
   const status = useSessionStore((s) => s.status);
   const setNotifications = useWorkspaceStore((s) => s.setNotifications);
+  const queryClient = useQueryClient();
 
   // Ids we have already shown the user. A ref, not state: mutating it must not
   // trigger a re-render, and it has to survive across polls.
@@ -40,24 +44,62 @@ export function NotificationSync() {
 
   const authenticated = status === 'authenticated';
 
-  // The fetch, the 30s cadence and the retry policy now belong to the shared
-  // query (lib/query/useNotifications) rather than a private setInterval here.
-  // Three things fall out of that: the /notifications page reuses this exact
-  // request instead of making its own, the poll pauses while the tab is in the
-  // background, and marking something read from the page invalidates this
-  // entry — so the bell's unread count corrects immediately instead of at the
-  // next tick. What stays local is the part that is genuinely this component's
-  // job: deciding when to ring.
   const { data: items } = useNotifications(authenticated);
 
   useEffect(() => {
     if (!authenticated) {
-      // Reset so a future different sign-in re-primes cleanly rather than
-      // inheriting the previous user's seen-set.
+      // Reset so a future different sign-in re-primes cleanly and never
+      // leaves a previous user's rows in the drawer after logout.
       seen.current = new Set();
       primed.current = false;
+      setNotifications([]);
+      return;
     }
-  }, [authenticated]);
+
+    const token = getToken();
+    if (!token) return;
+
+    const controller = new AbortController();
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const connect = async () => {
+      try {
+        const res = await fetch(`${API_URL}/notifications/stream`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) throw new Error(`SSE status ${res.status}`);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!disposed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            if (frame.includes('event: notification')) {
+              void queryClient.invalidateQueries({ queryKey: qk.notifications.all });
+            }
+          }
+        }
+      } catch {
+        // Fall through to reconnect; 30s query polling still runs in parallel.
+      }
+      if (!disposed && !controller.signal.aborted) {
+        reconnectTimer = setTimeout(() => void connect(), 5_000);
+      }
+    };
+
+    void connect();
+    return () => {
+      disposed = true;
+      controller.abort();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+    };
+  }, [authenticated, queryClient, setNotifications]);
 
   useEffect(() => {
     if (!authenticated || !items) return;

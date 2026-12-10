@@ -43,6 +43,7 @@ const CATEGORY_ORDER: NotificationCategory[] = [
   'research',
   'learning',
   'broker',
+  'billing',
   'announcement',
 ];
 
@@ -113,10 +114,24 @@ export function NotificationsSection() {
         </p>
       </Card>
 
-      <Card title="Other channels">
+      <Card title="Email and other channels">
         <SettingRow
-          label="Security emails"
-          hint="Sign-in alerts, password changes and payment receipts."
+          label="End-of-day summary email"
+          htmlFor="notify-eod-email"
+          hint="Daily paper-trading portfolio wrap-up sent after market close."
+          control={
+            <Toggle
+              id="notify-eod-email"
+              label="End-of-day summary email"
+              disabled={saving}
+              checked={prefs.eodSummary}
+              onChange={(eodSummary) => void update('notifications', { eodSummary })}
+            />
+          }
+        />
+        <SettingRow
+          label="Security and billing emails"
+          hint="Sign-in alerts, password changes, payment receipts, renewals, and cancellations."
           control={
             <Badge tone="positive" className="px-1.5 py-0 text-[9px]">
               ALWAYS ON
@@ -124,10 +139,9 @@ export function NotificationsSection() {
           }
         />
         <SettingRow
-          label="Product and marketing email"
-          hint="Announcements and product updates by email."
-          unavailable="TradeW sends no marketing email and has no email preference system. There is nothing to opt out of."
-          control={<span className="text-sm text-muted">—</span>}
+          label="Product announcements"
+          hint="Platform updates broadcast in-app and via email when major changes ship."
+          control={<Badge tone="neutral" className="px-1.5 py-0 text-[9px]">IN-APP + EMAIL</Badge>}
         />
         <SettingRow
           label="SMS notifications"

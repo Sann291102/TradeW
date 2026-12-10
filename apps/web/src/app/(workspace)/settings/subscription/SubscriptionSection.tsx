@@ -151,7 +151,7 @@ export function SubscriptionSection() {
                   {t.save > 0 ? `Save ${usd(t.save)}` : ''}
                 </div>
                 <Link
-                  href="/checkout"
+                  href={`/checkout?item=sentinel_${t.months}m`}
                   className={cn('mt-3', buttonClasses({ variant: t.popular ? 'primary' : 'outline', size: 'sm' }))}
                 >
                   Choose plan

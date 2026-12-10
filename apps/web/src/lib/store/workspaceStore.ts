@@ -268,6 +268,7 @@ export type NotificationCategory =
   | 'research'
   | 'portfolio'
   | 'broker'
+  | 'billing'
   | 'announcement';
 
 export interface NotificationItem {
@@ -290,18 +291,9 @@ export const NOTIFICATION_CATEGORY_TONE: Record<NotificationCategory, 'neutral' 
   research: 'neutral',
   portfolio: 'warning',
   broker: 'neutral',
+  billing: 'brand',
   announcement: 'brand',
 };
-
-function seedNotifications(): NotificationItem[] {
-  return [
-    { id: 'n1', category: 'sentinel', title: 'Sentinel observation', body: 'India VIX at 10.0 — elevated within 15 minutes of a losing exit.', time: '2m ago', read: false },
-    { id: 'n2', category: 'trade', title: 'Order filled', body: 'BUY NIFTY 23900 CE × 75 filled at ₹142.30.', time: '18m ago', read: false },
-    { id: 'n3', category: 'portfolio', title: 'Portfolio alert', body: "Today's P&L crossed +₹4,800.", time: '41m ago', read: true },
-    { id: 'n4', category: 'learning', title: 'Continue learning', body: '"New Trader Foundations" — 3 lessons left in this path.', time: '2h ago', read: true },
-    { id: 'n5', category: 'announcement', title: 'TradeW update', body: 'Workspace layouts, command palette and themes are now available.', time: '1d ago', read: true },
-  ];
-}
 
 // ---------------------------------------------------------------------------
 // Theme
@@ -743,7 +735,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
           workspaceTabs: s.workspaceTabs.map((t2) => (t2.id === s.activeTabId ? { ...t2, watchlistTab: tab } : t2)),
         })),
 
-      notifications: seedNotifications(),
+      notifications: [],
       unreadCount: () => get().notifications.filter((n) => !n.read).length,
       markNotificationRead: (id) =>
         set((s) => ({ notifications: s.notifications.map((n) => (n.id === id ? { ...n, read: true } : n)) })),

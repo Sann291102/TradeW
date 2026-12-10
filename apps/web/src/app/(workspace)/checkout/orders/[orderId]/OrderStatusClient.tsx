@@ -148,6 +148,26 @@ export function OrderStatusClient({ orderId }: { orderId: string }) {
                     Try again
                   </Link>
                 )}
+                {order.hostedInvoiceUrl && (
+                  <a
+                    href={order.hostedInvoiceUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={buttonClasses({ variant: 'outline' })}
+                  >
+                    View Stripe invoice
+                  </a>
+                )}
+                {order.invoicePdf && (
+                  <a
+                    href={order.invoicePdf}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={buttonClasses({ variant: 'outline' })}
+                  >
+                    Download PDF receipt
+                  </a>
+                )}
                 <Link href="/settings/billing" className={buttonClasses({ variant: 'outline' })}>
                   Billing &amp; receipts
                 </Link>

@@ -2,7 +2,7 @@ import { api } from './api';
 
 export interface NotificationItem {
   id: string;
-  category: 'trade' | 'sentinel' | 'learning' | 'research' | 'portfolio' | 'broker' | 'announcement';
+  category: 'trade' | 'sentinel' | 'learning' | 'research' | 'portfolio' | 'broker' | 'billing' | 'announcement';
   title: string;
   body: string;
   time: string;

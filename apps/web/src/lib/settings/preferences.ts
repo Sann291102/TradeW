@@ -160,6 +160,7 @@ export type NotificationCategory =
   | 'research'
   | 'portfolio'
   | 'broker'
+  | 'billing'
   | 'announcement';
 
 export interface NotificationPreferences {
@@ -169,6 +170,8 @@ export interface NotificationPreferences {
   /** The chime that plays on a new notification. Read by
    *  `components/shell/NotificationSync.tsx`. */
   sound: boolean;
+  /** Opt-out toggle read by backend EodSummaryService. */
+  eodSummary: boolean;
 }
 
 export const NOTIFICATION_CATEGORY_LABELS: Record<NotificationCategory, { label: string; hint: string }> = {
@@ -178,6 +181,7 @@ export const NOTIFICATION_CATEGORY_LABELS: Record<NotificationCategory, { label:
   research: { label: 'Research', hint: 'Research output and market analysis' },
   learning: { label: 'Learning', hint: 'Course progress and new concepts' },
   broker: { label: 'Broker', hint: 'Connection state and token expiry for a linked broker' },
+  billing: { label: 'Billing', hint: 'Payment confirmations, renewals, failures and refunds' },
   announcement: { label: 'Product', hint: 'System updates and product announcements' },
 };
 
@@ -189,9 +193,11 @@ export const DEFAULT_NOTIFICATIONS: NotificationPreferences = {
     research: true,
     learning: true,
     broker: true,
+    billing: true,
     announcement: true,
   },
   sound: true,
+  eodSummary: true,
 };
 
 // ---------------------------------------------------------------------------
@@ -302,6 +308,7 @@ export function parsePreferences(raw: Record<string, unknown> | null | undefined
         ]),
       ) as Record<NotificationCategory, boolean>,
       sound: pickBool(n?.sound, DEFAULT_NOTIFICATIONS.sound),
+      eodSummary: pickBool(n?.eodSummary, DEFAULT_NOTIFICATIONS.eodSummary),
     },
     privacy: {
       productAnalytics: pickBool(p?.productAnalytics, DEFAULT_PRIVACY.productAnalytics),
