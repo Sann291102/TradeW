@@ -5,7 +5,13 @@ import { isTradingDay } from '../discipline/market-calendar';
 import { istDayKey } from './ist-time.util';
 import { MarketPriceService, parseOptionSymbol } from './market-price.service';
 import { OrderService } from './order.service';
-import { decideSweep, intrinsicValue, type SweepClock } from './square-off-policy';
+import {
+  decideSettlementRetry,
+  decideSweep,
+  intrinsicValue,
+  SETTLEMENT_BACKFILL_HINT,
+  type SweepClock,
+} from './square-off-policy';
 
 const SWEEP_JOB = 'square-off-sweep';
 const DEFAULT_SWEEP_MS = 30_000;
@@ -18,6 +24,15 @@ export interface SquareOffSummary {
   settled: number;
   skipped: number;
   errors: number;
+  /**
+   * Positions that need settling but cannot be settled from real data, and are
+   * now waiting out `SETTLEMENT_RETRY_BACKOFF_MS` before being asked again.
+   *
+   * Counted apart from `errors` because they are a different thing to act on: an
+   * error is something that may well work next tick, a blocked settlement will
+   * not work until someone backfills the expiry session.
+   */
+  blocked: number;
 }
 
 /** IST minute-of-day. Local on purpose: importing the paper-execution module's
@@ -69,6 +84,17 @@ export class SquareOffService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(SquareOffService.name);
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  /**
+   * `userId:instrumentId` -> when settling it last failed for want of a real
+   * underlying price.
+   *
+   * In memory on purpose. It holds no decision and no money — losing it on a
+   * restart costs exactly one extra attempt and one extra log line, which is
+   * also the behaviour you want after a deploy that might have fixed the cause.
+   * A column would have to be migrated, kept in step with the position's own
+   * lifecycle, and cleared on every successful settlement, to buy nothing.
+   */
+  private readonly settlementFailures = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -97,8 +123,15 @@ export class SquareOffService implements OnModuleInit, OnModuleDestroy {
     this.running = true;
     try {
       const s = await this.sweep();
+      // `blocked` is deliberately NOT a reason to log. A position that cannot be
+      // settled stays blocked indefinitely, and including it here is what put
+      // 2294 identical sweep lines into one session's log beside 2294 errors.
+      // The blocked position reports itself from `settle`, once per backoff.
       if (s.squaredOff || s.settled || s.errors) {
-        this.logger.log(`square-off sweep: ${s.squaredOff} squared off, ${s.settled} settled, ${s.errors} errors (of ${s.examined}).`);
+        this.logger.log(
+          `square-off sweep: ${s.squaredOff} squared off, ${s.settled} settled, ${s.errors} errors, ` +
+            `${s.blocked} awaiting a real settlement price (of ${s.examined}).`,
+        );
       }
     } catch (err) {
       this.logger.error('square-off sweep failed', err as Error);
@@ -110,7 +143,7 @@ export class SquareOffService implements OnModuleInit, OnModuleDestroy {
   /** One pass. Public so the admin console / a script can run it on demand. */
   async sweep(now: Date = new Date()): Promise<SquareOffSummary> {
     const clock: SweepClock = { dayKey: istDayKey(now), minuteOfDay: istMinuteOfDay(now), tradingDay: isTradingDay(now) };
-    const summary: SquareOffSummary = { examined: 0, squaredOff: 0, settled: 0, skipped: 0, errors: 0 };
+    const summary: SquareOffSummary = { examined: 0, squaredOff: 0, settled: 0, skipped: 0, errors: 0, blocked: 0 };
 
     // Only what could ever be due: intraday positions, and any option (which can
     // expire whatever its product type). CNC equity is settled by SettlementService.
@@ -134,9 +167,16 @@ export class SquareOffService implements OnModuleInit, OnModuleDestroy {
     });
     const intentFor = new Map(agentOwned.map((a) => [`${a.userId}:${a.instrumentId}`, a]));
 
+    // Keys this pass saw, so `settlementFailures` cannot outlive the positions
+    // it describes. A position closed by its owner, or by any path other than
+    // this sweep, simply stops appearing in the query above.
+    const present = new Set<string>();
+
     for (const position of positions) {
       summary.examined++;
-      const agent = intentFor.get(`${position.userId}:${position.instrumentId}`) ?? null;
+      const settlementKey = `${position.userId}:${position.instrumentId}`;
+      present.add(settlementKey);
+      const agent = intentFor.get(settlementKey) ?? null;
       const intentId = agent?.intentId ?? null;
       // The contract's own symbol (UNDERLYING:YYYYMMDD:STRIKE:CE|PE) is its
       // identity and states the expiry unambiguously; the stored `expiryDate`
@@ -160,6 +200,21 @@ export class SquareOffService implements OnModuleInit, OnModuleDestroy {
       if (action.kind === 'none') {
         summary.skipped++;
         continue;
+      }
+
+      // A settlement that just failed for want of a real underlying price is
+      // not retried every tick. Asked BEFORE the claim below, deliberately:
+      // claiming and releasing the position would churn an agent's
+      // `ExecutionPosition` between OPEN and EXITING twice a minute for nothing.
+      if (action.kind === 'settle') {
+        const retry = decideSettlementRetry(
+          { expiryDayKey, lastFailureAt: this.settlementFailures.get(settlementKey) ?? null },
+          { dayKey: clock.dayKey, nowMs: now.getTime() },
+        );
+        if (retry.kind === 'backing-off') {
+          summary.blocked++;
+          continue;
+        }
       }
 
       // An agent-owned position is CLAIMED (OPEN -> EXITING) before anything is
@@ -189,10 +244,15 @@ export class SquareOffService implements OnModuleInit, OnModuleDestroy {
         } else {
           const settled = await this.settle(position, contract, now);
           if (!settled) {
-            summary.errors++;
+            // No real price, so nothing was settled and nothing is wrong with
+            // the platform — the input is missing. Remembered so the next tick
+            // backs off instead of logging this again 120 times an hour.
+            this.settlementFailures.set(settlementKey, now.getTime());
+            summary.blocked++;
             await this.release(claimed ? intentId : null);
             continue;
           }
+          this.settlementFailures.delete(settlementKey);
           await this.labelAgentExit(settled, intentId, 'EXPIRY');
           summary.settled++;
         }
@@ -203,6 +263,10 @@ export class SquareOffService implements OnModuleInit, OnModuleDestroy {
           `square-off sweep: ${action.kind} failed for ${position.instrument.symbol} (user ${position.userId}) — ${(err as Error).message}`,
         );
       }
+    }
+
+    for (const key of this.settlementFailures.keys()) {
+      if (!present.has(key)) this.settlementFailures.delete(key);
     }
     return summary;
   }
@@ -231,7 +295,8 @@ export class SquareOffService implements OnModuleInit, OnModuleDestroy {
     if (value == null) {
       this.logger.error(
         `cannot settle ${instrument.symbol}: no real underlying settlement price for ${underlying ?? '?'} on ${expiryIso ?? '?'}. ` +
-          'Left open rather than settled at a guess.',
+          'Left open rather than settled at a guess. ' +
+          `Backfill that session's bars to unblock it: ${SETTLEMENT_BACKFILL_HINT}`,
       );
       return null;
     }
