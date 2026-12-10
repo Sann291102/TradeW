@@ -1208,6 +1208,7 @@ enum NotificationCategory {
   research
   portfolio
   broker
+  billing
   announcement
 }
 
@@ -1218,12 +1219,15 @@ model Notification {
   title     String
   body      String
   read      Boolean              @default(false)
+  dedupeKey String?
   metadata  Json? // flexible payload: orderId, symbol, link, etc.
   createdAt DateTime             @default(now())
   user      User                 @relation(fields: [userId], references: [id])
 
+  @@unique([userId, dedupeKey])
   @@index([userId, createdAt])
   @@index([userId, read])
+  @@index([createdAt])
 }
 
 // ============================================================================
@@ -5487,6 +5491,8 @@ model BillingOrder {
   stripeInvoiceId       String?              @unique
   stripeSubscriptionId  String?
   stripePriceId         String?
+  hostedInvoiceUrl      String?
+  invoicePdf            String?
   // Stripe Tax references: the calculation quoted at checkout (one-time) and
   // the tax transaction recorded after payment.
   taxCalculationId      String?
