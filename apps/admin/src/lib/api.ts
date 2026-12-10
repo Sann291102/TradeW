@@ -314,7 +314,7 @@ export interface ExecutionStats { enabledProfiles: number; byStatus: Array<{ sta
 export interface TraceStage { id: string; label: string; present: boolean; at: string | null; summary: string; detail?: Record<string, unknown>; }
 export interface ExecutionTrace { intentId: string; orderId: string | null; status: string; environment: string; symbol: string; contractSymbol: string; agent: string; profileName: string; decidedAt: string; stages: TraceStage[]; }
 export interface ExecutionRunResult { outcome: string; profileId: string; profileName: string; reason: string; intentId: string | null; orderId: string | null; verdict: string | null; checks: Array<{ id: string; label: string; passed: boolean; detail: string }>; }
-export interface UserRow { id: string; email: string; country: string; experienceLevel: string | null; isAdmin: boolean; createdAt: string; _count: { orders: number; trades: number; notifications: number }; subscriptions: Array<{ status: string; planId: string }>; }
+export interface UserRow { id: string; email: string; country: string; experienceLevel: string | null; isAdmin: boolean; createdAt: string; _count: { orders: number; trades: number; notifications: number }; subscriptions: Array<{ status: string; planId: string; plan?: { code: string; name: string } }>; }
 /** `userAgent` and `metadata` were always on the wire — `AdminService.auditEvents`
  *  selects the whole row — but were undeclared here, so the Audit page could not
  *  render what an action was done TO without appearing to invent it. */
@@ -372,6 +372,37 @@ export interface EmailDeliveryRow {
   isTest: boolean;
   createdAt: string;
   toAddress: string;
+}
+
+export interface AdminBillingOrderRow {
+  id: string;
+  userId: string;
+  itemId: string;
+  kind: string;
+  status: string;
+  currency: string;
+  subtotalMinor: number;
+  taxMinor: number;
+  totalMinor: number;
+  refundedMinor: number;
+  stripePaymentIntentId: string | null;
+  stripeInvoiceId: string | null;
+  hostedInvoiceUrl: string | null;
+  failureReason: string | null;
+  paidAt: string | null;
+  createdAt: string;
+  user: { id: string; email: string };
+}
+export interface AdminWebhookRow {
+  id: string;
+  eventId: string;
+  type: string;
+  livemode: boolean;
+  status: string;
+  attempts: number;
+  lastError: string | null;
+  receivedAt: string;
+  processedAt: string | null;
 }
 
 export const admin = {
@@ -450,5 +481,29 @@ export const admin = {
     setPerceptorEnabled: (id: string, enabled: boolean) => adminApi(`/cognition/perceptors/${encodeURIComponent(id)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) }),
     resolveProposal: (id: string, status: 'accepted' | 'dismissed' | 'done', resolution?: string) => adminApi(`/cognition/proposals/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: JSON.stringify({ status, resolution }) }),
     run: (domain?: PerceptDomain) => adminApi<EpisodeRow>('/cognition/run', { method: 'POST', body: JSON.stringify(domain ? { domain } : {}) }),
+  },
+  billing: {
+    orders: (q: Record<string, string | number | undefined> = {}) =>
+      adminApi<{ orders: AdminBillingOrderRow[] }>(`/billing/orders?${qs(q)}`),
+    refund: (orderId: string, body: { amountMinor?: number; reason?: string } = {}) =>
+      adminApi<{ refundId: string; status: string; amount: number; currency: string }>(
+        `/billing/orders/${encodeURIComponent(orderId)}/refund`,
+        { method: 'POST', body: JSON.stringify(body) },
+      ),
+    webhooks: (q: Record<string, string | number | undefined> = {}) =>
+      adminApi<{ events: AdminWebhookRow[] }>(`/billing/webhooks?${qs(q)}`),
+    retryWebhook: (eventId: string) =>
+      adminApi<{ eventId: string; status: string }>(
+        `/billing/webhooks/${encodeURIComponent(eventId)}/retry`,
+        { method: 'POST', body: '{}' },
+      ),
+  },
+  notifications: {
+    broadcast: (body: { title: string; body: string; sendEmail?: boolean }) =>
+      adminApi<{ created: number; emailed?: number }>('/notifications/broadcast', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    cleanup: () => adminApi<{ deletedNotifications: number; deletedEmailLogs: number }>('/notifications/cleanup', { method: 'POST', body: '{}' }),
   },
 };

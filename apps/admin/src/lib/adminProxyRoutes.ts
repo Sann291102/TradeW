@@ -194,6 +194,14 @@ export const ADMIN_PROXY_ROUTES: RouteRule[] = [
   { method: 'GET', segments: ['email-templates', 'deliveries', 'recent'] },
   { method: 'POST', segments: ['email-templates', '*', 'preview'] },
   { method: 'POST', segments: ['email-templates', '*', 'test-send'] },
+
+  // Billing & operator notification broadcasts.
+  { method: 'GET', segments: ['billing', 'orders'] },
+  { method: 'POST', segments: ['billing', 'orders', '*', 'refund'] },
+  { method: 'GET', segments: ['billing', 'webhooks'] },
+  { method: 'POST', segments: ['billing', 'webhooks', '*', 'retry'] },
+  { method: 'POST', segments: ['notifications', 'broadcast'] },
+  { method: 'POST', segments: ['notifications', 'cleanup'] },
 ];
 
 /**

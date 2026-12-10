@@ -72,7 +72,9 @@ export default function AdminSystemPage() {
                 <Td className="text-muted">{user.experienceLevel ?? '—'}</Td>
                 <Td className="num text-right">{fmtNum(user._count.orders)}</Td>
                 <Td className="num text-right">{fmtNum(user._count.trades)}</Td>
-                <Td className="text-muted">{user.subscriptions[0]?.planId ?? 'free'}</Td>
+                <Td className="text-muted">
+                  {user.subscriptions[0]?.plan?.name ?? user.subscriptions[0]?.planId ?? 'free'}
+                </Td>
                 <Td>{user.isAdmin ? <Pill tone="info">admin</Pill> : <span className="text-faint">—</span>}</Td>
               </tr>
             ))}

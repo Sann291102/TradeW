@@ -25,6 +25,9 @@ function killExistingProcesses() {
       try {
         execSync('taskkill /F /IM cloudflared.exe /T', { stdio: 'ignore' });
       } catch {}
+      try {
+        execSync('taskkill /F /IM stripe.exe /T', { stdio: 'ignore' });
+      } catch {}
       const targetPorts = [3000, 3001, 4000, 4010, 4011, 4020, 4600];
       const netstatOutput = execSync('netstat -ano', { encoding: 'utf8' });
       const pidsToKill = new Set();
@@ -304,6 +307,91 @@ async function startCloudflareTunnel(svc) {
   return null;
 }
 
+const STRIPE_HANDLED_EVENTS = [
+  'customer.created',
+  'customer.updated',
+  'payment_intent.created',
+  'payment_intent.succeeded',
+  'payment_intent.payment_failed',
+  'payment_intent.canceled',
+  'payment_method.attached',
+  'payment_method.detached',
+  'setup_intent.succeeded',
+  'charge.refunded',
+  'invoice.paid',
+  'invoice.payment_failed',
+  'customer.subscription.updated',
+  'customer.subscription.deleted',
+].join(',');
+
+function readEnvFlag(key) {
+  if (process.env[key]) return process.env[key];
+  const envPath = join(ROOT, '.env');
+  if (!existsSync(envPath)) return null;
+  for (const rawLine of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    if (line.slice(0, eq).trim() !== key) continue;
+    return line.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
+  }
+  return null;
+}
+
+function isLocalDatabaseUrl() {
+  const url = readEnvFlag('DATABASE_URL');
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+async function startStripeWebhookListener() {
+  const stripeBin = join(ROOT, '.stripe-cli', process.platform === 'win32' ? 'stripe.exe' : 'stripe');
+  if (!existsSync(stripeBin)) return;
+  const mode = (readEnvFlag('STRIPE_MODE') || 'test').toLowerCase();
+  const secretKey = readEnvFlag('STRIPE_SECRET_KEY') || '';
+  if (mode !== 'test' || !secretKey.startsWith('sk_test_')) return;
+
+  console.log('[STRIPE] Starting test-mode webhook listener -> http://127.0.0.1:4000/stripe/webhook...');
+  const logPath = join(LOGS_DIR, 'stripe-listen.log');
+  writeFileSync(logPath, '');
+  const logStream = createWriteStream(logPath, { flags: 'a' });
+
+  const proc = spawn(
+    stripeBin,
+    ['listen', '--events', STRIPE_HANDLED_EVENTS, '--forward-to', 'http://127.0.0.1:4000/stripe/webhook'],
+    { cwd: ROOT, shell: false, env: process.env },
+  );
+  proc.stdout?.pipe(logStream);
+  proc.stderr?.pipe(logStream);
+  processes.push({ name: 'stripe-listen', proc });
+
+  let exited = false;
+  proc.on('exit', () => {
+    exited = true;
+  });
+
+  for (let i = 0; i < 8; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    if (exited) {
+      console.warn('[WARN] Stripe CLI listener exited early — check .logs/stripe-listen.log (run `.stripe-cli\\stripe.exe login` if unauthenticated).');
+      return;
+    }
+    if (existsSync(logPath)) {
+      const text = readFileSync(logPath, 'utf8');
+      if (text.includes('Ready!')) {
+        console.log('[READY] Stripe CLI listener — forwarding test webhooks to http://127.0.0.1:4000/stripe/webhook');
+        return;
+      }
+    }
+  }
+}
+
 async function main() {
   console.log('====================================================');
   console.log('       TradeW Full Stack & Cloudflare Launcher      ');
@@ -316,6 +404,19 @@ async function main() {
   if (db.status !== 0) {
     console.error('[STARTUP FAILED] Postgres is not available. Fix the message above and re-run.');
     process.exit(1);
+  }
+
+  if (isLocalDatabaseUrl()) {
+    console.log('[DB] Applying pending Prisma migrations to local database...');
+    const mig = spawnSync('npm', ['run', 'migrate:deploy', '-w', '@tradew/database'], {
+      cwd: ROOT,
+      stdio: 'inherit',
+      shell: true,
+    });
+    if (mig.status !== 0) {
+      console.error('\n[STARTUP FAILED] Prisma migrations failed. Fix the error above and re-run.');
+      process.exit(1);
+    }
   }
 
   // Rebuild any workspace package (@tradew/types, @tradew/database,
@@ -361,6 +462,9 @@ async function main() {
 
   // Only tunnel services that actually came up — a tunnel to a dead port is
   // just a second place to hide the same failure.
+  if (serviceState.get('api')?.ready) {
+    await startStripeWebhookListener();
+  }
   console.log('\n[WAITING] Starting Cloudflare tunnels for public endpoints...\n');
   const tunnelServices = SERVICES.filter((s) => s.tunnel && serviceState.get(s.id)?.ready);
   await Promise.all(tunnelServices.map((svc) => startCloudflareTunnel(svc)));

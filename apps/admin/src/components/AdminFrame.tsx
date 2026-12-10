@@ -9,6 +9,7 @@ import { admin, AdminApiError } from '@/lib/api';
 const SECTIONS = [
   { href: '/', label: 'Overview', exact: true },
   { href: '/orders', label: 'Orders' },
+  { href: '/billing', label: 'Billing & Comms' },
   { href: '/ai', label: 'AI & Sentinel' },
   { href: '/cognition', label: 'Perceptors & Neural' },
   { href: '/knowledge', label: 'Knowledge' },
