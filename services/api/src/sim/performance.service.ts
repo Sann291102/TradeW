@@ -89,10 +89,9 @@ export interface TodayPerformance {
   /** What `todaysPnl` has netted. Read from this day's trades through
    *  `dayTradeAggregate`, whose window is `dayBoundsUtc(istDateKey())`;
    *  `summary.todaysCharges` asks the same question through
-   *  `startOfIstDay()`. The two agree except across a sub-second skew in
-   *  `startOfIstDay`, which rounds to the current millisecond — pre-existing,
-   *  and reachable only by a fill in the first fraction of a second of the
-   *  IST day. */
+   *  `startOfIstDay()`. Those are the same instant — two derivations of IST
+   *  midnight that now agree exactly, since `istOffsetMs` stopped folding
+   *  the current millisecond into its offset (see ist-time.util.ts). */
   todaysCharges: number;
   topGainer: { symbol: string; pnl: number } | null;
   topLoser: { symbol: string; pnl: number } | null;
@@ -257,9 +256,11 @@ export class PerformanceService implements OnModuleInit, OnModuleDestroy {
    *  today's opening mark. Best-effort by construction: there is nothing
    *  more authoritative to open a brand-new account's history from.
    *
-   *  That fallback is exact only because `dailyPnl` is net of the day's
-   *  charges. While it was gross, this understated the opening mark by them
-   *  and so overstated the first day's return. */
+   *  That fallback got closer when `dailyPnl` started netting the day's
+   *  charges — while it was gross, this understated the opening mark by them
+   *  and so overstated the first day's return. It is still not exact: see
+   *  `today()`, where the same expression is used, on the settled holdings
+   *  that move `netWorth` without moving `dailyPnl`. */
   private async openingValueFor(userId: string, dateKey: string, fallback: number): Promise<number> {
     const { dayKey: epochDay } = await this.epochOf(userId);
     const prior = await this.prisma.portfolioSnapshot.findFirst({
@@ -398,9 +399,17 @@ export class PerformanceService implements OnModuleInit, OnModuleDestroy {
     const dateKey = istDateKey();
     const dayAgg = await this.dayTradeAggregate(userId, dateKey);
     const movers = await this.dayMovers(userId, dateKey);
-    // Exact, now that `dailyPnl` is net of the day's charges: net worth less
-    // everything today did to it. Gross, this sat a day's charges below the
-    // real opening mark and `todaysReturnPct` was measured from there.
+    // No longer short by the day's charges, now that `dailyPnl` nets them —
+    // gross, this sat that much below the real opening mark and
+    // `todaysReturnPct` was measured from there.
+    //
+    // Still not exact, for a reason that predates this and is NOT fixed here:
+    // `dailyPnl` takes its mark-to-market term from
+    // `PositionService.todaysMarkToMarketChanges`, which covers open POSITIONS
+    // only, while `netWorth` also carries `holdingsValue`. A settled
+    // holding's move today therefore reaches net worth and not Today's P&L,
+    // so this opening value is off by that move. `HoldingsService` already
+    // computes a per-row `dayChange`; nothing sums it into the account total.
     const openingValue = round2(summary.netWorth - summary.dailyPnl);
 
     return {

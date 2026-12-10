@@ -36,6 +36,14 @@ export interface PortfolioSummary {
    * a symbol held under two product types. See daily-pnl.ts. A row's own
    * `dailyPnl` also stays gross, so the rows will not sum to this; that is
    * deliberate and daily-pnl.ts says why.
+   *
+   * Known gap, predating the charges work and NOT closed by it: the
+   * mark-to-market term comes from `PositionService.todaysMarkToMarketChanges`,
+   * which covers open POSITIONS only. A settled Holding's move today moves
+   * `netWorth` (through `holdingsValue`) without moving this, so
+   * `netWorth - dailyPnl` is not quite the account's opening value for a day
+   * its holdings moved. `HoldingsService` already computes a per-row
+   * `dayChange`; nothing sums it into the account total.
    */
   dailyPnl: number;
   /** Open positions' current market value only — see currentValue for
