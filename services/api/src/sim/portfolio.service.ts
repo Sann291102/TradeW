@@ -48,7 +48,55 @@ export interface PortfolioSummary {
   /** Mark-to-market value of everything held right now: positionValue +
    *  holdingsValue. */
   currentValue: number;
-  /** realizedPnl + unrealizedPnl — lifetime P&L across the whole account. */
+  /**
+   * Brokerage + statutory charges paid since the last reset — the term that
+   * makes the balance add up. `realizedPnl` is GROSS of it (see
+   * `OrderService.lifetimeCharges` and PaperWallet.cashBalance's schema
+   * comment), so the gap between gross P&L and the cash a flat account holds
+   * is exactly this.
+   *
+   * Summed from the trades, independently of `overallPnl`, rather than taken
+   * as the leftover of the identity above. That is the point: when the two
+   * disagree the screen shows it, instead of relabelling a ledger drift as a
+   * charge.
+   */
+  lifetimeCharges: number;
+  /**
+   * Lifetime P&L across the whole account, NET of charges — defined as
+   * `netWorth - startingBalance`: what the account is worth now, against the
+   * capital it was granted.
+   *
+   * Net, not gross, because this is the number printed beside Available
+   * Balance and the two have to reconcile. It used to be
+   * `realizedPnl + unrealizedPnl`, which is gross — an account granted
+   * 10,00,000 that had closed everything showed a P&L and a balance that
+   * differed by the charges it had paid, a figure that appeared nowhere on
+   * the page.
+   *
+   * Algebraically this IS `realized + unrealized - charges`. Cash never gets
+   * a holding's cost back (`SettlementService` releases the blocked margin,
+   * not the cash), so for any margin rate:
+   *
+   *     cash     = startingBalance + realizedPnl - charges
+   *                  - marginUsed - holdingsCost
+   *     netWorth = cash + marginUsed + positionsUnrealized + holdingsValue
+   *     ⇒ netWorth - startingBalance
+   *         = realizedPnl + positionsUnrealized
+   *             + (holdingsValue - holdingsCost) - charges
+   *         = realizedPnl + unrealizedPnl - lifetimeCharges
+   *
+   * Written the first way on purpose: that form holds BY CONSTRUCTION, so
+   *
+   *     netWorth === startingBalance + overallPnl
+   *
+   * — the subtraction a user does by eye between the two tiles — stays exact
+   * even if `lifetimeCharges` or the wallet ledger ever drifts, instead of
+   * inheriting the drift. Asserted in portfolio-reconciliation.spec.ts.
+   *
+   * It also puts this tile back in step with `PerformanceService.overview`,
+   * whose `overallReturnPct` has always been computed from `netWorth` and so
+   * was quoting a different return than the gross figure beside it implied.
+   */
   overallPnl: number;
   /**
    * This paper engine has no margin/leverage facility separate from cash —
@@ -80,11 +128,12 @@ export class PortfolioService {
   ) {}
 
   async summary(userId: string): Promise<PortfolioSummary> {
-    const [wallet, openPositions, holdingRows, todaysRealizedPnl] = await Promise.all([
+    const [wallet, openPositions, holdingRows, todaysRealizedPnl, lifetimeCharges] = await Promise.all([
       this.orders.ensureWallet(userId),
       this.positions.list(userId),
       this.holdings.list(userId),
       this.positions.todaysRealizedPnlForAccount(userId),
+      this.orders.lifetimeCharges(userId),
     ]);
     const markToMarketChanges = await this.positions.todaysMarkToMarketChanges(userId, openPositions);
 
@@ -122,22 +171,30 @@ export class PortfolioService {
     const marginUsed = Number(wallet.marginUsed);
     const realizedPnl = Number(wallet.realizedPnl);
 
+    const startingBalance = Number(wallet.startingBalance);
+    const netWorth = round2(availableBalance + marginUsed + positionsUnrealizedPnl + holdingsValue);
+
     return {
-      startingBalance: Number(wallet.startingBalance),
+      startingBalance,
       availableBalance,
       marginUsed,
       realizedPnl,
       unrealizedPnl,
       dailyPnl,
       positionValue,
-      netWorth: round2(availableBalance + marginUsed + positionsUnrealizedPnl + holdingsValue),
+      netWorth,
       openPositionsCount: openPositions.length,
       positionsUnrealizedPnl,
       holdingsUnrealizedPnl,
       holdingsValue,
       investedAmount,
       currentValue,
-      overallPnl: round2(realizedPnl + unrealizedPnl),
+      lifetimeCharges,
+      // Net of charges, and stated against netWorth rather than as
+      // `realized + unrealized - lifetimeCharges` so the identity
+      // `startingBalance + overallPnl === netWorth` cannot drift. Equal to
+      // that sum — see the field's docstring for the algebra.
+      overallPnl: round2(netWorth - startingBalance),
       availableMargin: availableBalance,
     };
   }

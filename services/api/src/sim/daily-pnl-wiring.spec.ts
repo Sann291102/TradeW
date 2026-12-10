@@ -63,6 +63,9 @@ function positionService(prisma: unknown) {
 function portfolioService(positions: PositionService) {
   const orders = {
     ensureWallet: vi.fn(async () => ({ startingBalance: 1_000_000, cashBalance: 1_000_000, marginUsed: 0, realizedPnl: 0 })),
+    // Overall P&L is net of charges (portfolio-reconciliation.spec.ts); these
+    // assertions are about Today's P&L, so the account has paid none.
+    lifetimeCharges: vi.fn(async () => 0),
   };
   const holdings = { list: vi.fn(async () => []) };
   return new PortfolioService(orders as never, positions, holdings as never);

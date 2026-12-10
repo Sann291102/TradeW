@@ -177,6 +177,11 @@ export interface PortfolioSummary {
   holdingsValue: number;
   investedAmount: number;
   currentValue: number;
+  /** Brokerage + statutory charges paid since the last reset. Deducted from
+   *  cash but not from `realizedPnl`, which is gross — so this is the term
+   *  that makes `startingBalance + overallPnl === netWorth` add up. */
+  lifetimeCharges: number;
+  /** Lifetime P&L NET of charges (realized + unrealized - lifetimeCharges). */
   overallPnl: number;
   availableMargin: number;
 }
