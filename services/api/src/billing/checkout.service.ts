@@ -11,7 +11,7 @@ import { StripeCustomerService } from './stripe-customer.service';
 import { StripePriceService } from './stripe-price.service';
 import { PaymentMethodsService } from './payment-methods.service';
 import { CustomerService } from './customer.service';
-import { toClientError, describeStripeError } from './stripe-errors';
+import { toClientError, describeStripeError, isTaxNotConfiguredError } from './stripe-errors';
 import { billingAudit } from './billing-audit';
 import {
   BILLING_CURRENCY,
@@ -277,36 +277,72 @@ export class CheckoutService {
       if (item.kind === 'one_time') {
         const promo = await this.resolvePromotionCode(promotionCode, item.amountMinor, item.currency);
         const discounted = Math.max(50, item.amountMinor - (promo?.discountMinor ?? 0));
-        const calc = await this.calculateOneTimeTax(customerId, item, promo ? discounted : item.amountMinor);
-        const taxLines = await this.taxLinesFromCalculation(calc);
-        return {
-          itemId: item.id,
-          label: item.label,
-          kind: item.kind,
-          currency: item.currency,
-          subtotalMinor: item.amountMinor,
-          discountMinor: promo ? item.amountMinor - discounted : 0,
-          taxMinor: calc.tax_amount_exclusive,
-          totalMinor: calc.amount_total,
-          taxLines,
-          taxNote: this.taxNote(calc.tax_amount_exclusive, taxLines),
-          taxCalculationId: calc.id ?? null,
-          billingAddressSummary: summary,
-          promotionCode: promo?.code ?? null,
-        };
+        try {
+          const calc = await this.calculateOneTimeTax(customerId, item, promo ? discounted : item.amountMinor);
+          const taxLines = await this.taxLinesFromCalculation(calc);
+          return {
+            itemId: item.id,
+            label: item.label,
+            kind: item.kind,
+            currency: item.currency,
+            subtotalMinor: item.amountMinor,
+            discountMinor: promo ? item.amountMinor - discounted : 0,
+            taxMinor: calc.tax_amount_exclusive,
+            totalMinor: calc.amount_total,
+            taxLines,
+            taxNote: this.taxNote(calc.tax_amount_exclusive, taxLines),
+            taxCalculationId: calc.id ?? null,
+            billingAddressSummary: summary,
+            promotionCode: promo?.code ?? null,
+          };
+        } catch (err) {
+          if (this.gateway.mode === 'test' && isTaxNotConfiguredError(err)) {
+            this.logger.warn('Stripe Tax not configured in Test Mode; quoting $0.00 tax fallback.');
+            return {
+              itemId: item.id,
+              label: item.label,
+              kind: item.kind,
+              currency: item.currency,
+              subtotalMinor: item.amountMinor,
+              discountMinor: promo ? item.amountMinor - discounted : 0,
+              taxMinor: 0,
+              totalMinor: promo ? discounted : item.amountMinor,
+              taxLines: [],
+              taxNote: 'Test mode: Stripe Tax head office address is not configured yet ($0.00 tax estimate).',
+              taxCalculationId: null,
+              billingAddressSummary: summary,
+              promotionCode: promo?.code ?? null,
+            };
+          }
+          throw err;
+        }
       }
       const price = await this.prices.resolve(item);
       const charge = chargeFor(item, address.country);
       const promo = await this.resolvePromotionCode(promotionCode, charge.amountMinor, charge.currency);
-      const preview = await this.gateway.stripe.invoices.createPreview({
-        customer: customerId,
-        // Learning bills ₹499 to an Indian billing address, $4.99 elsewhere,
-        // from the same Price's currency_options.
-        currency: charge.currency,
-        automatic_tax: { enabled: true },
-        ...(promo ? { discounts: [{ promotion_code: promo.promoId }] } : {}),
-        subscription_details: { items: [{ price: price.id, quantity: 1 }] },
-      });
+      let taxFallback = false;
+      const createPreview = (automaticTax: boolean) =>
+        this.gateway.stripe.invoices.createPreview({
+          customer: customerId,
+          // Learning bills ₹499 to an Indian billing address, $4.99 elsewhere,
+          // from the same Price's currency_options.
+          currency: charge.currency,
+          automatic_tax: { enabled: automaticTax },
+          ...(promo ? { discounts: [{ promotion_code: promo.promoId }] } : {}),
+          subscription_details: { items: [{ price: price.id, quantity: 1 }] },
+        });
+      let preview: Stripe.Invoice;
+      try {
+        preview = await createPreview(true);
+      } catch (err) {
+        if (this.gateway.mode === 'test' && isTaxNotConfiguredError(err)) {
+          taxFallback = true;
+          this.logger.warn('Stripe Tax not configured in Test Mode; quoting subscription with automatic_tax disabled.');
+          preview = await createPreview(false);
+        } else {
+          throw err;
+        }
+      }
       const taxMinor = (preview.total_taxes ?? []).reduce((s, t) => s + t.amount, 0);
       const discountMinor = (preview.total_discount_amounts ?? []).reduce((s, d) => s + d.amount, 0);
       const taxLines = await this.taxLinesFromInvoice(preview);
@@ -320,7 +356,9 @@ export class CheckoutService {
         taxMinor,
         totalMinor: preview.total,
         taxLines,
-        taxNote: this.taxNote(taxMinor, taxLines),
+        taxNote: taxFallback
+          ? 'Test mode: Stripe Tax head office address is not configured yet ($0.00 tax estimate).'
+          : this.taxNote(taxMinor, taxLines),
         taxCalculationId: null,
         billingAddressSummary: summary,
         promotionCode: promo?.code ?? null,
@@ -391,10 +429,22 @@ export class CheckoutService {
   ) {
     const stripe = this.gateway.stripe;
     const taxableAmount = promo ? Math.max(50, item.amountMinor - promo.discountMinor) : item.amountMinor;
-    const calc = await this.calculateOneTimeTax(customerId, item, taxableAmount);
+    let calc: Stripe.Tax.Calculation | null = null;
+    try {
+      calc = await this.calculateOneTimeTax(customerId, item, taxableAmount);
+    } catch (err) {
+      if (this.gateway.mode === 'test' && isTaxNotConfiguredError(err)) {
+        this.logger.warn('Stripe Tax not configured in Test Mode; creating one-time PaymentIntent without Stripe Tax.');
+        calc = null;
+      } else {
+        throw err;
+      }
+    }
+    const totalMinor = calc ? calc.amount_total : taxableAmount;
+    const taxMinor = calc ? calc.tax_amount_exclusive : 0;
     const pi = await stripe.paymentIntents.create(
       {
-        amount: calc.amount_total,
+        amount: totalMinor,
         currency: item.currency,
         customer: customerId,
         // Cards only, regardless of what the Dashboard enables.
@@ -404,7 +454,7 @@ export class CheckoutService {
           orderId: order.id,
           userId: order.userId,
           itemId: item.id,
-          taxCalculationId: calc.id ?? '',
+          taxCalculationId: calc?.id ?? '',
           ...(promo ? { promotionCode: promo.code } : {}),
         },
         // Explicit consent only. Unticked → the card is used once and is not
@@ -414,15 +464,15 @@ export class CheckoutService {
       },
       { idempotencyKey: `tradew-pi-${order.id}` },
     );
-    const taxLines = await this.taxLinesFromCalculation(calc);
+    const taxLines = calc ? await this.taxLinesFromCalculation(calc) : [];
     const updated = await this.prisma.billingOrder.update({
       where: { id: order.id },
       data: {
         stripePaymentIntentId: pi.id,
         paymentStatus: pi.status,
-        taxMinor: calc.tax_amount_exclusive,
-        totalMinor: calc.amount_total,
-        taxCalculationId: calc.id ?? null,
+        taxMinor,
+        totalMinor,
+        taxCalculationId: calc?.id ?? null,
         taxBreakdown: taxLines as unknown as Prisma.InputJsonValue,
       },
     });
@@ -439,21 +489,34 @@ export class CheckoutService {
   ) {
     const stripe = this.gateway.stripe;
     const price = await this.prices.resolve(item);
-    const sub = await stripe.subscriptions.create(
-      {
-        customer: customerId,
-        items: [{ price: price.id, quantity: 1 }],
-        currency,
-        payment_behavior: 'default_incomplete',
-        payment_settings: { save_default_payment_method: 'on_subscription', payment_method_types: ['card'] },
-        automatic_tax: { enabled: true },
-        ...(promotionCodeId ? { discounts: [{ promotion_code: promotionCodeId }] } : {}),
-        ...(paymentMethodId ? { default_payment_method: paymentMethodId } : {}),
-        metadata: { orderId: order.id, userId: order.userId, itemId: item.id },
-        expand: ['latest_invoice.confirmation_secret', 'latest_invoice.payments'],
-      },
-      { idempotencyKey: `tradew-sub-${order.id}` },
-    );
+    const createStripeSub = (automaticTax: boolean) =>
+      stripe.subscriptions.create(
+        {
+          customer: customerId,
+          items: [{ price: price.id, quantity: 1 }],
+          currency,
+          payment_behavior: 'default_incomplete',
+          payment_settings: { save_default_payment_method: 'on_subscription', payment_method_types: ['card'] },
+          automatic_tax: { enabled: automaticTax },
+          ...(promotionCodeId ? { discounts: [{ promotion_code: promotionCodeId }] } : {}),
+          ...(paymentMethodId ? { default_payment_method: paymentMethodId } : {}),
+          metadata: { orderId: order.id, userId: order.userId, itemId: item.id },
+          expand: ['latest_invoice.confirmation_secret', 'latest_invoice.payments'],
+        },
+        { idempotencyKey: automaticTax ? `tradew-sub-${order.id}` : `tradew-sub-${order.id}-notax` },
+      );
+
+    let sub: Stripe.Subscription;
+    try {
+      sub = await createStripeSub(true);
+    } catch (err) {
+      if (this.gateway.mode === 'test' && isTaxNotConfiguredError(err)) {
+        this.logger.warn('Stripe Tax not configured in Test Mode; creating subscription with automatic_tax disabled.');
+        sub = await createStripeSub(false);
+      } else {
+        throw err;
+      }
+    }
     const invoice = sub.latest_invoice as Stripe.Invoice | null;
     if (!invoice) throw new Error(`subscription ${sub.id} has no first invoice`);
     const taxMinor = (invoice.total_taxes ?? []).reduce((s, t) => s + t.amount, 0);

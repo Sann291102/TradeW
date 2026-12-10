@@ -17,6 +17,14 @@ export function describeStripeError(err: unknown): string {
   return err instanceof Error ? err.message.slice(0, 400) : String(err).slice(0, 400);
 }
 
+/** True when Stripe rejects automatic tax because the merchant's head office / tax registration isn't set yet. */
+export function isTaxNotConfiguredError(err: unknown): boolean {
+  return (
+    err instanceof Stripe.errors.StripeInvalidRequestError &&
+    /head office address|tax settings|Stripe Tax/i.test(err.message ?? '')
+  );
+}
+
 /**
  * Turn a Stripe SDK error into a response that is safe to show a customer.
  *
@@ -46,7 +54,7 @@ export function toClientError(err: unknown, context: string): HttpException {
         message: 'We could not work out sales tax for your billing address. Check the address and try again.',
       });
     }
-    if (/head office address|tax settings|Stripe Tax/i.test(err.message ?? '')) {
+    if (isTaxNotConfiguredError(err)) {
       // Account configuration, not the customer's fault: Stripe Tax needs the
       // business's head office address (Dashboard → Settings → Tax) before it
       // will calculate anything. Nothing can be charged until it is set.
