@@ -33,6 +33,6 @@ import { CheckoutController, CustomerController, PaymentsController, StripeWebho
     StripeWebhookService,
     VerifiedEmailGuard,
   ],
-  exports: [StripeGateway, StripeCustomerService, StripePriceService],
+  exports: [StripeGateway, StripeCustomerService, StripePriceService, StripeWebhookService],
 })
 export class BillingModule {}

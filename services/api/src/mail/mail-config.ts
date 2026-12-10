@@ -25,7 +25,7 @@ export interface MailConfig {
   warning?: string;
 }
 
-const DEFAULT_FROM = 'TradeW <no-reply@tradew.local>';
+const DEFAULT_FROM = 'TradeW <admin@tradew-setup.com>';
 const LOCAL_SMTP_HOSTS = new Set(['localhost', '127.0.0.1', '::1', 'mailpit']);
 
 export function resolveMailConfig(env: NodeJS.ProcessEnv = process.env): MailConfig {

@@ -545,7 +545,11 @@ export class AdminService {
         id: true, email: true, country: true, experienceLevel: true,
         isAdmin: true, createdAt: true,
         _count: { select: { orders: true, trades: true, notifications: true } },
-        subscriptions: { select: { status: true, planId: true }, take: 1, orderBy: { createdAt: 'desc' } },
+        subscriptions: {
+          select: { status: true, planId: true, plan: { select: { code: true, name: true } } },
+          take: 1,
+          orderBy: { createdAt: 'desc' },
+        },
       },
     });
   }

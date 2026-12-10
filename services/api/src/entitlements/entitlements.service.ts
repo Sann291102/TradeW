@@ -1,5 +1,8 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { SubscriptionStatus } from '@prisma/client';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
+import { Prisma, SubscriptionStatus } from '@prisma/client';
+import { LeaderElectionService } from '../common/leader-election';
+import { EmailService } from '../mail/email.service';
+import { NotificationService } from '../notification/notification.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { findCoupon } from './coupon.catalog';
 
@@ -41,9 +44,33 @@ const LIVE_STATUSES: SubscriptionStatus[] = [
 const dayKey = (d: Date) => d.toISOString().slice(0, 10);
 const monthKey = (d: Date) => d.toISOString().slice(0, 7);
 
+const EXPIRY_SWEEP_JOB = 'subscription-expiry-sweep';
+const EXPIRY_SWEEP_MS = 10 * 60_000;
+
 @Injectable()
-export class EntitlementsService {
-  constructor(private readonly prisma: PrismaService) {}
+export class EntitlementsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(EntitlementsService.name);
+  private expiryTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly leader?: LeaderElectionService,
+    @Optional() private readonly email?: EmailService,
+    @Optional() private readonly notifications?: NotificationService,
+  ) {}
+
+  onModuleInit(): void {
+    if (!this.leader || process.env.NODE_ENV === 'test') return;
+    this.leader.register(EXPIRY_SWEEP_JOB);
+    this.expiryTimer = setInterval(() => {
+      if (this.leader?.isLeader(EXPIRY_SWEEP_JOB)) void this.sweepExpiredSubscriptions().catch(() => undefined);
+    }, EXPIRY_SWEEP_MS);
+    this.expiryTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.expiryTimer) clearInterval(this.expiryTimer);
+  }
 
   // ---------------------------------------------------------------- checks
 
@@ -84,7 +111,8 @@ export class EntitlementsService {
     let sawValidSub = false;
     let sawExpired = false;
     for (const sub of subs) {
-      const validity = this.validity(sub.status, sub.expiresAt, sub.trialEndsAt, sub.plan.graceDays, now);
+      const graceDays = this.effectiveGraceDays(sub);
+      const validity = this.validity(sub.status, sub.expiresAt, sub.trialEndsAt, graceDays, now);
       if (validity === 'expired') {
         sawExpired = true;
         continue;
@@ -125,7 +153,8 @@ export class EntitlementsService {
       include: { plan: { include: { grants: true } } },
     });
     for (const sub of subs) {
-      if (this.validity(sub.status, sub.expiresAt, sub.trialEndsAt, sub.plan.graceDays, now) === 'expired') continue;
+      const graceDays = this.effectiveGraceDays(sub);
+      if (this.validity(sub.status, sub.expiresAt, sub.trialEndsAt, graceDays, now) === 'expired') continue;
       for (const g of sub.plan.grants) result.add(g.capability);
     }
 
@@ -230,12 +259,17 @@ export class EntitlementsService {
   // Future billing adapters (Stripe/Razorpay/...) drive subscription state
   // exclusively through these methods.
 
-  async activate(userId: string, planCode: string, opts: { trial?: boolean; expiresAt?: Date | null } = {}) {
-    const plan = await this.prisma.plan.findUnique({ where: { code: planCode } });
+  async activate(
+    userId: string,
+    planCode: string,
+    opts: { trial?: boolean; expiresAt?: Date | null } = {},
+    tx: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    const plan = await tx.plan.findUnique({ where: { code: planCode } });
     if (!plan || !plan.active) throw new NotFoundException(`unknown or inactive plan: ${planCode}`);
     const now = new Date();
     const trial = Boolean(opts.trial && plan.trialDays > 0);
-    return this.prisma.subscription.create({
+    return tx.subscription.create({
       data: {
         userId,
         planId: plan.id,
@@ -247,23 +281,34 @@ export class EntitlementsService {
     });
   }
 
-  async renew(subscriptionId: string, newExpiry: Date) {
-    return this.prisma.subscription.update({
+  async renew(
+    subscriptionId: string,
+    newExpiry: Date,
+    tx: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    return tx.subscription.update({
       where: { id: subscriptionId },
       data: { status: SubscriptionStatus.ACTIVE, expiresAt: newExpiry, canceledAt: null },
     });
   }
 
-  async markPastDue(subscriptionId: string) {
-    return this.prisma.subscription.update({
+  async markPastDue(
+    subscriptionId: string,
+    tx: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    return tx.subscription.update({
       where: { id: subscriptionId },
       data: { status: SubscriptionStatus.PAST_DUE },
     });
   }
 
-  async cancel(subscriptionId: string, atPeriodEnd = true) {
+  async cancel(
+    subscriptionId: string,
+    atPeriodEnd = true,
+    tx: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
     const now = new Date();
-    return this.prisma.subscription.update({
+    return tx.subscription.update({
       where: { id: subscriptionId },
       data: atPeriodEnd
         ? { canceledAt: now } // stays usable until expiresAt passes
@@ -271,11 +316,63 @@ export class EntitlementsService {
     });
   }
 
-  async expire(subscriptionId: string) {
-    return this.prisma.subscription.update({
+  async expire(
+    subscriptionId: string,
+    tx: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    return tx.subscription.update({
       where: { id: subscriptionId },
       data: { status: SubscriptionStatus.EXPIRED },
     });
+  }
+
+  /**
+   * Transition subscriptions whose period + grace window has passed to
+   * `EXPIRED`, and notify their owners once.
+   */
+  async sweepExpiredSubscriptions(now: Date = new Date()): Promise<number> {
+    const candidates = await this.prisma.subscription.findMany({
+      where: {
+        status: { in: LIVE_STATUSES },
+        expiresAt: { lt: now },
+      },
+      include: {
+        plan: { select: { name: true, graceDays: true } },
+        user: { select: { id: true, email: true, firstName: true } },
+      },
+      take: 100,
+    });
+
+    let expiredCount = 0;
+    for (const sub of candidates) {
+      const graceDays = this.effectiveGraceDays(sub);
+      if (this.validity(sub.status, sub.expiresAt, sub.trialEndsAt, graceDays, now) !== 'expired') continue;
+
+      const updated = await this.prisma.subscription.updateMany({
+        where: { id: sub.id, status: { in: LIVE_STATUSES } },
+        data: { status: SubscriptionStatus.EXPIRED, cancelAtPeriodEnd: false },
+      });
+      if (updated.count === 0) continue;
+
+      expiredCount += 1;
+      const endedAt = (sub.expiresAt ?? now).toLocaleDateString('en-US', { timeZone: 'UTC', dateStyle: 'medium' });
+      this.email?.dispatch(
+        'subscription_expired',
+        sub.user.email,
+        { FirstName: sub.user.firstName || 'there', ItemName: sub.plan.name, EndedAt: endedAt },
+        { userId: sub.userId },
+      );
+      await this.notifications
+        ?.create(sub.userId, {
+          category: 'billing',
+          title: 'Subscription ended',
+          body: `Your access for ${sub.plan.name} ended on ${endedAt}.`,
+          dedupeKey: `billing:sub_expired:${sub.id}`,
+          metadata: { subscriptionId: sub.id, link: '/settings/billing' },
+        })
+        .catch(() => undefined);
+    }
+    return expiredCount;
   }
 
   async createOverride(input: {
@@ -294,6 +391,12 @@ export class EntitlementsService {
   }
 
   // ----------------------------------------------------------------- utils
+
+  /** Fixed-duration one-time passes (`pi_*`) end strictly at `expiresAt` with no grace extension. */
+  private effectiveGraceDays(sub: { billingReference?: string | null; plan: { graceDays: number } }): number {
+    if (sub.billingReference?.startsWith('pi_')) return 0;
+    return sub.plan.graceDays;
+  }
 
   private validity(
     status: SubscriptionStatus,

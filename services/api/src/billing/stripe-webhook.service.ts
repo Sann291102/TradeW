@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, InternalServerErrorException, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, InternalServerErrorException, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import Stripe = require('stripe');
 import { PrismaService } from '../prisma/prisma.service';
 import { StripeGateway } from './stripe.gateway';
@@ -101,6 +101,32 @@ export class StripeWebhookService {
       this.logger.error(`webhook ${event.type} ${event.id} failed: ${reason}`);
       await this.prisma.stripeWebhookEvent.update({ where: { id: row.id }, data: { status: 'failed', lastError: reason } });
       throw new InternalServerErrorException('Webhook handler failed; Stripe will retry.');
+    }
+  }
+
+  /**
+   * Operator recovery: retrieve a stored `failed` event directly from Stripe
+   * and re-run its handler safely.
+   */
+  async retryStoredEvent(eventId: string): Promise<{ eventId: string; status: string }> {
+    const row = await this.prisma.stripeWebhookEvent.findUnique({ where: { eventId } });
+    if (!row) throw new NotFoundException('Webhook event not found.');
+    if (row.status === 'processed' || row.status === 'ignored') {
+      return { eventId, status: row.status };
+    }
+    const event = await this.gateway.stripe.events.retrieve(eventId);
+    await this.prisma.stripeWebhookEvent.update({ where: { id: row.id }, data: { attempts: { increment: 1 } } });
+    try {
+      await this.dispatch(event);
+      await this.prisma.stripeWebhookEvent.update({
+        where: { id: row.id },
+        data: { status: 'processed', processedAt: new Date(), lastError: null },
+      });
+      return { eventId, status: 'processed' };
+    } catch (err) {
+      const reason = describeStripeError(err).slice(0, 500);
+      await this.prisma.stripeWebhookEvent.update({ where: { id: row.id }, data: { status: 'failed', lastError: reason } });
+      throw err;
     }
   }
 
