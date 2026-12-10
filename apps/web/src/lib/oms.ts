@@ -168,6 +168,9 @@ export interface PortfolioSummary {
   marginUsed: number;
   realizedPnl: number;
   unrealizedPnl: number;
+  /** Today's P&L for the account, NET of `todaysCharges`. Not the sum of the
+   *  open rows' own `dailyPnl`, which stay gross and cannot see a position
+   *  opened and closed today — see services/api/src/sim/daily-pnl.ts. */
   dailyPnl: number;
   positionValue: number;
   netWorth: number;
@@ -181,6 +184,8 @@ export interface PortfolioSummary {
    *  cash but not from `realizedPnl`, which is gross — so this is the term
    *  that makes `startingBalance + overallPnl === netWorth` add up. */
   lifetimeCharges: number;
+  /** The part of `lifetimeCharges` paid today — what `dailyPnl` has netted. */
+  todaysCharges: number;
   /** Lifetime P&L NET of charges (realized + unrealized - lifetimeCharges). */
   overallPnl: number;
   availableMargin: number;
@@ -267,6 +272,9 @@ export interface DailyPnlBar {
   dateKey: string;
   realizedPnl: number;
   unrealizedPnl: number;
+  /** That day's charges, already subtracted from `netPnl`. */
+  charges: number;
+  /** realized + unrealized - charges. */
   netPnl: number;
 }
 export interface MonthlyReturnBar {

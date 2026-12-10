@@ -17,12 +17,25 @@ export interface PortfolioSummary {
    *  holdingsUnrealizedPnl for the split. */
   unrealizedPnl: number;
   /**
-   * Today's P&L for the whole account: every closing fill since the day began
-   * plus the open positions' mark-to-market movement since the session open.
+   * Today's P&L for the whole account, NET of today's charges: every closing
+   * fill since the day began, plus the open positions' mark-to-market
+   * movement since the session open, less what the day's fills cost in
+   * brokerage and statutory charges.
+   *
+   * Net for the same reason `overallPnl` is (see its docstring): charges come
+   * straight out of cash, so a gross figure here is not the amount the
+   * account's net worth moved by today. It also made two numbers on the
+   * Performance tab contradict each other — `overview.changeAmount` is
+   * `netWorth - prevClose`, already net, while `overview.todaysPnl` is this
+   * field; and `today()`'s opening value is `netWorth - dailyPnl`, which was
+   * short by the day's charges and so quoted a `todaysReturnPct` measured
+   * from the wrong base.
    *
    * Built account-wide, NOT by summing the open rows' own `dailyPnl` — that
    * dropped an intraday round trip (no open row survives it) and double-counted
-   * a symbol held under two product types. See daily-pnl.ts.
+   * a symbol held under two product types. See daily-pnl.ts. A row's own
+   * `dailyPnl` also stays gross, so the rows will not sum to this; that is
+   * deliberate and daily-pnl.ts says why.
    */
   dailyPnl: number;
   /** Open positions' current market value only — see currentValue for
@@ -61,6 +74,15 @@ export interface PortfolioSummary {
    * charge.
    */
   lifetimeCharges: number;
+  /**
+   * The slice of `lifetimeCharges` paid today — what `dailyPnl` has netted,
+   * stated so it can be seen rather than inferred.
+   *
+   * Summed over the day's trades independently of `dailyPnl`, the same
+   * reasoning as `lifetimeCharges`: the point of showing it is that a
+   * disagreement becomes visible instead of being quietly absorbed.
+   */
+  todaysCharges: number;
   /**
    * Lifetime P&L across the whole account, NET of charges — defined as
    * `netWorth - startingBalance`: what the account is worth now, against the
@@ -128,11 +150,12 @@ export class PortfolioService {
   ) {}
 
   async summary(userId: string): Promise<PortfolioSummary> {
-    const [wallet, openPositions, holdingRows, todaysRealizedPnl, lifetimeCharges] = await Promise.all([
+    const [wallet, openPositions, holdingRows, todaysRealizedPnl, todaysCharges, lifetimeCharges] = await Promise.all([
       this.orders.ensureWallet(userId),
       this.positions.list(userId),
       this.holdings.list(userId),
       this.positions.todaysRealizedPnlForAccount(userId),
+      this.positions.todaysChargesForAccount(userId),
       this.orders.lifetimeCharges(userId),
     ]);
     const markToMarketChanges = await this.positions.todaysMarkToMarketChanges(userId, openPositions);
@@ -158,7 +181,13 @@ export class PortfolioService {
     // and an Order, so the order book shows that P&L and this number now
     // agrees with it — but the day it lands on is the sale's, not the days
     // the gain accrued over.
-    const dailyPnl = accountDailyPnl(todaysRealizedPnl, markToMarketChanges);
+    //
+    // Net of the day's charges, like `overallPnl` below: the order book shows
+    // each fill's P&L gross with its charge in its own column, and this tile
+    // is the account's — what the day actually added to its net worth. The
+    // Performance tab's Today panel prints "Today's Charges" beside its P&L,
+    // so the deduction is visible there too.
+    const dailyPnl = accountDailyPnl(todaysRealizedPnl, markToMarketChanges, todaysCharges);
     const positionValue = round2(openPositions.reduce((a, p) => a + p.positionValue, 0));
     const holdingsValue = round2(holdingRows.reduce((a, h) => a + h.currentValue, 0));
 
@@ -190,6 +219,7 @@ export class PortfolioService {
       investedAmount,
       currentValue,
       lifetimeCharges,
+      todaysCharges,
       // Net of charges, and stated against netWorth rather than as
       // `realized + unrealized - lifetimeCharges` so the identity
       // `startingBalance + overallPnl === netWorth` cannot drift. Equal to

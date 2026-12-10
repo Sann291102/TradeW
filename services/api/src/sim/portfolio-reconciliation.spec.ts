@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { istDateKey, istMidnightUtc } from '../discipline/market-calendar';
+import { round2 } from './daily-pnl';
 import { OrderService } from './order.service';
+import { PerformanceService } from './performance.service';
 import { PortfolioService } from './portfolio.service';
 
 /**
@@ -56,6 +59,8 @@ function portfolioService(opts: {
   charges: number;
   positions?: PositionLike[];
   holdings?: HoldingLike[];
+  todaysRealizedPnl?: number;
+  todaysCharges?: number;
 }) {
   const orders = {
     ensureWallet: vi.fn(async () => opts.wallet),
@@ -63,7 +68,8 @@ function portfolioService(opts: {
   };
   const positions = {
     list: vi.fn(async () => opts.positions ?? []),
-    todaysRealizedPnlForAccount: vi.fn(async () => 0),
+    todaysRealizedPnlForAccount: vi.fn(async () => opts.todaysRealizedPnl ?? 0),
+    todaysChargesForAccount: vi.fn(async () => opts.todaysCharges ?? 0),
     todaysMarkToMarketChanges: vi.fn(async () => []),
   };
   const holdings = { list: vi.fn(async () => opts.holdings ?? []) };
@@ -150,6 +156,68 @@ describe('PortfolioService.summary — Overall P&L against Available Balance', (
   });
 });
 
+describe("PortfolioService.summary — Today's P&L against the day's charges", () => {
+  it('equals Overall P&L on an account whose whole history is today', async () => {
+    // The strongest case there is: nothing was carried in, so the day IS the
+    // account's lifetime and the two P&L tiles have to print the same number.
+    // Gross, Today's P&L read -18,400.00 beside an Overall P&L of -18,579.25
+    // on an account that had traded for one day — the same contradiction, one
+    // tile over.
+    const summary = await portfolioService({
+      wallet: { startingBalance: 1_000_000, cashBalance: 981_420.75, marginUsed: 0, realizedPnl: -18_400 },
+      charges: 179.25,
+      todaysRealizedPnl: -18_400,
+      todaysCharges: 179.25,
+    }).summary('u1');
+
+    expect(summary.dailyPnl).toBe(-18_579.25);
+    expect(summary.dailyPnl).toBe(summary.overallPnl);
+    expect(summary.todaysCharges).toBe(179.25);
+    // And it still reconciles against the cash, by the same subtraction.
+    expect(summary.startingBalance + summary.dailyPnl).toBeCloseTo(summary.availableBalance, 2);
+  });
+
+  it("reports today's loss as its charges when the day realized nothing", async () => {
+    // A day that only opened a position: no P&L realized, no mark-to-market
+    // move, and 30.00 gone from cash. The honest answer is -30.00, not 0.00.
+    const summary = await portfolioService({
+      wallet: { startingBalance: 1_000_000, cashBalance: 999_970, marginUsed: 0, realizedPnl: 0 },
+      charges: 30,
+      todaysRealizedPnl: 0,
+      todaysCharges: 30,
+    }).summary('u1');
+
+    expect(summary.dailyPnl).toBe(-30);
+  });
+
+  it("nets only the DAY's charges, not the account's lifetime of them", async () => {
+    // The distinction the two queries exist for: 2,500.00 paid over the
+    // account's life, 40.00 of it today. Today's P&L must bite 40.00 —
+    // netting the lifetime figure would re-charge every earlier day to today.
+    const summary = await portfolioService({
+      wallet: { startingBalance: 1_000_000, cashBalance: 1_007_500, marginUsed: 0, realizedPnl: 10_000 },
+      charges: 2_500,
+      todaysRealizedPnl: 1_000,
+      todaysCharges: 40,
+    }).summary('u1');
+
+    expect(summary.dailyPnl).toBe(960);
+    expect(summary.overallPnl).toBe(7_500); // lifetime still nets the lifetime figure
+    expect(summary.todaysCharges).toBe(40);
+    expect(summary.lifetimeCharges).toBe(2_500);
+  });
+
+  it("leaves Today's P&L at 0.00 on an account that has not traded today", async () => {
+    const summary = await portfolioService({
+      wallet: { startingBalance: 1_000_000, cashBalance: 981_420.75, marginUsed: 0, realizedPnl: -18_400 },
+      charges: 179.25,
+    }).summary('u1');
+
+    expect(summary.dailyPnl).toBe(0);
+    expect(summary.todaysCharges).toBe(0);
+  });
+});
+
 /**
  * The WIRING of `lifetimeCharges` — WHICH trades it sums, which is the part a
  * stub in the suite above can never catch (same reasoning as
@@ -198,5 +266,133 @@ describe('OrderService.lifetimeCharges', () => {
   it('rounds to paise, so a Decimal sum cannot leak a float tail into the tile', async () => {
     const { service } = orderService({ resetAt: null, sum: 318.39999999999998 });
     await expect(service.lifetimeCharges('u1')).resolves.toBe(318.4);
+  });
+});
+
+/**
+ * The Performance tab's daily P&L bars against the Diary table beneath them.
+ *
+ * Same defect, a screen over: `DailyPnlBar.netPnl` was `realized + unrealized`
+ * while the Diary row for that very date already moved net —
+ * `derivedDay`'s `closingValue - openingValue` is `realizedPnl - charges` —
+ * so the chart and the table under it printed different numbers for the same
+ * day. Driven through the real service against an in-memory Trade table, so
+ * the day windows are exercised rather than stubbed over.
+ */
+interface TradeRow {
+  userId: string;
+  executedAt: Date;
+  realizedPnl: number | null;
+  charges: number;
+  instrument: { symbol: string };
+}
+
+/** Enough of a Prisma `where` to answer the queries `derivedDay`,
+ *  `dayTradeAggregate` and `dayMovers` actually send — equality on userId, a
+ *  half-open executedAt window, and `realizedPnl: { not: null }`. Filtering
+ *  for real rather than replaying by call order is the point: it is the
+ *  windows that are under test. */
+function matchesWhere(row: TradeRow, where: any): boolean {
+  if (where.userId && row.userId !== where.userId) return false;
+  const at = where.executedAt;
+  if (at?.gte && row.executedAt < at.gte) return false;
+  if (at?.lt && row.executedAt >= at.lt) return false;
+  if (where.realizedPnl?.not === null && row.realizedPnl == null) return false;
+  return true;
+}
+
+function performanceService(rows: TradeRow[], startingBalance: number) {
+  const sorted = [...rows].sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
+  const prisma = {
+    paperWallet: { findUnique: vi.fn(async () => ({ startingBalance, resetAt: null })) },
+    // Every day is DERIVED: no snapshot rows, which is also the only kind of
+    // day whose netPnl is exactly its net-worth change (a snapshot stores the
+    // whole open stock of unrealized P&L, not the day's move — see
+    // DailyPnlBar.netPnl).
+    portfolioSnapshot: { findUnique: vi.fn(async () => null), findFirst: vi.fn(async () => null) },
+    trade: {
+      findMany: vi.fn(async (arg: any) => sorted.filter((r) => matchesWhere(r, arg.where))),
+      findFirst: vi.fn(async (arg: any) => sorted.find((r) => matchesWhere(r, arg.where)) ?? null),
+    },
+  };
+  // `portfolio` and `leader` are only reached by the sweep and by today()'s
+  // live read, neither of which these assertions touch; the constructor just
+  // assigns, so no timer is started.
+  return new PerformanceService(prisma as never, {} as never, {} as never);
+}
+
+describe('PerformanceService.dailyPnl — the bars against the Diary', () => {
+  // One closing fill a day for the last ten days, so whichever of them are
+  // trading days, every bar in a 1W window has charges to net. Synthetic
+  // figures.
+  const rows: TradeRow[] = Array.from({ length: 10 }, (_, i) => {
+    const key = istDateKey(new Date(Date.now() - i * 24 * 60 * 60 * 1000));
+    return {
+      userId: 'u1',
+      // Noon IST, well clear of either edge of the day window.
+      executedAt: new Date(istMidnightUtc(key).getTime() + 12 * 60 * 60 * 1000),
+      realizedPnl: 100 * (i + 1),
+      charges: 5 + i,
+      instrument: { symbol: 'TESTSYM' },
+    };
+  });
+
+  it("nets each day's charges, so a bar matches the Diary row for that date", async () => {
+    const perf = performanceService(rows, 1_000_000);
+    const bars = await perf.dailyPnl('u1', '1W');
+    const { rows: diary } = await perf.diary('u1', 1, 50);
+
+    // No week of NSE trading days is empty — without this the loop below
+    // could pass by iterating over nothing.
+    expect(bars.length).toBeGreaterThan(0);
+
+    for (const bar of bars) {
+      const row = diary.find((d) => d.dateKey === bar.dateKey);
+      expect(row, `no diary row for ${bar.dateKey}`).toBeDefined();
+      // The contradiction this fixes: the chart's bar and the table's own
+      // opening/closing values, for one date.
+      expect(bar.netPnl).toBeCloseTo(round2(row!.closingValue - row!.openingValue), 2);
+      expect(bar.netPnl).toBeCloseTo(round2(bar.realizedPnl + bar.unrealizedPnl - bar.charges), 2);
+      // And the charges really bit: a gross bar would have passed the second
+      // assertion above with charges of 0.
+      expect(bar.charges).toBeGreaterThan(0);
+      expect(bar.netPnl).toBeLessThan(bar.realizedPnl);
+    }
+  });
+
+  it('reports the day\'s charges on the bar, matching the Diary row', async () => {
+    const perf = performanceService(rows, 1_000_000);
+    const bars = await perf.dailyPnl('u1', '1W');
+    const { rows: diary } = await perf.diary('u1', 1, 50);
+
+    for (const bar of bars) {
+      expect(bar.charges).toBe(diary.find((d) => d.dateKey === bar.dateKey)!.charges);
+    }
+  });
+
+  it('leaves realizedPnl gross on the bar, so the deduction can be seen', async () => {
+    // Same rule as the Portfolio tiles: the net figure is the one that moved
+    // the account, and the gross one plus the charge is what the trade
+    // history shows.
+    const perf = performanceService(rows, 1_000_000);
+    const bars = await perf.dailyPnl('u1', '1W');
+
+    for (const bar of bars) {
+      expect(bar.realizedPnl).toBe(round2(bar.netPnl + bar.charges - bar.unrealizedPnl));
+    }
+  });
+
+  it('is 0.00 on a bar for a day with no trades at all', async () => {
+    // A trade ten days back puts the window's earliest day well before the
+    // 1W range, so every day in it is a real bar with nothing in it.
+    const old = rows.slice(-1);
+    const perf = performanceService(old, 1_000_000);
+    const bars = await perf.dailyPnl('u1', '1W');
+
+    expect(bars.length).toBeGreaterThan(0);
+    for (const bar of bars) {
+      expect(bar.charges).toBe(0);
+      expect(bar.netPnl).toBe(0);
+    }
   });
 });
