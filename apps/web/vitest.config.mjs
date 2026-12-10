@@ -73,6 +73,10 @@ export default defineConfig({
       'src/lib/assistant/voice-output.test.ts',
       // Explain-questions must never resolve to navigation.
       'src/lib/assistant/concepts.test.ts',
+      // Which pages are tabs in the sidebar rail. A product decision, and the
+      // one place where deleting a row (rather than hiding it) silently takes
+      // a page away from the search palette and the assistant as well.
+      'src/components/shell/nav-config.test.ts',
       // Institutional data. Two boundaries in one file: a judgement question
       // that names FIIs must not be answered with a flow number, and the
       // action the agent emits carries an ASK and never a destination — the

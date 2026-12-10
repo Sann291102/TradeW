@@ -7,7 +7,7 @@ import { cn, Badge } from '@tradew/ui';
 import { useWorkspaceStore } from '@/lib/store/workspaceStore';
 import { useSessionStore } from '@/lib/store/sessionStore';
 import { initials } from '@/lib/format';
-import { NAV_ITEMS, type NavItem } from './nav-config';
+import { NAV_ITEMS, RAIL_ITEMS, type NavItem } from './nav-config';
 import { ChevronIcon } from './icons';
 
 function NavLink({
@@ -74,8 +74,12 @@ export function Sidebar() {
   const sessionStatus = useSessionStore((s) => s.status);
   const sessionUser = useSessionStore((s) => s.user);
 
-  const primary = NAV_ITEMS.filter((i) => i.group === 'primary');
-  const secondary = NAV_ITEMS.filter((i) => i.group === 'secondary');
+  // RAIL_ITEMS, not NAV_ITEMS: `hidden` entries are real routes that are
+  // deliberately not tabs. They stay in NAV_ITEMS so the top bar's page title,
+  // the search palette and the assistant's destination registry keep resolving
+  // them; only the rail leaves them out.
+  const primary = RAIL_ITEMS.filter((i) => i.group === 'primary');
+  const secondary = RAIL_ITEMS.filter((i) => i.group === 'secondary');
   // Longest match wins, so a nested route highlights only its own entry rather
   // than lighting up a parent and its child together.
   const activeHref = NAV_ITEMS.map((i) => i.href)
