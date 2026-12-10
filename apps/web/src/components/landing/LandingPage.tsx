@@ -372,7 +372,7 @@ const FAQ = [
   },
   {
     q: 'What does it actually cost to try?',
-    a: `Nothing. A free account gets the workspace, research and ${FREE_PAPER_ORDERS_PER_DAY} paper executions a day. Paid plans are listed above so you know what you are walking towards — and payments are not switched on yet, so no account can be charged today.`,
+    a: `Nothing. A free account gets the workspace, research and ${FREE_PAPER_ORDERS_PER_DAY} paper executions a day. Paid plans for Learning Hub and AI Sentinel are billed through Checkout when you choose to upgrade.`,
   },
   {
     q: 'Which markets does it cover?',

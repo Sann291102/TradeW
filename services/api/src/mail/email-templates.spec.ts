@@ -6,7 +6,7 @@ import { isTransientMailError } from './mail.service';
 const KEYS = Object.keys(EMAIL_TEMPLATES) as EmailTemplateKey[];
 
 describe('email template registry', () => {
-  it('has exactly the 15 required templates', () => {
+  it('has all expected templates', () => {
     expect(KEYS.sort()).toEqual(
       [
         'account_info_updated',
@@ -20,8 +20,14 @@ describe('email template registry', () => {
         'payment_method_added',
         'payment_method_removed',
         'payment_successful',
+        'plan_changed',
         'refund_confirmation',
         'resend_verification',
+        'subscription_canceled',
+        'subscription_expired',
+        'subscription_past_due',
+        'subscription_resumed',
+        'system_announcement',
         'verify_email',
         'welcome',
       ].sort(),

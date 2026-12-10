@@ -104,12 +104,12 @@ export function AiResearchPanel({
 
       {state.status === 'done' && !state.section.available && (
         <DataUnavailable
-          title={state.section.entitlementRequired ? 'AI research is a premium feature' : 'Analysis unavailable'}
+          title={state.section.entitlementRequired ? 'AI research requires TradeW Pro' : 'Analysis unavailable'}
           reason={state.section.reason}
           action={
             state.section.entitlementRequired ? (
               <Link href="/settings/subscription" className={buttonClasses({ variant: 'primary', size: 'sm' })}>
-                See plans
+                View entitlements &amp; plans
               </Link>
             ) : undefined
           }

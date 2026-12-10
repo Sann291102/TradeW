@@ -89,7 +89,7 @@ export class LearningApiService {
   lockedPayload() {
     return {
       locked: true,
-      title: 'Requires Sentinel Pro',
+      title: 'Requires Learning Pro or Sentinel Pro',
       unlocks: [
         'AI Teacher',
         'Interactive Lessons',
@@ -99,7 +99,7 @@ export class LearningApiService {
         'Practical Exercises',
         'Live Market Learning',
       ],
-      upgradeHref: '/settings',
+      upgradeHref: '/checkout?item=learning_monthly',
     };
   }
 

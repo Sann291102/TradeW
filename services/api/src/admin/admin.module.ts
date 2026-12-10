@@ -1,4 +1,6 @@
 import { AdminEmailTemplatesController } from './email-templates.controller';
+import { AdminBillingController } from './admin-billing.controller';
+import { AdminNotificationsController } from './admin-notifications.controller';
 import { Module } from '@nestjs/common';
 import { AdminController } from './admin.controller';
 import { AdminGuard } from './admin.guard';
@@ -7,6 +9,7 @@ import { AdminService } from './admin.service';
 import { OperatorController } from './operator/operator.controller';
 import { OperatorService } from './operator/operator.service';
 import { AutonomousModule } from '../autonomous/autonomous.module';
+import { BillingModule } from '../billing/billing.module';
 import { SimModule } from '../sim/sim.module';
 import { CognitionModule } from '../cognition/cognition.module';
 import { PaperExecutionModule } from '../paper-execution/paper-execution.module';
@@ -52,8 +55,8 @@ import { PaperExecutionModule } from '../paper-execution/paper-execution.module'
   // if not, why" is the question that sits underneath most of this console,
   // and until now no API surface could tell a dead bridge from a dead broker
   // socket from a silent one.
-  imports: [CognitionModule, PaperExecutionModule, AutonomousModule, SimModule],
-  controllers: [AdminController, OperatorController, AdminEmailTemplatesController],
+  imports: [CognitionModule, PaperExecutionModule, AutonomousModule, SimModule, BillingModule],
+  controllers: [AdminController, OperatorController, AdminEmailTemplatesController, AdminBillingController, AdminNotificationsController],
   providers: [AdminService, AdminGuard, AdminAccessGuard, OperatorService],
 })
 export class AdminModule {}

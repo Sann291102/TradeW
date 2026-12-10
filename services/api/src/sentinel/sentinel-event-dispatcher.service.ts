@@ -1,5 +1,6 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { NotificationService } from '../notification/notification.service';
 import { istDateKey } from '../discipline/market-calendar';
 
 /**
@@ -69,7 +70,10 @@ const MAX_EVENTS_PER_OBSERVATION = 5;
 export class SentinelEventDispatcher {
   private readonly logger = new Logger(SentinelEventDispatcher.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly notifications?: NotificationService,
+  ) {}
 
   /**
    * Persist any new events on this observation. Resolves to the number of rows
@@ -102,10 +106,23 @@ export class SentinelEventDispatcher {
       }
       if (fresh.length === 0) return 0;
 
-      await this.prisma.notification.createMany({
-        data: fresh.map((event) => this.toNotification(userId, event, tradingDate)),
+      const rows = fresh.map((event) => this.toNotification(userId, event, tradingDate));
+      const res = await this.prisma.notification.createMany({
+        data: rows,
+        skipDuplicates: true,
       });
-      return fresh.length;
+      if (res.count > 0 && this.notifications) {
+        const created = await this.prisma.notification
+          .findMany({
+            where: { userId, dedupeKey: { in: rows.map((r) => r.dedupeKey) } },
+            orderBy: { createdAt: 'asc' },
+          })
+          .catch(() => []);
+        for (const item of created) {
+          this.notifications.pushToStream(userId, this.notifications.toItem(item));
+        }
+      }
+      return res.count ?? fresh.length;
     } catch (err) {
       // Swallowed on purpose. The observation has already been computed and is
       // on its way to the user; failing it because a notification row could
@@ -130,6 +147,7 @@ export class SentinelEventDispatcher {
       category: 'sentinel' as const,
       title: event.title,
       body: event.body,
+      dedupeKey: `sentinel:${event.dedupeKey}:${tradingDate}`,
       metadata: {
         kind: `sentinel_${event.kind.replace(/-/g, '_')}`,
         dedupeKey: event.dedupeKey,

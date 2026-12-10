@@ -41,16 +41,29 @@ import {
 /** The two halves of the trail, told apart by prefix — see the writers in
  *  `auth.service.ts` (user./session.) and the console's own privileged writes
  *  (admin./execution.). */
-type Category = '' | 'operator' | 'auth';
+type Category = '' | 'operator' | 'billing' | 'auth';
 
 const CATEGORY_LABELS: Record<Category, string> = {
   '': 'All activity',
   operator: 'Operator & agent control',
+  billing: 'Billing & Stripe',
   auth: 'Authentication',
 };
 
 function isOperatorEvent(eventType: string): boolean {
   return eventType.startsWith('admin.') || eventType.startsWith('execution.');
+}
+
+function isBillingEvent(eventType: string): boolean {
+  return (
+    eventType.startsWith('order.') ||
+    eventType.startsWith('subscription.') ||
+    eventType.startsWith('invoice.') ||
+    eventType.startsWith('payment_method.') ||
+    eventType.startsWith('refund.') ||
+    eventType.startsWith('billing.') ||
+    eventType === 'admin.refund_initiated'
+  );
 }
 
 /** A failed sign-in is the one event class worth counting on its own: a run of
@@ -93,7 +106,8 @@ export default function AdminAuditPage() {
     const q = query.trim().toLowerCase();
     return rows.filter((e) => {
       if (category === 'operator' && !isOperatorEvent(e.eventType)) return false;
-      if (category === 'auth' && isOperatorEvent(e.eventType)) return false;
+      if (category === 'billing' && !isBillingEvent(e.eventType)) return false;
+      if (category === 'auth' && (isOperatorEvent(e.eventType) || isBillingEvent(e.eventType))) return false;
       if (!q) return true;
       const haystack = [e.eventType, e.user?.email, e.ip, e.userAgent, JSON.stringify(e.metadata ?? {})]
         .filter(Boolean)

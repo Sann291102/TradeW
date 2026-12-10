@@ -1,7 +1,9 @@
 'use client';
 
+import { useRouter } from 'next/navigation';
 import { Card, EmptyState, Badge, Button, Skeleton } from '@tradew/ui';
 import { BellIcon } from '@/components/shell/icons';
+import { useSessionStore } from '@/lib/store/sessionStore';
 import { NOTIFICATION_CATEGORY_TONE } from '@/lib/store/workspaceStore';
 import {
   useMarkAllNotificationsRead,
@@ -10,6 +12,12 @@ import {
 } from '@/lib/query/useNotifications';
 import { alertRMultiple, alertTier } from '@/lib/sentinel/alertTier';
 import { formatRMultiple } from '@/lib/sentinel/watchModel';
+
+function notificationLink(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return null;
+  const link = (metadata as { link?: unknown }).link;
+  return typeof link === 'string' && link.startsWith('/') ? link : null;
+}
 
 /**
  * Full /notifications page — fetches from the real API (services/api
@@ -25,15 +33,18 @@ import { formatRMultiple } from '@/lib/sentinel/watchModel';
  * Both now read one key, and the mutations invalidate it.
  */
 export function NotificationsClient() {
-  const { data, isPending, isError, error, refetch } = useNotifications(true);
+  const router = useRouter();
+  const authenticated = useSessionStore((s) => s.status === 'authenticated');
+  const { data, isPending, isError, error, refetch } = useNotifications(authenticated);
   const markRead = useMarkNotificationRead();
   const markAllRead = useMarkAllNotificationsRead();
 
   const notifications = data ?? [];
   const unread = notifications.filter((n) => !n.read).length;
 
-  function handleMarkRead(id: string) {
+  function handleMarkRead(id: string, link: string | null) {
     markRead.mutate(id);
+    if (link) router.push(link);
   }
 
   function handleMarkAllRead() {
@@ -98,11 +109,12 @@ export function NotificationsClient() {
               // two surfaces must never disagree about what an alert is.
               const tier = alertTier(n);
               const r = tier ? alertRMultiple(n) : null;
+              const link = notificationLink(n.metadata);
               return (
                 <li key={n.id}>
                   <button
                     type="button"
-                    onClick={() => handleMarkRead(n.id)}
+                    onClick={() => handleMarkRead(n.id, link)}
                     className="flex w-full items-start gap-3 py-3 text-left transition-colors duration-micro hover:bg-hover"
                   >
                     <Badge

@@ -53,6 +53,21 @@ export class EmailService {
     opts: TemplateSendOptions = {},
   ): Promise<TemplateSendResult> {
     const rendered = renderTemplate(key, vars);
+    return this.sendBuilt(key, rendered.version, to, rendered, opts);
+  }
+
+  /**
+   * Deliver a pre-built `{ subject, text, html }` payload (used for rich-table
+   * mails such as EOD summary and legacy OTP codes) with the same transient
+   * retry and `EmailDeliveryLog` audit trail as registry templates.
+   */
+  async sendBuilt(
+    templateKey: string,
+    templateVersion: number,
+    to: string,
+    built: { subject: string; text: string; html?: string },
+    opts: TemplateSendOptions = {},
+  ): Promise<TemplateSendResult> {
     if (!EmailService.isDeliverable(to)) return { delivered: false, attempts: 0 };
 
     let result: SendResult = { delivered: false };
@@ -60,7 +75,7 @@ export class EmailService {
     for (const delay of BACKOFF_MS) {
       if (delay) await sleep(delay);
       attempts += 1;
-      result = await this.mail.send(to, rendered.subject, rendered.text, rendered.html);
+      result = await this.mail.send(to, built.subject, built.text, built.html);
       if (result.delivered || result.preview !== undefined || !result.transient) break;
     }
 
@@ -69,10 +84,10 @@ export class EmailService {
     try {
       const row = await this.prisma.emailDeliveryLog.create({
         data: {
-          templateKey: key,
-          templateVersion: rendered.version,
+          templateKey,
+          templateVersion,
           toAddress: to,
-          subject: rendered.subject,
+          subject: built.subject,
           status,
           provider: this.mail.provider,
           attempts,
@@ -86,7 +101,7 @@ export class EmailService {
       logId = row.id;
     } catch (err) {
       // The log is diagnostics; it must never fail the business flow.
-      this.logger.warn(`delivery log write failed for ${key}: ${err instanceof Error ? err.message : String(err)}`);
+      this.logger.warn(`delivery log write failed for ${templateKey}: ${err instanceof Error ? err.message : String(err)}`);
     }
     return { ...result, attempts, logId };
   }

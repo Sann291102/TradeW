@@ -1,9 +1,11 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import type { BillingOrder, Prisma } from '@prisma/client';
 import Stripe = require('stripe');
 import { SENTINEL_TRIAL } from '@tradew/types';
 import { PrismaService } from '../prisma/prisma.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
+import { EmailService } from '../mail/email.service';
+import { NotificationService } from '../notification/notification.service';
 import { StripeGateway } from './stripe.gateway';
 import { StripeCustomerService } from './stripe-customer.service';
 import { StripePriceService } from './stripe-price.service';
@@ -36,6 +38,7 @@ export interface Quote {
   kind: BillingItem['kind'];
   currency: string;
   subtotalMinor: number;
+  discountMinor: number;
   taxMinor: number;
   totalMinor: number;
   taxLines: TaxLine[];
@@ -43,6 +46,7 @@ export interface Quote {
   taxNote: string | null;
   taxCalculationId: string | null;
   billingAddressSummary: string;
+  promotionCode: string | null;
 }
 
 export interface CreateCheckoutInput {
@@ -51,6 +55,8 @@ export interface CreateCheckoutInput {
   savePaymentMethod?: boolean;
   /** Pay with a saved card (must belong to the caller). */
   paymentMethodId?: string;
+  /** Optional Stripe promotion code (e.g. LAUNCH20). */
+  promotionCode?: string;
   /** Client-generated UUID, one per checkout attempt. Same key → same order. */
   idempotencyKey: string;
 }
@@ -82,6 +88,8 @@ export class CheckoutService {
     private readonly paymentMethods: PaymentMethodsService,
     private readonly entitlements: EntitlementsService,
     customerProfile: CustomerService,
+    @Optional() private readonly email?: EmailService,
+    @Optional() private readonly notifications?: NotificationService,
   ) {
     // Re-price open one-time orders when the billing address changes.
     customerProfile.onBillingAddressChanged((userId) => this.recalculatePendingOrders(userId));
@@ -207,27 +215,69 @@ export class CheckoutService {
   }
 
   /** Tax calculation for a one-time item, from the customer's billing address. */
-  private async calculateOneTimeTax(customerId: string, item: BillingItem): Promise<Stripe.Tax.Calculation> {
+  private async calculateOneTimeTax(customerId: string, item: BillingItem, amountMinor = item.amountMinor): Promise<Stripe.Tax.Calculation> {
     return this.gateway.stripe.tax.calculations.create({
       currency: item.currency,
       // The customer's address (synced from the billing address) is the tax
       // location. Stripe takes `customer` OR `customer_details`, never both.
       customer: customerId,
       line_items: [
-        { amount: item.amountMinor, quantity: 1, reference: item.id, tax_code: this.prices.taxCodeFor(item), tax_behavior: 'exclusive' },
+        { amount: amountMinor, quantity: 1, reference: item.id, tax_code: this.prices.taxCodeFor(item), tax_behavior: 'exclusive' },
       ],
     });
   }
 
+  private async resolvePromotionCode(
+    rawCode: string | undefined,
+    subtotalMinor: number,
+    currency: string,
+  ): Promise<{ promoId: string; code: string; discountMinor: number } | null> {
+    const code = rawCode?.trim();
+    if (!code) return null;
+    const found = await this.gateway.stripe.promotionCodes.list({
+      code,
+      active: true,
+      limit: 1,
+      expand: ['data.promotion.coupon'],
+    });
+    const promo = found.data[0];
+    if (!promo || !promo.active) throw new BadRequestException('Invalid or expired promotion code.');
+    if (promo.expires_at && promo.expires_at * 1000 < Date.now()) {
+      throw new BadRequestException('This promotion code has expired.');
+    }
+    if (promo.max_redemptions != null && promo.times_redeemed >= promo.max_redemptions) {
+      throw new BadRequestException('This promotion code is no longer available.');
+    }
+    const rawCoupon = (promo as unknown as { promotion?: { coupon?: Stripe.Coupon | string }; coupon?: Stripe.Coupon }).promotion?.coupon
+      ?? (promo as unknown as { coupon?: Stripe.Coupon }).coupon;
+    const coupon = typeof rawCoupon === 'string'
+      ? await this.gateway.stripe.coupons.retrieve(rawCoupon)
+      : rawCoupon;
+    if (!coupon || !coupon.valid) throw new BadRequestException('This promotion code is no longer valid.');
+
+    let discountMinor = 0;
+    if (coupon.percent_off != null) {
+      discountMinor = Math.round((subtotalMinor * coupon.percent_off) / 100);
+    } else if (coupon.amount_off != null) {
+      if ((coupon.currency ?? '').toLowerCase() !== currency.toLowerCase()) {
+        throw new BadRequestException(`This promotion code only applies to ${coupon.currency?.toUpperCase()} orders.`);
+      }
+      discountMinor = Math.min(subtotalMinor, coupon.amount_off);
+    }
+    return { promoId: promo.id, code: promo.code, discountMinor };
+  }
+
   /** Server-calculated price, tax and total for one item. Nothing is charged. */
-  async quote(userId: string, itemId: string): Promise<Quote> {
+  async quote(userId: string, itemId: string, promotionCode?: string): Promise<Quote> {
     const item = this.item(itemId);
     const address = await this.billingAddress(userId);
     const summary = [address.line1, address.city, address.state, address.postalCode, address.country].filter(Boolean).join(', ');
     try {
       const customerId = await this.customers.ensureCustomer(userId);
       if (item.kind === 'one_time') {
-        const calc = await this.calculateOneTimeTax(customerId, item);
+        const promo = await this.resolvePromotionCode(promotionCode, item.amountMinor, item.currency);
+        const discounted = Math.max(50, item.amountMinor - (promo?.discountMinor ?? 0));
+        const calc = await this.calculateOneTimeTax(customerId, item, promo ? discounted : item.amountMinor);
         const taxLines = await this.taxLinesFromCalculation(calc);
         return {
           itemId: item.id,
@@ -235,25 +285,30 @@ export class CheckoutService {
           kind: item.kind,
           currency: item.currency,
           subtotalMinor: item.amountMinor,
+          discountMinor: promo ? item.amountMinor - discounted : 0,
           taxMinor: calc.tax_amount_exclusive,
           totalMinor: calc.amount_total,
           taxLines,
           taxNote: this.taxNote(calc.tax_amount_exclusive, taxLines),
           taxCalculationId: calc.id ?? null,
           billingAddressSummary: summary,
+          promotionCode: promo?.code ?? null,
         };
       }
       const price = await this.prices.resolve(item);
       const charge = chargeFor(item, address.country);
+      const promo = await this.resolvePromotionCode(promotionCode, charge.amountMinor, charge.currency);
       const preview = await this.gateway.stripe.invoices.createPreview({
         customer: customerId,
         // Learning bills ₹499 to an Indian billing address, $4.99 elsewhere,
         // from the same Price's currency_options.
         currency: charge.currency,
         automatic_tax: { enabled: true },
+        ...(promo ? { discounts: [{ promotion_code: promo.promoId }] } : {}),
         subscription_details: { items: [{ price: price.id, quantity: 1 }] },
       });
       const taxMinor = (preview.total_taxes ?? []).reduce((s, t) => s + t.amount, 0);
+      const discountMinor = (preview.total_discount_amounts ?? []).reduce((s, d) => s + d.amount, 0);
       const taxLines = await this.taxLinesFromInvoice(preview);
       return {
         itemId: item.id,
@@ -261,12 +316,14 @@ export class CheckoutService {
         kind: item.kind,
         currency: preview.currency,
         subtotalMinor: preview.subtotal,
+        discountMinor,
         taxMinor,
         totalMinor: preview.total,
         taxLines,
         taxNote: this.taxNote(taxMinor, taxLines),
         taxCalculationId: null,
         billingAddressSummary: summary,
+        promotionCode: promo?.code ?? null,
       };
     } catch (err) {
       throw toClientError(err, `quote ${itemId}`);
@@ -296,6 +353,7 @@ export class CheckoutService {
 
     const customerId = await this.customers.ensureCustomer(userId);
     if (input.paymentMethodId) await this.paymentMethods.ownedPaymentMethod(userId, input.paymentMethodId);
+    const promo = input.promotionCode ? await this.resolvePromotionCode(input.promotionCode, charge.amountMinor, charge.currency) : null;
 
     const order = await this.prisma.billingOrder.create({
       data: {
@@ -309,12 +367,12 @@ export class CheckoutService {
         savePaymentMethod: item.kind === 'one_time' ? Boolean(input.savePaymentMethod) : true,
       },
     });
-    await billingAudit(this.prisma, 'checkout.created', userId, { orderId: order.id, itemId: item.id });
+    await billingAudit(this.prisma, 'checkout.created', userId, { orderId: order.id, itemId: item.id, promotionCode: promo?.code ?? null });
 
     try {
       return item.kind === 'recurring'
-        ? await this.createSubscription(order, item, customerId, input.paymentMethodId, charge.currency)
-        : await this.createOneTime(order, item, customerId, input);
+        ? await this.createSubscription(order, item, customerId, input.paymentMethodId, charge.currency, promo?.promoId)
+        : await this.createOneTime(order, item, customerId, input, promo);
     } catch (err) {
       await this.prisma.billingOrder.update({
         where: { id: order.id },
@@ -324,9 +382,16 @@ export class CheckoutService {
     }
   }
 
-  private async createOneTime(order: BillingOrder, item: BillingItem, customerId: string, input: CreateCheckoutInput) {
+  private async createOneTime(
+    order: BillingOrder,
+    item: BillingItem,
+    customerId: string,
+    input: CreateCheckoutInput,
+    promo: { promoId: string; code: string; discountMinor: number } | null = null,
+  ) {
     const stripe = this.gateway.stripe;
-    const calc = await this.calculateOneTimeTax(customerId, item);
+    const taxableAmount = promo ? Math.max(50, item.amountMinor - promo.discountMinor) : item.amountMinor;
+    const calc = await this.calculateOneTimeTax(customerId, item, taxableAmount);
     const pi = await stripe.paymentIntents.create(
       {
         amount: calc.amount_total,
@@ -335,7 +400,13 @@ export class CheckoutService {
         // Cards only, regardless of what the Dashboard enables.
         allowed_payment_method_types: ['card'],
         description: item.label,
-        metadata: { orderId: order.id, userId: order.userId, itemId: item.id, taxCalculationId: calc.id ?? '' },
+        metadata: {
+          orderId: order.id,
+          userId: order.userId,
+          itemId: item.id,
+          taxCalculationId: calc.id ?? '',
+          ...(promo ? { promotionCode: promo.code } : {}),
+        },
         // Explicit consent only. Unticked → the card is used once and is not
         // attached to the customer or reusable.
         ...(input.savePaymentMethod ? { setup_future_usage: 'off_session' as const } : {}),
@@ -358,7 +429,14 @@ export class CheckoutService {
     return this.checkoutResponse(updated, pi.client_secret, taxLines);
   }
 
-  private async createSubscription(order: BillingOrder, item: BillingItem, customerId: string, paymentMethodId: string | undefined, currency: string) {
+  private async createSubscription(
+    order: BillingOrder,
+    item: BillingItem,
+    customerId: string,
+    paymentMethodId: string | undefined,
+    currency: string,
+    promotionCodeId?: string,
+  ) {
     const stripe = this.gateway.stripe;
     const price = await this.prices.resolve(item);
     const sub = await stripe.subscriptions.create(
@@ -369,6 +447,7 @@ export class CheckoutService {
         payment_behavior: 'default_incomplete',
         payment_settings: { save_default_payment_method: 'on_subscription', payment_method_types: ['card'] },
         automatic_tax: { enabled: true },
+        ...(promotionCodeId ? { discounts: [{ promotion_code: promotionCodeId }] } : {}),
         ...(paymentMethodId ? { default_payment_method: paymentMethodId } : {}),
         metadata: { orderId: order.id, userId: order.userId, itemId: item.id },
         expand: ['latest_invoice.confirmation_secret', 'latest_invoice.payments'],
@@ -387,6 +466,8 @@ export class CheckoutService {
         stripeInvoiceId: invoice.id ?? null,
         stripePriceId: price.id,
         stripePaymentIntentId: piId,
+        hostedInvoiceUrl: invoice.hosted_invoice_url ?? null,
+        invoicePdf: invoice.invoice_pdf ?? null,
         paymentStatus: invoice.status ?? null,
         currency: invoice.currency,
         subtotalMinor: invoice.subtotal,
@@ -432,10 +513,14 @@ export class CheckoutService {
   }
 
   private async assertNotAlreadySubscribed(userId: string, item: BillingItem) {
+    // Only block when the user holds a recurring Stripe subscription (`sub_*`)
+    // for this planCode. Fixed-term one-time passes (`pi_*`, e.g. 7-day trial)
+    // are allowed to upgrade directly into a recurring subscription.
     const live = await this.prisma.subscription.findFirst({
       where: {
         userId,
         billingProvider: 'stripe',
+        billingReference: { startsWith: 'sub_' },
         plan: { code: item.planCode },
         status: { in: ['ACTIVE', 'TRIALING', 'PAST_DUE'] },
         OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
@@ -445,7 +530,7 @@ export class CheckoutService {
       throw new ConflictException(
         live.cancelAtPeriodEnd
           ? 'Your subscription is set to end. Resume it from Billing instead of buying again.'
-          : 'You already have an active subscription to this plan.',
+          : 'You already have an active subscription to this plan. Switch terms from Billing instead.',
       );
     }
   }
@@ -469,6 +554,8 @@ export class CheckoutService {
       taxLines: (o.taxBreakdown as unknown as TaxLine[]) ?? [],
       savePaymentMethod: o.savePaymentMethod,
       failureReason: o.failureReason,
+      hostedInvoiceUrl: o.hostedInvoiceUrl ?? null,
+      invoicePdf: o.invoicePdf ?? null,
       paidAt: o.paidAt?.toISOString() ?? null,
       createdAt: o.createdAt.toISOString(),
       accessPath: item?.accessPath ?? '/dashboard',
@@ -523,24 +610,33 @@ export class CheckoutService {
       orderBy: { createdAt: 'desc' },
       take: 20,
     });
+    const now = new Date();
     return {
-      subscriptions: subs.map((s) => ({
-        id: s.id,
-        plan: s.plan.name,
-        planCode: s.plan.code,
-        status: s.status,
-        provider: s.billingProvider,
-        renews: s.billingProvider === 'stripe' && s.billingReference?.startsWith('sub_') ? !s.cancelAtPeriodEnd : false,
-        cancelAtPeriodEnd: s.cancelAtPeriodEnd,
-        expiresAt: s.expiresAt?.toISOString() ?? null,
-        startedAt: s.startedAt.toISOString(),
-      })),
+      subscriptions: subs.map((s) => {
+        const isOneTimeExpired = Boolean(s.billingReference?.startsWith('pi_') && s.expiresAt && s.expiresAt <= now);
+        const status = isOneTimeExpired && (s.status === 'ACTIVE' || s.status === 'TRIALING') ? 'EXPIRED' : s.status;
+        return {
+          id: s.id,
+          plan: s.plan.name,
+          planCode: s.plan.code,
+          status,
+          provider: s.billingProvider,
+          stripePriceId: s.stripePriceId ?? null,
+          renews: s.billingProvider === 'stripe' && s.billingReference?.startsWith('sub_') ? !s.cancelAtPeriodEnd && status !== 'CANCELED' && status !== 'EXPIRED' : false,
+          cancelAtPeriodEnd: s.cancelAtPeriodEnd,
+          expiresAt: s.expiresAt?.toISOString() ?? null,
+          startedAt: s.startedAt.toISOString(),
+        };
+      }),
     };
   }
 
   /** Cancel at period end (access continues until it), or resume. */
   async setCancelAtPeriodEnd(userId: string, subscriptionId: string, cancel: boolean) {
-    const sub = await this.prisma.subscription.findUnique({ where: { id: subscriptionId } });
+    const sub = await this.prisma.subscription.findUnique({
+      where: { id: subscriptionId },
+      include: { plan: { select: { name: true } } },
+    });
     if (!sub || sub.userId !== userId) throw new NotFoundException('Subscription not found.');
     if (sub.billingProvider !== 'stripe' || !sub.billingReference?.startsWith('sub_')) {
       throw new BadRequestException('This plan does not renew automatically, so there is nothing to cancel.');
@@ -555,6 +651,100 @@ export class CheckoutService {
       data: { cancelAtPeriodEnd: cancel, canceledAt: cancel ? new Date() : null },
     });
     await billingAudit(this.prisma, cancel ? 'subscription.cancel_scheduled' : 'subscription.resumed', userId, { subscriptionId: sub.billingReference });
+
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true, firstName: true } });
+    const accessUntil = sub.expiresAt ? sub.expiresAt.toLocaleDateString('en-US', { timeZone: 'UTC', dateStyle: 'medium' }) : 'the end of the current period';
+    this.email?.dispatch(
+      cancel ? 'subscription_canceled' : 'subscription_resumed',
+      user?.email,
+      { FirstName: user?.firstName || 'there', ItemName: sub.plan.name, AccessUntil: accessUntil },
+      { userId },
+    );
+    await this.notifications
+      ?.create(userId, {
+        category: 'billing',
+        title: cancel ? 'Subscription renewal canceled' : 'Subscription renewal resumed',
+        body: cancel
+          ? `${sub.plan.name} will not renew. Access continues until ${accessUntil}.`
+          : `${sub.plan.name} will renew automatically on ${accessUntil}.`,
+        metadata: { subscriptionId: sub.id, link: '/settings/billing' },
+      })
+      .catch(() => undefined);
+
+    return this.listSubscriptions(userId);
+  }
+
+  /** Upgrade or downgrade an active recurring Stripe subscription between terms of the same plan. */
+  async changePlan(userId: string, subscriptionId: string, newItemId: string) {
+    const newItem = this.item(newItemId);
+    if (newItem.kind !== 'recurring') {
+      throw new BadRequestException('You can only switch to a recurring subscription term.');
+    }
+    const sub = await this.prisma.subscription.findUnique({
+      where: { id: subscriptionId },
+      include: { plan: { select: { code: true, name: true } } },
+    });
+    if (!sub || sub.userId !== userId) throw new NotFoundException('Subscription not found.');
+    if (sub.billingProvider !== 'stripe' || !sub.billingReference?.startsWith('sub_')) {
+      throw new BadRequestException('Only recurring Stripe subscriptions can switch terms.');
+    }
+    if (!['ACTIVE', 'TRIALING', 'PAST_DUE'].includes(sub.status)) {
+      throw new BadRequestException('Only an active subscription can switch plans.');
+    }
+    if (sub.plan.code !== newItem.planCode) {
+      throw new BadRequestException('Switch plans within the same product (e.g. Sentinel Pro terms).');
+    }
+
+    try {
+      const newPrice = await this.prices.resolve(newItem);
+      if (sub.stripePriceId === newPrice.id) {
+        throw new BadRequestException('You are already on that plan term.');
+      }
+      const stripeSub = await this.gateway.stripe.subscriptions.retrieve(sub.billingReference);
+      const currentItem = stripeSub.items.data[0];
+      if (!currentItem) throw new BadRequestException('Subscription has no active line item.');
+
+      const oldItemLabel = billingItem(stripeSub.metadata?.itemId ?? '')?.label ?? sub.plan.name;
+      const updated = await this.gateway.stripe.subscriptions.update(sub.billingReference, {
+        items: [{ id: currentItem.id, price: newPrice.id }],
+        proration_behavior: 'create_prorations',
+        cancel_at_period_end: false,
+        metadata: { ...stripeSub.metadata, itemId: newItem.id },
+      });
+
+      const periodEnds = updated.items.data.map((i) => i.current_period_end).filter((n) => typeof n === 'number' && n > 0);
+      const expiresAt = periodEnds.length ? new Date(Math.max(...periodEnds) * 1000) : sub.expiresAt;
+
+      await this.prisma.subscription.update({
+        where: { id: sub.id },
+        data: { stripePriceId: newPrice.id, cancelAtPeriodEnd: false, canceledAt: null, expiresAt },
+      });
+      await billingAudit(this.prisma, 'subscription.plan_changed', userId, {
+        subscriptionId: sub.billingReference,
+        newItemId: newItem.id,
+        newPriceId: newPrice.id,
+      });
+
+      const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true, firstName: true } });
+      const accessUntil = expiresAt ? expiresAt.toLocaleDateString('en-US', { timeZone: 'UTC', dateStyle: 'medium' }) : 'end of period';
+      this.email?.dispatch(
+        'plan_changed',
+        user?.email,
+        { FirstName: user?.firstName || 'there', OldItemName: oldItemLabel, NewItemName: newItem.label, AccessUntil: accessUntil },
+        { userId },
+      );
+      await this.notifications
+        ?.create(userId, {
+          category: 'billing',
+          title: 'Subscription plan updated',
+          body: `Switched to ${newItem.label}.`,
+          metadata: { subscriptionId: sub.id, itemId: newItem.id, link: '/settings/billing' },
+        })
+        .catch(() => undefined);
+    } catch (err) {
+      throw toClientError(err, 'change subscription plan');
+    }
+
     return this.listSubscriptions(userId);
   }
 

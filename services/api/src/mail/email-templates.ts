@@ -39,7 +39,13 @@ export type EmailTemplateKey =
   | 'order_receipt'
   | 'refund_confirmation'
   | 'payment_method_added'
-  | 'payment_method_removed';
+  | 'payment_method_removed'
+  | 'subscription_canceled'
+  | 'subscription_resumed'
+  | 'subscription_expired'
+  | 'subscription_past_due'
+  | 'plan_changed'
+  | 'system_announcement';
 
 export interface EmailTemplateDef {
   key: EmailTemplateKey;
@@ -343,6 +349,103 @@ export const EMAIL_TEMPLATES: Record<EmailTemplateKey, EmailTemplateDef> = {
     paragraphs: ['{{CardLabel}} was removed from your account on {{When}}. It can no longer be charged by {{AppName}}.', "If you didn't do this, contact {{SupportEmail}}."],
     cta: { label: 'Manage cards', url: '{{AppUrl}}/settings/billing' },
     sample: { ...SAMPLE_PERSON, CardLabel: 'Visa ending 4242', When: '16 Nov 2026, 10:05 UTC' },
+  },
+  subscription_canceled: {
+    key: 'subscription_canceled',
+    version: 1,
+    name: 'Subscription Renewal Canceled',
+    description: 'Sent when a user schedules cancellation at period end or a subscription ends.',
+    subject: 'Your {{AppName}} subscription will not renew',
+    preheader: '{{ItemName}} will end on {{AccessUntil}}.',
+    heading: 'Renewal canceled',
+    paragraphs: [
+      'Your {{ItemName}} subscription has been set not to renew. Nothing else will be billed.',
+      'You keep full access until {{AccessUntil}}. You can resume renewal anytime before then from Billing.',
+    ],
+    facts: [
+      ['Plan', '{{ItemName}}'],
+      ['Access until', '{{AccessUntil}}'],
+    ],
+    cta: { label: 'Manage subscription', url: '{{AppUrl}}/settings/billing' },
+    sample: { ...SAMPLE_PERSON, ItemName: 'Sentinel Pro (monthly)', AccessUntil: '16 Dec 2026' },
+  },
+  subscription_resumed: {
+    key: 'subscription_resumed',
+    version: 1,
+    name: 'Subscription Renewal Resumed',
+    description: 'Sent when a user resumes a subscription previously set to cancel at period end.',
+    subject: 'Your {{AppName}} subscription renewal is back on',
+    preheader: '{{ItemName}} will renew on {{AccessUntil}}.',
+    heading: 'Renewal resumed',
+    paragraphs: [
+      'Your {{ItemName}} subscription is set to renew automatically again. Your next billing date is {{AccessUntil}}.',
+    ],
+    facts: [
+      ['Plan', '{{ItemName}}'],
+      ['Next renewal', '{{AccessUntil}}'],
+    ],
+    cta: { label: 'View billing', url: '{{AppUrl}}/settings/billing' },
+    sample: { ...SAMPLE_PERSON, ItemName: 'Sentinel Pro (monthly)', AccessUntil: '16 Dec 2026' },
+  },
+  subscription_expired: {
+    key: 'subscription_expired',
+    version: 1,
+    name: 'Subscription Ended',
+    description: 'Sent when a subscription or time-limited pass ends and premium access is removed.',
+    subject: 'Your {{AppName}} {{ItemName}} access has ended',
+    preheader: 'Your paid access has expired.',
+    heading: 'Subscription ended',
+    paragraphs: [
+      'Your access for {{ItemName}} ended on {{EndedAt}}. Your account remains active on the free tier with your paper-trading history intact.',
+      'You can start a new plan anytime from Billing or Checkout.',
+    ],
+    cta: { label: 'See plans', url: '{{AppUrl}}/checkout' },
+    sample: { ...SAMPLE_PERSON, ItemName: 'Sentinel Pro (monthly)', EndedAt: '16 Dec 2026' },
+  },
+  subscription_past_due: {
+    key: 'subscription_past_due',
+    version: 1,
+    name: 'Subscription Past Due',
+    description: 'Sent when a renewal invoice fails and the subscription enters past-due retry.',
+    subject: 'Action needed: update your payment method for {{AppName}}',
+    preheader: 'Your renewal payment for {{ItemName}} failed.',
+    heading: 'Payment method needs attention',
+    paragraphs: [
+      'We could not collect your renewal payment for {{ItemName}}. Stripe will automatically retry, and your access remains active during the retry window.',
+      'Please update or confirm your default card in Billing so your access is not interrupted.',
+    ],
+    cta: { label: 'Update card', url: '{{AppUrl}}/settings/billing' },
+    sample: { ...SAMPLE_PERSON, ItemName: 'Sentinel Pro (monthly)' },
+  },
+  plan_changed: {
+    key: 'plan_changed',
+    version: 1,
+    name: 'Subscription Plan Changed',
+    description: 'Sent when a user upgrades or downgrades their subscription billing term.',
+    subject: 'Your {{AppName}} plan was updated to {{NewItemName}}',
+    preheader: 'Switched from {{OldItemName}} to {{NewItemName}}.',
+    heading: 'Plan updated',
+    paragraphs: [
+      'Your subscription has been updated from {{OldItemName}} to {{NewItemName}}. Prorated adjustments, if any, appear on your next invoice.',
+    ],
+    facts: [
+      ['New plan', '{{NewItemName}}'],
+      ['Current period ends', '{{AccessUntil}}'],
+    ],
+    cta: { label: 'View subscription', url: '{{AppUrl}}/settings/billing' },
+    sample: { ...SAMPLE_PERSON, OldItemName: 'Sentinel Pro (monthly)', NewItemName: 'Sentinel Pro (every 3 months)', AccessUntil: '16 Mar 2027' },
+  },
+  system_announcement: {
+    key: 'system_announcement',
+    version: 1,
+    name: 'System Announcement',
+    description: 'Operator-triggered platform announcement.',
+    subject: '{{AppName}}: {{Title}}',
+    preheader: '{{Title}}',
+    heading: '{{Title}}',
+    paragraphs: ['{{Message}}'],
+    cta: { label: 'Open workspace', url: '{{AppUrl}}/dashboard' },
+    sample: { ...SAMPLE_PERSON, Title: 'Scheduled maintenance', Message: 'Market data sync will refresh at 08:00 IST.' },
   },
 };
 

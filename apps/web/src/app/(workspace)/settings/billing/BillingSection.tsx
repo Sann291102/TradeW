@@ -14,6 +14,7 @@ import { useCatalog } from '@/lib/query/useBilling';
 import {
   cancelSubscription,
   cardLabel,
+  changeSubscriptionPlan,
   deleteShippingAddress,
   fetchBillingProfile,
   listCards,
@@ -378,19 +379,65 @@ export function BillingSection() {
                           : 'No end date'}
                       </div>
                     </div>
-                    {s.provider === 'stripe' && s.planCode !== '' && (s.renews || s.cancelAtPeriodEnd) && (
-                      <button
-                        disabled={busy}
-                        className={buttonClasses({ size: 'sm', variant: s.cancelAtPeriodEnd ? 'outline' : 'ghost' })}
-                        onClick={() =>
-                          s.cancelAtPeriodEnd
-                            ? busyWrap(async () => setSubs((await resumeSubscription(s.id)).subscriptions))
-                            : setConfirmCancel(s)
-                        }
-                      >
-                        {s.cancelAtPeriodEnd ? 'Resume' : 'Cancel renewal'}
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {s.provider === 'stripe' && (s.status === 'ACTIVE' || s.status === 'TRIALING') && !s.renews && !s.cancelAtPeriodEnd && (
+                        <Link href="/checkout?item=sentinel_1m" className={buttonClasses({ size: 'sm', variant: 'outline' })}>
+                          Upgrade to subscription
+                        </Link>
+                      )}
+                      {s.provider === 'stripe' && (s.renews || s.cancelAtPeriodEnd) && catalog && (
+                        <>
+                          {(() => {
+                            const familyPrefix = s.planCode.startsWith('sentinel') ? 'sentinel_' : s.planCode.startsWith('learning') ? 'learning_' : null;
+                            const alternatives = familyPrefix
+                              ? catalog.items.filter((i) => i.kind === 'recurring' && i.id.startsWith(familyPrefix))
+                              : [];
+                            if (alternatives.length <= 1) return null;
+                            return (
+                              <select
+                                aria-label={`Switch term for ${s.plan}`}
+                                disabled={busy}
+                                defaultValue=""
+                                onChange={(e) => {
+                                  const nextItemId = e.target.value;
+                                  e.target.value = '';
+                                  if (!nextItemId) return;
+                                  void busyWrap(async () => {
+                                    try {
+                                      setSubs((await changeSubscriptionPlan(s.id, nextItemId)).subscriptions);
+                                      setNotice('Subscription plan updated.');
+                                    } catch (err) {
+                                      setNotice(err instanceof Error ? err.message : 'Could not change plan.');
+                                    }
+                                  });
+                                }}
+                                className="rounded-lg border border-border2 bg-bg px-2 py-1 text-xs text-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus"
+                              >
+                                <option value="">Switch term…</option>
+                                {alternatives.map((alt) => (
+                                  <option key={alt.id} value={alt.id}>
+                                    {alt.label} ({alt.priceLabel})
+                                  </option>
+                                ))}
+                              </select>
+                            );
+                          })()}
+                        </>
+                      )}
+                      {s.provider === 'stripe' && s.planCode !== '' && (s.renews || s.cancelAtPeriodEnd) && (
+                        <button
+                          disabled={busy}
+                          className={buttonClasses({ size: 'sm', variant: s.cancelAtPeriodEnd ? 'outline' : 'ghost' })}
+                          onClick={() =>
+                            s.cancelAtPeriodEnd
+                              ? busyWrap(async () => setSubs((await resumeSubscription(s.id)).subscriptions))
+                              : setConfirmCancel(s)
+                          }
+                        >
+                          {s.cancelAtPeriodEnd ? 'Resume' : 'Cancel renewal'}
+                        </button>
+                      )}
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -409,7 +456,8 @@ export function BillingSection() {
                       <th className="py-1.5 pr-3 font-medium">Item</th>
                       <th className="py-1.5 pr-3 font-medium">Tax</th>
                       <th className="py-1.5 pr-3 font-medium">Total</th>
-                      <th className="py-1.5 font-medium">Status</th>
+                      <th className="py-1.5 pr-3 font-medium">Status</th>
+                      <th className="py-1.5 font-medium">Receipt</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
@@ -423,8 +471,23 @@ export function BillingSection() {
                         </td>
                         <td className="py-2 pr-3 text-muted">{money(o.taxMinor, o.currency)}</td>
                         <td className="py-2 pr-3 font-semibold text-text">{money(o.totalMinor, o.currency)}</td>
-                        <td className="py-2">
+                        <td className="py-2 pr-3">
                           <Badge tone={STATUS_TONE[o.status] ?? 'neutral'}>{o.status.replace('_', ' ')}</Badge>
+                        </td>
+                        <td className="py-2 text-xs">
+                          <div className="flex flex-wrap gap-2">
+                            {o.hostedInvoiceUrl && (
+                              <a href={o.hostedInvoiceUrl} target="_blank" rel="noreferrer" className="text-teal hover:underline">
+                                Invoice
+                              </a>
+                            )}
+                            {o.invoicePdf && (
+                              <a href={o.invoicePdf} target="_blank" rel="noreferrer" className="text-teal hover:underline">
+                                PDF
+                              </a>
+                            )}
+                            {!o.hostedInvoiceUrl && !o.invoicePdf && <span className="text-faint">—</span>}
+                          </div>
                         </td>
                       </tr>
                     ))}

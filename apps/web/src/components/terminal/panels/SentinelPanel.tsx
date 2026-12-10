@@ -106,6 +106,15 @@ export function SentinelPanel({ className, actions, collapsed }: DockPanelConten
             {OBSERVATION_ONLY_DISCLAIMER} Unlock premium reasoning to see live observations here.
           </p>
 
+          <div className="flex flex-wrap justify-center gap-2">
+            <Link href="/checkout?item=sentinel_1m" className={buttonClasses({ variant: 'primary', size: 'sm' })}>
+              Upgrade to Sentinel Pro
+            </Link>
+            <Link href="/sentinel" className={buttonClasses({ variant: 'outline', size: 'sm' })}>
+              See plans
+            </Link>
+          </div>
+
           <form onSubmit={handleApplyCoupon} className="w-full space-y-2 max-w-xs mt-1">
             <div className="flex items-center gap-1.5">
               <input

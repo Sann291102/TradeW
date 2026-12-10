@@ -6,7 +6,7 @@ import { AuthGuard } from '../auth/auth.guard';
 import { VerifiedEmailGuard } from '../auth/verified-email.guard';
 import { AUTH_LIMIT } from '../common/throttling';
 import { SECURITY } from '../swagger/swagger.setup';
-import { BILLING_ITEMS } from './billing.catalog';
+import { BILLING_ITEMS, RECURRING_ITEMS } from './billing.catalog';
 import { CheckoutService } from './checkout.service';
 import { CustomerService } from './customer.service';
 import { PaymentMethodsService } from './payment-methods.service';
@@ -14,6 +14,7 @@ import { StripeWebhookService } from './stripe-webhook.service';
 
 type AuthedRequest = { user: { sub: string } };
 const ITEM_IDS = BILLING_ITEMS.map((i) => i.id);
+const RECURRING_ITEM_IDS = RECURRING_ITEMS.map((i) => i.id);
 
 // ---------------------------------------------------------------- DTOs
 
@@ -37,6 +38,18 @@ class ItemDto {
   @ApiProperty({ enum: ITEM_IDS }) @IsString() @IsIn(ITEM_IDS) itemId!: string;
 }
 
+class QuoteDto extends ItemDto {
+  @ApiProperty({ required: false, description: 'Optional Stripe promotion code.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  promotionCode?: string;
+}
+
+class ChangePlanDto {
+  @ApiProperty({ enum: RECURRING_ITEM_IDS }) @IsString() @IsIn(RECURRING_ITEM_IDS) itemId!: string;
+}
+
 class CreateCheckoutDto extends ItemDto {
   @ApiProperty({ required: false, description: 'One-time items: save the card for later (explicit consent).' })
   @IsOptional()
@@ -48,6 +61,12 @@ class CreateCheckoutDto extends ItemDto {
   @IsString()
   @Matches(/^pm_[A-Za-z0-9]+$/)
   paymentMethodId?: string;
+
+  @ApiProperty({ required: false, description: 'Optional Stripe promotion code.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  promotionCode?: string;
 
   @ApiProperty({ description: 'A UUID the client generates once per checkout attempt. Re-sending it returns the same order.' })
   @IsUUID()
@@ -179,8 +198,8 @@ export class CheckoutController {
   /** Price, tax and total for one item, calculated from the billing address. */
   @Throttle(AUTH_LIMIT)
   @Post('quote')
-  quote(@Req() req: AuthedRequest, @Body() dto: ItemDto) {
-    return this.checkout.quote(req.user.sub, dto.itemId);
+  quote(@Req() req: AuthedRequest, @Body() dto: QuoteDto) {
+    return this.checkout.quote(req.user.sub, dto.itemId, dto.promotionCode);
   }
 
   /** Create the order and its PaymentIntent (or subscription). Returns a client secret. */
@@ -224,6 +243,13 @@ export class CheckoutController {
   @HttpCode(200)
   resume(@Req() req: AuthedRequest, @Param('id') id: string) {
     return this.checkout.setCancelAtPeriodEnd(req.user.sub, id, false);
+  }
+
+  @Throttle(AUTH_LIMIT)
+  @Post('subscriptions/:id/change-plan')
+  @HttpCode(200)
+  changePlan(@Req() req: AuthedRequest, @Param('id') id: string, @Body() dto: ChangePlanDto) {
+    return this.checkout.changePlan(req.user.sub, id, dto.itemId);
   }
 }
 

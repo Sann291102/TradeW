@@ -191,7 +191,7 @@ export function TopBar() {
           <SentinelIcon />
         </Link>
         <Link
-          href="/settings"
+          href="/settings/billing"
           className="hidden items-center rounded-lg border border-teal px-2.5 py-1.5 text-xs font-bold text-teal transition-colors duration-micro hover:bg-teal hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus lg:inline-flex"
         >
           Upgrade

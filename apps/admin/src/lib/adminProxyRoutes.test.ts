@@ -29,12 +29,17 @@ describe('isAllowedAdminRoute — the real client surface is allowed', () => {
     '/knowledge/search', '/knowledge/graph', '/knowledge/activity',
     '/graph/meta', '/graph/overview', '/graph/nodes', '/graph/neighborhood',
     '/graph/search', '/graph/node', '/graph/clusters', '/graph/path', '/graph/events',
+    '/billing/orders', '/billing/webhooks',
   ];
   const POST = [
     '/users/set-admin',
     '/cognition/perceptors/error-rate/enabled',
     '/cognition/proposals/pr_9/resolve',
     '/cognition/run',
+    '/billing/orders/ord_1/refund',
+    '/billing/webhooks/evt_1/retry',
+    '/notifications/broadcast',
+    '/notifications/cleanup',
   ];
 
   for (const p of GET) it(`allows GET ${p}`, () => expect(isAllowedAdminRoute('GET', seg(p))).toBe(true));

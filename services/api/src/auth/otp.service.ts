@@ -134,8 +134,8 @@ export class OtpService {
     // `phone_verify` is handled above; everything reaching here is an
     // email purpose the template layer knows how to render.
     const email = buildOtpEmail({ code, purpose: purpose as 'login' | 'password_reset' | 'email_verify', minutes });
-    const result = await this.mail.send(destination, email.subject, email.text, email.html);
-    return result.preview ? { devCode: code } : {};
+    const result = await this.templates.sendBuilt(`otp_${purpose}`, 1, destination, email);
+    return result.preview !== undefined ? { devCode: code } : {};
   }
 
   /**

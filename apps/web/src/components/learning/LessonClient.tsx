@@ -33,7 +33,7 @@ export function LessonClient({ courseId, conceptId }: { courseId: string; concep
         if (r.found && r.lesson) setLesson(r.lesson);
         else setError('Lesson not found.');
       })
-      .catch((e) => !cancelled && setError(e?.status === 403 ? 'This course requires Sentinel Pro.' : 'Could not load this lesson.'));
+      .catch((e) => !cancelled && setError(e?.status === 403 ? 'This course requires Learning Pro or Sentinel Pro.' : 'Could not load this lesson.'));
     return () => {
       cancelled = true;
     };
@@ -56,7 +56,17 @@ export function LessonClient({ courseId, conceptId }: { courseId: string; concep
     return (
       <Shell>
         <Link href={`/learning/${courseId}`} className="text-[12px] text-teal hover:underline">← Back to course</Link>
-        <div className="mt-4 rounded-card border border-border bg-card p-6 text-center text-[13px] text-muted">{error}</div>
+        <div className="mt-4 space-y-3 rounded-card border border-border bg-card p-6 text-center text-[13px] text-muted">
+          <p>{error}</p>
+          {error.includes('Pro') && (
+            <Link
+              href="/checkout?item=learning_monthly"
+              className="inline-block rounded-lg bg-teal px-4 py-1.5 text-[12px] font-semibold text-white hover:opacity-90"
+            >
+              Upgrade to Learning Pro
+            </Link>
+          )}
+        </div>
       </Shell>
     );
   if (!lesson)

@@ -85,9 +85,9 @@ describe('LearningApiService — access control', () => {
     const svc = new LearningApiService(stubEntitlements({}));
     const payload = svc.lockedPayload();
     expect(payload.locked).toBe(true);
-    expect(payload.title).toBe('Requires Sentinel Pro');
+    expect(payload.title).toBe('Requires Learning Pro or Sentinel Pro');
     expect(payload.unlocks).toContain('AI Teacher');
     expect(payload.unlocks).toContain('Quizzes');
-    expect(payload.upgradeHref).toBe('/settings');
+    expect(payload.upgradeHref).toBe('/checkout?item=learning_monthly');
   });
 });

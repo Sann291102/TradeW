@@ -330,6 +330,7 @@ export class AuthService {
         data: { googleId: profile.googleId, emailVerifiedAt: byEmail.emailVerifiedAt ?? new Date() },
       });
       await this.audit('user.google.linked', updated.id, meta);
+      this.notifyLogin(updated.email, 'google', meta, updated.id);
       return this.issue(updated.id, updated.email);
     }
 
@@ -390,6 +391,7 @@ export class AuthService {
       },
     });
     await this.audit('user.signup.success', created.id, meta, { method: 'phone' });
+    this.customers.provisionInBackground(created.id);
     return this.issue(created.id, created.email);
   }
 
