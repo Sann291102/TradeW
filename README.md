@@ -53,7 +53,7 @@ Order execution is simulated. The paper-trading OMS in `services/api/src/sim` co
                                     ▼
                          ┌─────────────────────┐
                          │   services/api      │  NestJS 10, :4000
-                         │   auth · OMS · AI   │  the only public surface
+                         │   auth · OMS · AI   │  the main browser surface
                          │   billing · admin   │
                          └──┬────────┬─────────┘
             ┌───────────────┘        └──────────────┬──────────────────┐
@@ -72,7 +72,9 @@ Order execution is simulated. The paper-trading OMS in `services/api/src/sim` co
                  └────────────────────────┘      └────────────────────────┘
 ```
 
-`services/api` is the only service the browser talks to. Sentinel, the Python watcher and the company-data runtime are internal: each is gated by a shared service token and is never exposed publicly.
+`services/api` carries almost all browser traffic. The one exception is the live feed bridge: `apps/web/src/lib/dhanLiveFeed.ts` and the quote hooks read `NEXT_PUBLIC_DHAN_LIVE_URL` (`:4600`) from the client, falling back to a same-origin `/feed` path when it is unset.
+
+`services/sentinel` (`service-token-guard`) and `services/sentinel-py` (`app/core/auth.py`) accept only requests carrying a shared service token and are not routed publicly. `services/company-data` is an ingestion runtime that claims work per job row; nothing in `apps/*` reaches it.
 
 ---
 
@@ -87,15 +89,15 @@ services/
   market-data/    NestJS quote ingestor plus the standalone live feed bridge (:4600)
   sentinel/       NestJS — intelligence agents, knowledge index, backtest engine, ontology (:4010)
   sentinel-py/    FastAPI — personal strategy watcher, alert-only, places no orders (:4011)
-  tradew-ai/      NestJS research service
+  tradew-ai/      NestJS — the conversation brain behind the assistant, called only by services/api
   company-data/   NestJS — exchange-filing ingestion, claimed per job row, never reached by apps/*
 packages/
   types/          shared TypeScript contracts
   database/       Prisma schema, migrations, credential encryption at rest
   ai-core/        provider manager, memory, cognition primitives
-  market-data/    shared market-data client
+  market-data/    provider and feed contracts, the Dhan adapter, ingestion primitives
   strategy-core/  strategy rules and setup decisions
-  ui/             shared React components
+  ui/             design-system tokens, motion and primitives; no separate build step
 infra/
   docker/         docker-compose for local Postgres and the production stack
   azure/          Bicep templates
@@ -121,7 +123,8 @@ Five workspaces are consumed through their built `dist/`, so a clean checkout bu
 | ORM | Prisma 5 |
 | Vector store | pgvector on the same Postgres — no external vector database |
 | Keyword search | in-process BM25 over the learned corpus |
-| LLM providers | pluggable through `@tradew/ai-core`; Anthropic and OpenAI implemented |
+| LLM providers | pluggable through `@tradew/ai-core`: Anthropic, plus any OpenAI-compatible endpoint (OpenAI, NVIDIA NIM, Ollama) |
+| Embeddings | Voyage, or an OpenAI-compatible embedding endpoint |
 | Web research | Tavily (primary), Brave, Anthropic web search, Firecrawl |
 | Market data | Dhan — real quotes, chart history, option chains |
 | Charts | TradingView |
@@ -142,6 +145,8 @@ The intelligence layer is built in-house on small primitives rather than assembl
 - **Lexical search** — `services/sentinel/.../knowledge/knowledge-index.service.ts` keeps a BM25 index (`k1 = 1.4`, `b = 0.75`) over every learned chunk, scored and then weighted by corpus tier. It complements the vector store rather than replacing it.
 - **LangChain interoperability** — `packages/ai-core/src/cognition/langchain-adapter.ts` exposes the brain in LangChain's shapes *by structure, with no LangChain dependency*, so chains can read it without pulling a second provider, embedding and retrieval stack into the tree.
 - **Intelligence agents** — `services/sentinel/src/sentinel-intelligence/agents/` holds the market, news, risk, options-chain, emotion, historical-pattern and learning agents behind one contract.
+- **Grounding** — `agent.contract.ts` scores an agent's citations (`groundingScore`) and blends that into its structural confidence (`blendConfidence`: `structural × (0.55 + 0.45 × grounding)`), so weak sourcing lowers confidence rather than silently passing. `explain/explain.service.ts` builds explanations from recorded facts so a reason cannot be invented.
+- **Control flow** — `orchestrator/sentinel-orchestrator.service.ts` and `state-machine/state-machine.service.ts` sequence the work; the Python watcher runs its own `IDLE → FORMING → CONFIRMED` progression and never suggests or places a trade (`app/main.py`).
 
 ---
 
@@ -161,25 +166,32 @@ cd TradeW
 npm install          # postinstall builds the five dist-consumed packages in order
 ```
 
+### Environment
+
+Copy `.env.example` to `.env` at the repository root. That one file is the source of truth for local development across every workspace, and it has to exist before the database step, because `npm run db:migrate` runs `prisma migrate dev` and reads `DATABASE_URL` from it.
+
+```bash
+cp .env.example .env
+```
+
+`JWT_SECRET` and `DATABASE_URL` are required — the API refuses to sign with a default secret and exits rather than binding `:4000`. Most of the rest degrades when unset: billing reports `billingEnabled: false`, AI providers fall through to the next one configured, and the knowledge features start with empty corpora.
+
 ### Database
 
 ```bash
-docker compose -f infra/docker/docker-compose.yml up -d    # PostgreSQL 16 on :5433
+docker compose -f infra/docker/docker-compose.yml up -d    # pgvector/pgvector:pg16 on :5433
 npm run db:migrate
 ```
 
 The compose file matches the default connection string: `postgresql://tradew:tradew@localhost:5433/tradew`.
 
-### Environment
-
-Copy `.env.example` to `.env` at the repository root. That one file is the source of truth for local development across every workspace. `JWT_SECRET` and `DATABASE_URL` are required; everything else degrades gracefully when unset — billing reports itself disabled, AI providers fall back, and the knowledge features start with empty corpora.
+### Check before starting
 
 ```bash
-cp .env.example .env
-npm run preflight    # checks .env, JWT_SECRET, DATABASE_URL and Postgres reachability
+npm run preflight    # .env present, JWT_SECRET, DATABASE_URL, Postgres reachable
 ```
 
-`npm run preflight` exists because each of those faults otherwise surfaces as an unexplained HTTP 500 on every `/api/*` call.
+This exists because each of those faults otherwise surfaces as an unexplained HTTP 500 on every `/api/*` call.
 
 ---
 
@@ -237,13 +249,13 @@ GitHub Actions runs, on every push and pull request: the TypeScript test suites,
 
 ## Security
 
-- JWT access tokens (HS256, 15 minutes) with rotating refresh tokens stored hashed and revoked on use.
+- JWT access tokens, 15 minutes by default (`ACCESS_TOKEN_TTL`), with refresh tokens stored only as hashes and revoked on use. The signing secret is validated at boot — the API refuses to start on a placeholder rather than signing with a public default.
 - Google sign-in over OAuth 2.0, enabled by setting `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
 - Login alerts on every sign-in, plus password-changed and one-time-code emails.
 - Admin endpoints are double-gated: an `isAdmin` claim in the JWT *and* a shared `ADMIN_API_TOKEN`.
-- Internal services (sentinel, sentinel-py, company-data) accept only service-token traffic and are not publicly routed. Service-to-service mTLS is not configured.
+- `services/sentinel` and `services/sentinel-py` accept only service-token traffic and are not publicly routed. Service-to-service mTLS is not configured; the shared tokens are the boundary.
 - Broker credentials are encrypted at rest.
-- Security-relevant log lines are redacted before they are written (`services/api/src/common/security-log.ts`).
+- `services/api/src/common/security-log.ts` is the one place that decides what a security event may log: every field passes a broad forbidden-key pattern, so a caller cannot leak a token by handing it to a log call.
 
 Report a vulnerability privately rather than opening a public issue.
 
@@ -257,4 +269,4 @@ Stripe Checkout in `services/api/src/billing/`: catalogue sync, checkout session
 
 ## Licence
 
-No licence file is published with this repository, so all rights are reserved by default. If you need to use this code, ask first.
+There is no `LICENSE` file in this repository and no `license` field in any workspace manifest. Nothing here states terms of use yet.
