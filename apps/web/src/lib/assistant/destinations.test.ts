@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { NAV_ALIASES, NAV_ITEMS } from '@/components/shell/nav-config';
 import { DESTINATIONS, matchDestination } from './destinations';
 import { resolveUtterance } from './router';
+import { verifyAction } from './verify';
 
 /**
  * The regression this file exists for.
@@ -86,6 +87,35 @@ describe('resolveUtterance — the failing utterances from the bug report', () =
     const plan = resolveUtterance('open NIFTY 50 chart');
     expect(plan.intent).toBe('command');
     expect(plan.actions).toContainEqual({ type: 'selectSymbol', symbol: 'NIFTY' });
+  });
+
+  it('still answers to the four pages removed on 2026-12-10', () => {
+    // They are gone as pages; the words are not gone. Each has to land
+    // somewhere true rather than fall through to the analysis fallback.
+    expect(resolveUtterance('open orders').actions).toEqual([{ type: 'navigate', href: '/portfolio' }]);
+    expect(resolveUtterance('show me positions').actions).toEqual([{ type: 'navigate', href: '/portfolio' }]);
+    expect(resolveUtterance('open universe').actions).toEqual([{ type: 'navigate', href: '/markets' }]);
+    expect(resolveUtterance('open reports').actions).toEqual([
+      { type: 'navigate', href: '/settings/privacy#data-export' },
+    ]);
+  });
+
+  it('counts the anchored Reports destination as reached once the page is open', () => {
+    // `/settings/privacy#data-export` is the first destination carrying a
+    // fragment, and `window.location.pathname` never has one. Before pathOf
+    // stripped it, a navigation that worked was reported as a failure.
+    const landed = verifyAction(
+      { type: 'navigate', href: '/settings/privacy#data-export' },
+      {
+        route: '/settings/privacy',
+        selectedSymbol: null,
+        chartTimeframe: null,
+        theme: null,
+        visiblePanels: [],
+        drawingTags: [],
+      },
+    );
+    expect(landed).toEqual({ ok: true, detail: 'On /settings/privacy' });
   });
 
   it('does not navigate on a bare mention that is plainly a question', () => {

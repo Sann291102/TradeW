@@ -31,10 +31,7 @@ function matches(query: string, ...haystack: string[]): boolean {
 
 // ---------------------------------------------------------------------------
 // Navigation — every workspace page (nav-config is the single source, so
-// adding a page to the sidebar automatically makes it searchable). Reads
-// NAV_ITEMS and not RAIL_ITEMS deliberately: a page pulled out of the rail
-// (Universe, Orders, Positions, Reports) is still a real page, and typing its
-// name here is the way to it.
+// adding a page to the sidebar automatically makes it searchable).
 // ---------------------------------------------------------------------------
 const navigationProvider: SearchProvider = {
   id: 'navigation',
