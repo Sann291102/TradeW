@@ -25,14 +25,21 @@
 // general
 // ---------------------------------------------------------------------------
 
-/** Every workspace route a user may be sent to on sign-in. */
+/**
+ * Every workspace route a user may be sent to on sign-in.
+ *
+ * Orders and Positions were dropped on 2026-12-10 with the pages themselves —
+ * both are sections of Portfolio, which is still on this list. An account that
+ * had chosen one keeps landing somewhere sensible without a migration:
+ * `pickEnum` below falls back to the default (`/dashboard`) for any stored
+ * value that is no longer offered, rather than sending a sign-in through a
+ * redirect.
+ */
 export const LANDING_ROUTES = [
   { value: '/dashboard', label: 'Home' },
   { value: '/markets', label: 'Markets' },
   { value: '/portfolio', label: 'Portfolio' },
   { value: '/trade', label: 'Trade' },
-  { value: '/orders', label: 'Orders' },
-  { value: '/positions', label: 'Positions' },
   { value: '/sentinel', label: 'AI Sentinel' },
   { value: '/research', label: 'Research' },
   { value: '/news', label: 'News Feed' },

@@ -1,19 +1,16 @@
-import { PortfolioClient } from '../portfolio/PortfolioClient';
-
-export const metadata = { title: 'Orders — TradeW' };
+import { redirect } from 'next/navigation';
 
 /**
- * Orders as a top-level destination.
+ * Orders was never its own workspace — it was `/portfolio` opened on its
+ * Orders section, a convenience route added so the sidebar could offer a
+ * one-click entry. The sidebar entry went on 2026-12-10 and the page went
+ * with it, at the owner's request.
  *
- * The order book has always existed — it is the Portfolio workspace's "Orders"
- * section, reading `/sim/orders` through `lib/query/usePortfolio`. What was
- * missing was a way to get to it in one click, and a URL to bookmark. This
- * route supplies both by opening the SAME workspace on that section; there is
- * no duplicated table and no second source of order data.
- *
- * The in-page rail is still there, so a trader who lands here can move to
- * Positions or Trade History without going back out to the sidebar.
+ * NOTHING ABOUT THE ORDER BOOK CHANGED. It is still there, still reading
+ * `/sim/orders`, still one click away: Portfolio → Orders. There was never a
+ * second orders table to lose, which is exactly why this route can collapse
+ * into a redirect without a feature going with it.
  */
 export default function OrdersPage() {
-  return <PortfolioClient initialSection="orders" />;
+  redirect('/portfolio');
 }

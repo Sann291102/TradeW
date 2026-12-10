@@ -78,8 +78,8 @@ export default function HelpPage() {
         <p className="max-w-prose text-xs leading-relaxed text-muted">
           Two things make a report actionable: what you did, and what you saw instead. If it
           involves an order, the order id from{' '}
-          <Link href="/orders" className="text-teal hover:underline">
-            Orders
+          <Link href="/portfolio" className="text-teal hover:underline">
+            Portfolio → Orders
           </Link>{' '}
           is the fastest way to find it server-side — every order carries its own reject reason and
           audit trail.

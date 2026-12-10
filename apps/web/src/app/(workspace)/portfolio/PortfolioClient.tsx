@@ -50,13 +50,18 @@ const SECTION_TITLES: Record<PortfolioSection, string> = {
 };
 
 /**
- * `initialSection` exists so `/orders` and `/positions` can be real routes
- * without a second implementation of either table. Both render THIS component
- * with a different opening section — the queries, the P&L maths and the broker
- * sync are the ones that were already here.
+ * Opens on Overview; `PortfolioSubNav` moves between sections from there.
+ *
+ * There used to be an `initialSection` prop, so that `/orders` and
+ * `/positions` could be real routes rendering THIS component on a different
+ * opening section rather than a second implementation of either table. Both
+ * routes were removed on 2026-12-10 and now redirect here, leaving nothing
+ * that ever passed the prop — so it went too, rather than sitting in the
+ * signature as an option no caller takes. The sections themselves are
+ * untouched.
  */
-export function PortfolioClient({ initialSection = 'overview' }: { initialSection?: PortfolioSection } = {}) {
-  const [section, setSection] = useState<PortfolioSection>(initialSection);
+export function PortfolioClient() {
+  const [section, setSection] = useState<PortfolioSection>('overview');
   const signedIn = useSignedIn();
 
   const summaryQuery = usePortfolioSummary(signedIn);

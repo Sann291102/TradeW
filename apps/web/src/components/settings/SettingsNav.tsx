@@ -70,15 +70,6 @@ export function SettingsNav() {
           </li>
           <li>
             <Link
-              href="/reports"
-              className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-semibold text-muted transition-colors duration-micro hover:bg-hover hover:text-text"
-            >
-              <DownloadIcon className="h-4 w-4" aria-hidden="true" />
-              Download reports
-            </Link>
-          </li>
-          <li>
-            <Link
               href="/settings/privacy#delete-account"
               className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-semibold text-down transition-colors duration-micro hover:bg-down-bg"
             >

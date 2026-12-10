@@ -1,46 +1,68 @@
 import { describe, expect, it } from 'vitest';
-import { NAV_ITEMS, RAIL_ITEMS } from './nav-config';
+import { NAV_ALIASES, NAV_ITEMS } from './nav-config';
 
 /**
- * The sidebar rail is a product decision, so it gets a test rather than a
- * filter nobody can see.
+ * Four pages were removed on 2026-12-10 at the owner's request: Universe,
+ * Orders, Positions and Reports. This file is the record of what that removal
+ * has to keep true.
  *
- * On 2026-12-10 the owner asked for Universe, Orders, Positions and Reports to
- * come out of the rail. They were marked `hidden` instead of being deleted,
- * because `NAV_ITEMS` is the single source that the top bar's page title, the
- * search palette and `lib/assistant/destinations.ts` all read — deleting a row
- * is exactly how Crypto silently lost its voice command once before (see the
- * note at the top of destinations.ts). These tests pin both halves of that:
- * out of the rail, still in the registry.
+ * It came out of the step before it. The tabs were taken out of the rail first
+ * while the pages stayed, and the one danger in either step is the same:
+ * `NAV_ITEMS` is the single source the top bar's page title, the Cmd-K search
+ * palette and `lib/assistant/destinations.ts` all read, so a row that
+ * disappears from it with nothing put in its place takes a capability with it
+ * silently — see the note at the top of destinations.ts for the day that
+ * happened to Crypto. Here the replacement is `NAV_ALIASES`, whose every key
+ * `destinations.test.ts` asserts the assistant can still reach.
  */
-describe('the sidebar rail', () => {
-  const HIDDEN = ['/universe', '/orders', '/positions', '/reports'];
+describe('the four removed pages', () => {
+  const REMOVED = ['/universe', '/orders', '/positions', '/reports'];
 
-  it('leaves out the four routes that are no longer tabs', () => {
-    for (const href of HIDDEN) {
+  it('are gone from the sidebar', () => {
+    for (const href of REMOVED) {
       expect(
-        RAIL_ITEMS.some((i) => i.href === href),
-        `${href} is back in the sidebar rail`,
+        NAV_ITEMS.some((i) => i.href === href),
+        `${href} is back in the sidebar`,
       ).toBe(false);
     }
   });
 
-  it('keeps those routes in NAV_ITEMS, flagged hidden, so nothing else loses them', () => {
-    for (const href of HIDDEN) {
-      const item = NAV_ITEMS.find((i) => i.href === href);
-      expect(item, `${href} was deleted from NAV_ITEMS, not hidden`).toBeDefined();
-      expect(item!.hidden).toBe(true);
+  it('each still names a live destination, so no word stops working', () => {
+    for (const href of REMOVED) {
+      expect(NAV_ALIASES[href], `${href} redirects nowhere`).toBeDefined();
     }
   });
 
-  it('still renders every other entry, in the order the config declares', () => {
-    expect(RAIL_ITEMS.map((i) => i.href)).toEqual(
-      NAV_ITEMS.filter((i) => !HIDDEN.includes(i.href)).map((i) => i.href),
-    );
+  it('sends Orders and Positions to Portfolio, which owns both sections', () => {
+    expect(NAV_ALIASES['/orders']).toBe('/portfolio');
+    expect(NAV_ALIASES['/positions']).toBe('/portfolio');
   });
 
-  it('renders the rail in both groups', () => {
-    expect(RAIL_ITEMS.filter((i) => i.group === 'primary').length).toBeGreaterThan(0);
-    expect(RAIL_ITEMS.filter((i) => i.group === 'secondary').map((i) => i.href)).toEqual(['/profile']);
+  it('sends Reports to the card its CSV exports moved into', () => {
+    expect(NAV_ALIASES['/reports']).toBe('/settings/privacy#data-export');
+  });
+
+  it('points every alias at a route that is still a nav item or a settings page', () => {
+    // Guards the dead-end case: an alias whose destination was itself removed.
+    const live = new Set(NAV_ITEMS.map((i) => i.href));
+    for (const [from, to] of Object.entries(NAV_ALIASES)) {
+      const base = to.split(/[?#]/)[0];
+      expect(
+        live.has(base) || base.startsWith('/settings/'),
+        `${from} points at ${to}, which is not a live destination`,
+      ).toBe(true);
+    }
+  });
+});
+
+describe('the sidebar itself', () => {
+  it('still renders both groups, Profile last', () => {
+    expect(NAV_ITEMS.filter((i) => i.group === 'primary').length).toBeGreaterThan(0);
+    expect(NAV_ITEMS.filter((i) => i.group === 'secondary').map((i) => i.href)).toEqual(['/profile']);
+  });
+
+  it('lists every page exactly once', () => {
+    const hrefs = NAV_ITEMS.map((i) => i.href);
+    expect(new Set(hrefs).size).toBe(hrefs.length);
   });
 });

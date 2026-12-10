@@ -6,6 +6,7 @@ import { Badge, Card, buttonClasses, cn } from '@tradew/ui';
 import { useSessionStore } from '@/lib/store/sessionStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
 import { buildAccountExport, downloadFile, todayStamp } from '@/lib/settings/export';
+import { CsvExports } from '@/components/settings/CsvExports';
 import { SettingsSection } from '@/components/settings/SettingsSection';
 import { SaveStatus, SettingRow, SignInRequired, TextField, Toggle } from '@/components/settings/controls';
 
@@ -147,14 +148,24 @@ export function PrivacySection() {
           >
             {exporting ? 'Preparing…' : 'Download account export (JSON)'}
           </button>
-          <Link href="/reports" className={buttonClasses({ variant: 'ghost', size: 'sm' })}>
-            CSV exports →
-          </Link>
           {exportMsg && (
             <span className={cn('text-[11px] font-semibold', exportMsg.ok ? 'text-up' : 'text-down')}>
               {exportMsg.text}
             </span>
           )}
+        </div>
+
+        {/* The four CSV downloads that used to be the whole of /reports. That
+            page was removed on 2026-12-10; these came here rather than going
+            with it, because this card is where its two links pointed anyway
+            and because they are the only part of it that did anything. */}
+        <div className="mt-4 border-t border-border pt-3">
+          <div className="text-xs font-bold text-text">Per-record CSVs</div>
+          <p className="mt-0.5 mb-2 max-w-prose text-[11px] leading-relaxed text-muted">
+            The same account records as the JSON file above, one list per file, for a spreadsheet.
+            An empty list downloads nothing and says so rather than handing you an empty file.
+          </p>
+          <CsvExports />
         </div>
       </Card>
 

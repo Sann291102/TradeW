@@ -45,6 +45,8 @@ const GUIDE: GuideEntry[] = [
     what: 'Your paper account in full: summary, holdings, positions, orders, trade history and performance.',
     does: [
       'Every figure computed server-side by the order and settlement engine',
+      'Your order book — pending, filled, cancelled and rejected, each with its reason',
+      'Open positions with average price, mark, and realised and unrealised P&L',
       'Holdings with cost, value and overall P&L',
       'Performance from stored portfolio snapshots',
     ],
@@ -59,18 +61,6 @@ const GUIDE: GuideEntry[] = [
       'Discipline limits that can stop an order and ask for a typed reason',
     ],
     doesNot: 'Orders are never routed to a broker or an exchange. Nothing you do here moves real money.',
-  },
-  {
-    href: '/orders',
-    title: 'Orders',
-    what: 'Your order book: pending, filled, cancelled and rejected orders with their reasons.',
-    does: ['The same data as Portfolio → Orders, opened directly'],
-  },
-  {
-    href: '/positions',
-    title: 'Positions',
-    what: 'Open positions with average price, mark, and realised and unrealised P&L.',
-    does: ['The same data as Portfolio → Positions, opened directly'],
   },
   {
     href: '/sentinel',
@@ -108,14 +98,6 @@ const GUIDE: GuideEntry[] = [
     title: 'News Feed',
     what: 'Market news from real newswires, associated with symbols.',
     does: ['Filtering by symbol and source', 'Article detail with timestamps'],
-  },
-  {
-    href: '/reports',
-    title: 'Reports',
-    what: 'Exporting your account records.',
-    does: ['CSV exports of your orders, fills, positions and holdings, built from your real account'],
-    doesNot: 'There is no reporting service: no generated statements, no scheduling, no stored documents.',
-    state: 'partial',
   },
   {
     href: '/notifications',

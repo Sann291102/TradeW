@@ -73,9 +73,10 @@ export default defineConfig({
       'src/lib/assistant/voice-output.test.ts',
       // Explain-questions must never resolve to navigation.
       'src/lib/assistant/concepts.test.ts',
-      // Which pages are tabs in the sidebar rail. A product decision, and the
-      // one place where deleting a row (rather than hiding it) silently takes
-      // a page away from the search palette and the assistant as well.
+      // Which pages the sidebar offers, and where the removed ones now send
+      // people. Same rule as the entries above: a page that drops out of
+      // nav-config with no alias behind it loses its name in the search
+      // palette and in the assistant at the same time, silently.
       'src/components/shell/nav-config.test.ts',
       // Institutional data. Two boundaries in one file: a judgement question
       // that names FIIs must not be answered with a flow number, and the

@@ -111,9 +111,9 @@ export function validateAction(raw: unknown): AssistantAction | null {
   switch (a.type) {
     case 'navigate': {
       if (!str(a.href)) return null;
-      // Exact match on the path, query stripped. `startsWith` would admit
-      // "/settings/../admin" and anything else shaped like a path.
-      const path = a.href.split('?')[0]!.replace(/\/+$/, '') || '/';
+      // Exact match on the path, query and fragment stripped. `startsWith`
+      // would admit "/settings/../admin" and anything else shaped like a path.
+      const path = a.href.split(/[?#]/)[0]!.replace(/\/+$/, '') || '/';
       return KNOWN_ROUTES.has(path) ? { type: 'navigate', href: a.href } : null;
     }
     case 'selectSymbol':

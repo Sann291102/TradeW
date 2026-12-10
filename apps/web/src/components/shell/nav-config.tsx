@@ -10,10 +10,7 @@ import {
   ProfileIcon,
   ResearchIcon,
   NewsIcon,
-  OrdersIcon,
-  PositionsIcon,
   BacktestingIcon,
-  ReportsIcon,
   AlertsIcon,
   CalendarIcon,
   CommunityIcon,
@@ -31,24 +28,14 @@ export interface NavItem {
   comingSoon?: boolean;
   /** Grouping for the sidebar (primary rail vs. secondary/footer). */
   group: 'primary' | 'secondary';
-  /** Kept OUT of the sidebar rail while the route stays alive.
-   *
-   *  The page still renders, its URL still resolves, Settings still links to
-   *  it, and the assistant and command palette can still reach it by name —
-   *  only the rail entry is gone. This is a flag rather than a deletion
-   *  because `NAV_ITEMS` is the single source the search provider, the top
-   *  bar's page title and `lib/assistant/destinations.ts` all read: deleting
-   *  a row here is how Crypto silently lost its voice command once before
-   *  (see the long note at the top of destinations.ts). */
-  hidden?: boolean;
 }
 
 /**
  * Sidebar navigation is DRIVEN BY THIS CONFIG (Milestone 2, Step 2) — pages are
  * never hardcoded in the Sidebar component. Adding a workspace = adding a row
  * here. Order and grouping are the navigation contract; the icon rail renders
- * this list minus its `hidden` rows (see `RAIL_ITEMS` below), and the page
- * title, the search palette and the assistant's destinations read all of it.
+ * exactly this list, and so do the top bar's page title, the search palette
+ * and the assistant's destination registry.
  *
  * Items map to real routes: some already exist (trade, sentinel, profile),
  * some are new in M2 (dashboard, markets, portfolio, learning, settings).
@@ -71,22 +58,8 @@ export const NAV_ITEMS: NavItem[] = [
   // test that asserts the exact string; renaming the label broke nothing.
   { href: '/dashboard', label: 'Home', icon: HomeIcon, group: 'primary' },
   { href: '/markets', label: 'Markets', icon: MarketsIcon, group: 'primary' },
-  // HIDDEN from the rail (product decision, 2026-12-10) — the route lives on.
-  // The CATALOGUE, beside the live board. Markets answers "what is it worth
-  // right now" for a handful of instruments; Universe answers "what exists, on
-  // which venue, in which currency" for all ~10^5 of them. Reachable at
-  // /universe and by name from the palette and the assistant; just not a tab.
-  { href: '/universe', label: 'Universe', icon: MarketsIcon, group: 'primary', hidden: true },
   { href: '/portfolio', label: 'Portfolio', icon: PortfolioIcon, group: 'primary' },
   { href: '/trade', label: 'Trade', icon: TradeIcon, group: 'primary' },
-  // HIDDEN from the rail (product decision, 2026-12-10) — the routes live on.
-  // Orders and Positions are the Portfolio workspace's own sections, and that
-  // is where they are reached now: Portfolio's in-page rail. Both routes still
-  // render the SAME PortfolioClient with a different opening section, so the
-  // links in Settings -> Help / How to use and the "landing page" preference
-  // (lib/settings/preferences.ts) keep working untouched.
-  { href: '/orders', label: 'Orders', icon: OrdersIcon, group: 'primary', hidden: true },
-  { href: '/positions', label: 'Positions', icon: PositionsIcon, group: 'primary', hidden: true },
   // Named "AI Sentinel" here; the route, the service and every internal symbol
   // stay `sentinel`. Deliberately NOT a Watchlist: TradeW has no watchlist
   // feature, and inventing one to fill a slot would be a lie in the nav.
@@ -102,11 +75,6 @@ export const NAV_ITEMS: NavItem[] = [
   // them a user-facing surface, and both keep their names.
   { href: '/research', label: 'Research', icon: ResearchIcon, group: 'primary' },
   { href: '/news', label: 'News Feed', icon: NewsIcon, group: 'primary' },
-  // HIDDEN from the rail (product decision, 2026-12-10) — the route lives on,
-  // because Settings -> Privacy and the Settings nav both link straight to it.
-  // Reports has no backend. The page lists what CAN be exported today and
-  // links to it, rather than rendering a report catalogue that would 404.
-  { href: '/reports', label: 'Reports', icon: ReportsIcon, comingSoon: true, group: 'primary', hidden: true },
   // Alerts is the real notification feed (`GET /notifications`) under the name
   // traders use for it. `/alerts` redirects here so both names work.
   { href: '/notifications', label: 'Alerts', icon: AlertsIcon, group: 'primary' },
@@ -138,36 +106,42 @@ export const NAV_ITEMS: NavItem[] = [
 ];
 
 /**
- * What the sidebar rail actually renders: every nav item that is not `hidden`.
- *
- * Sidebar.tsx reads this rather than filtering `NAV_ITEMS` inline, so the
- * "which tabs are in the rail" contract is one exported value that
- * `nav-config.test.ts` can assert on — the rail is a product decision, and a
- * product decision deserves a test, not a filter buried in a component.
- */
-export const RAIL_ITEMS: NavItem[] = NAV_ITEMS.filter((i) => !i.hidden);
-
-/**
  * User-facing renames that must not break an existing URL.
  *
  * Each entry is served by a tiny route file that redirects — see
  * `app/(workspace)/home` and `app/(workspace)/alerts`. Listed here so the set
  * is visible in one place rather than discovered by grepping the route tree.
  *
- *   /home   -> /dashboard              "Dashboard" is now labelled "Home"
- *   /alerts -> /notifications          "Notifications" is now labelled "Alerts"
- *   /crypto -> /markets?cat=crypto     Crypto is a Markets venue, not a page
- *   /forex  -> /markets?cat=forex      Forex is a Markets venue, not a page
+ *   /home      -> /dashboard                       "Dashboard" is labelled "Home"
+ *   /alerts    -> /notifications                   "Notifications" is labelled "Alerts"
+ *   /crypto    -> /markets?cat=crypto              Crypto is a Markets venue, not a page
+ *   /forex     -> /markets?cat=forex               Forex is a Markets venue, not a page
+ *   /universe  -> /markets                         Catalogue removed, not replaced
+ *   /orders    -> /portfolio                       Always a Portfolio section
+ *   /positions -> /portfolio                       Always a Portfolio section
+ *   /reports   -> /settings/privacy#data-export    Its CSVs moved there
  *
- * The last two carry a query string, which is why they redirect rather than
- * simply being renamed: the destination is a tab within Markets, and `?cat=`
- * is what selects it (see CATEGORY_BY_PARAM in MarketsWorkspace).
+ * Several carry a query string or an anchor, which is why they redirect rather
+ * than simply being renamed: the destination is a tab within Markets (`?cat=`
+ * selects it — see CATEGORY_BY_PARAM in MarketsWorkspace) or a card within a
+ * settings page.
+ *
+ * The last four were added on 2026-12-10, when those four pages were removed
+ * at the owner's request. Listing them here is not bookkeeping: every key in
+ * this map is asserted addressable by `destinations.test.ts`, so "open orders"
+ * still takes you somewhere true (Portfolio) instead of falling through the
+ * assistant's command cascade to a sentence about a missing analysis engine —
+ * the failure the note at the top of destinations.ts records.
  */
 export const NAV_ALIASES: Record<string, string> = {
   '/home': '/dashboard',
   '/alerts': '/notifications',
   '/crypto': '/markets?cat=crypto',
   '/forex': '/markets?cat=forex',
+  '/universe': '/markets',
+  '/orders': '/portfolio',
+  '/positions': '/portfolio',
+  '/reports': '/settings/privacy#data-export',
 };
 
 /** Routes that must NOT get the workspace chrome (auth / marketing). */

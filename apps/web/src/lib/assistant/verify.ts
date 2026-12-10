@@ -51,9 +51,20 @@ export interface Verification {
   detail: string;
 }
 
-/** Strip the query and any trailing slash, the way both validators already do. */
+/**
+ * Strip the query, the fragment and any trailing slash, the way both
+ * validators already do.
+ *
+ * The fragment matters from 2026-12-10, when `/reports` was removed and its
+ * alias became `/settings/privacy#data-export` — the first destination with
+ * one. `window.location.pathname` never carries a fragment, so comparing it
+ * against an un-stripped href would report a navigation that worked perfectly
+ * as "Asked for /settings/privacy#data-export, still on /settings/privacy":
+ * precisely the laundered-false-claim failure this module exists to prevent,
+ * pointed the other way.
+ */
 function pathOf(href: string): string {
-  return href.split('?')[0]!.replace(/\/+$/, '') || '/';
+  return href.split(/[?#]/)[0]!.replace(/\/+$/, '') || '/';
 }
 
 /**
