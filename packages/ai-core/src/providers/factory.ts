@@ -116,6 +116,9 @@ export function createProviderManager(config: ProvidersConfig): ProviderManager 
           apiKey: config.nvidiaNim.apiKey,
           model: config.nvidiaNim.embeddingModel,
           dimensions: config.nvidiaNim.embeddingDim ?? 1024,
+          // Only an explicit NVIDIA_NIM_EMBEDDING_DIM is sent on the wire: the
+          // retired e5 model was fixed at 1024 and needed no field at all.
+          ...(config.nvidiaNim.embeddingDim ? { requestDimensions: config.nvidiaNim.embeddingDim } : {}),
         }),
       );
     }
@@ -221,6 +224,7 @@ export function loadProvidersConfigFromEnv(env: Record<string, string | undefine
             apiKey: env.NVIDIA_NIM_API_KEY,
             baseUrl: env.NVIDIA_NIM_BASE_URL,
             ...(env.NVIDIA_NIM_EMBEDDING_MODEL ? { embeddingModel: env.NVIDIA_NIM_EMBEDDING_MODEL } : {}),
+            ...(num(env.NVIDIA_NIM_EMBEDDING_DIM) !== undefined ? { embeddingDim: num(env.NVIDIA_NIM_EMBEDDING_DIM) } : {}),
             ...(nimModels ? { models: nimModels } : {}),
             // reasoning models (e.g. google/diffusiongemma-26b-a4b-it) gate their
             // chain-of-thought behind a chat-template flag rather than a param

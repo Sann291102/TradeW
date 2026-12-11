@@ -64,8 +64,9 @@ export class PrismaMemoryStore implements MemoryStore {
     }
     if (embedder) {
       try {
-        const { embeddings } = await embedder.embed({ texts: [`${record.summary}\n${record.content}`.slice(0, 8000)], inputType: 'document' });
-        await this.setEmbedding(row.id, embeddings[0], embedder.name, embeddings[0].length);
+        const res = await embedder.embed({ texts: [`${record.summary}\n${record.content}`.slice(0, 8000)], inputType: 'document' });
+        const vector = res.embeddings[0];
+        await this.setEmbedding(row.id, vector, embeddingTag(embedder, res.servedBy?.model), vector.length);
       } catch (err) {
         this.logger.warn(`embedding failed for memory ${row.id}, stored without a vector: ${err}`);
       }
@@ -101,22 +102,42 @@ export class PrismaMemoryStore implements MemoryStore {
     if (query.tags?.length) filters.push(Prisma.sql`"tags" && ${query.tags}::text[]`);
     const where = filters.length ? Prisma.sql`WHERE ${Prisma.join(filters, ' AND ')}` : Prisma.empty;
 
-    if (!embedder) {
-      // No embeddings configured — degrade to a plain text match, not a crash.
+    const lexical = async (): Promise<MemorySearchHit[]> => {
       const rows = await this.prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
         SELECT "id" FROM "MemoryRecord"
         ${where ? Prisma.sql`${where} AND ("summary" ILIKE ${'%' + query.text + '%'} OR "content" ILIKE ${'%' + query.text + '%'})` : Prisma.sql`WHERE "summary" ILIKE ${'%' + query.text + '%'} OR "content" ILIKE ${'%' + query.text + '%'}`}
         ORDER BY "createdAt" DESC LIMIT ${limit}
       `);
       return this.hydrate(rows.map((r) => ({ id: r.id, score: 0.5 })), query.entityIds);
+    };
+
+    // No embeddings configured — degrade to a plain text match, not a crash.
+    if (!embedder) return lexical();
+
+    // An embedder that FAILS (the retired e5 model answered 410 Gone on every
+    // call from 2026-08-25) used to throw straight out of search() and break
+    // every caller. It now degrades to the same text match as "no embedder".
+    let queryVector: number[];
+    let tag: string;
+    try {
+      const res = await embedder.embed({ texts: [query.text], inputType: 'query' });
+      queryVector = res.embeddings[0];
+      tag = embeddingTag(embedder, res.servedBy?.model);
+    } catch (err) {
+      this.logger.warn(`query embedding failed, falling back to text search: ${err instanceof Error ? err.message : String(err)}`);
+      return lexical();
     }
 
-    const { embeddings } = await embedder.embed({ texts: [query.text], inputType: 'query' });
-    const vectorLiteral = `[${embeddings[0].join(',')}]`;
+    // Only vectors from the SAME model and size. Vectors from two models live in
+    // different spaces — a cosine between them is a number with no meaning — and
+    // pgvector raises on mismatched sizes. Rows from earlier models are kept
+    // untouched; they rejoin vector search only if re-embedded.
+    const vectorLiteral = `[${queryVector.join(',')}]`;
+    const sameModel = Prisma.sql`"embedding" IS NOT NULL AND "embeddingModel" = ${tag} AND "embeddingDim" = ${queryVector.length}`;
     const rows = await this.prisma.$queryRaw<{ id: string; score: number }[]>(Prisma.sql`
       SELECT "id", 1 - ("embedding" <=> ${vectorLiteral}::vector) as score
       FROM "MemoryRecord"
-      ${where ? Prisma.sql`${where} AND "embedding" IS NOT NULL` : Prisma.sql`WHERE "embedding" IS NOT NULL`}
+      ${where ? Prisma.sql`${where} AND ${sameModel}` : Prisma.sql`WHERE ${sameModel}`}
       ORDER BY "embedding" <=> ${vectorLiteral}::vector
       LIMIT ${limit * 3}
     `);
@@ -204,4 +225,17 @@ export class PrismaMemoryStore implements MemoryStore {
       metadata: (row.metadata as Record<string, unknown> | null) ?? undefined,
     };
   }
+}
+
+/**
+ * The value stored in `embeddingModel`: provider AND model, e.g.
+ * `nvidia-nim:nvidia/nemotron-3.5-embed-1b`.
+ *
+ * Rows written before 2026-12-11 carry the provider name alone (`nvidia-nim`,
+ * all from the retired `nvidia/nv-embedqa-e5-v5`), so they can never be
+ * mistaken for vectors of the current model.
+ */
+export function embeddingTag(embedder: { name: string; model?: string }, servedModel?: string): string {
+  const model = embedder.model ?? servedModel;
+  return model ? `${embedder.name}:${model}` : embedder.name;
 }

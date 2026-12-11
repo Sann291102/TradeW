@@ -19,6 +19,9 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
+      // Memory store under an embedding-model change: model-tagged vectors,
+      // same-model search only, text fallback when the embedder fails.
+      'src/brain/prisma-memory-store.spec.ts',
       // The compliance enforcer: rewrite directives, leave analysis alone.
       'src/vocabulary/vocabulary.spec.ts',
       // The surfacing gate: what must be said, and what must stay silent.
