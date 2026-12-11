@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { admin, type AiCallRow, type AiModelRow } from '@/lib/api';
-import { SentinelOrbit } from '@/components/SentinelOrbit';
+import { OrchestratorNetwork } from '@/components/orchestrator/OrchestratorNetwork';
 import {
   ActivityFeed, BarChart, Donut, Empty, MetricCard, Panel, Pill, SectionTitle, Sparkline,
   StatusIndicator, SystemHealthList, Table, Td, Th, WindowPicker, fmtMs, fmtNum, fmtTime, fmtUsd, usePolling,
@@ -95,8 +95,13 @@ export default function AdminAiPage() {
         <MetricCard label="Tokens" accent="slate" value={o ? fmtNum(o.ai.promptTokens + o.ai.completionTokens) : '—'} />
       </div>
 
-      {/* The command-room centerpiece: the real live orbit (states, peer edges, SSE). */}
-      <SentinelOrbit system={system} />
+      {/*
+        The centrepiece: every registered agent, wired as the code wires them,
+        coloured only by what was measured (roster, runs, SSE). Replaces the
+        rotating orbit, which drew 15 "idle" Sentinel nodes that were in fact
+        unmeasured: services/sentinel installs no telemetry sink.
+      */}
+      <OrchestratorNetwork system={system} />
 
       {/* Agent performance + model usage + sentinel health. */}
       <div className="grid gap-3 xl:grid-cols-3">

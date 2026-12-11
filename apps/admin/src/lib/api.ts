@@ -104,6 +104,12 @@ export interface Overview { windowHours: number; api: { total: number; errors: n
 export interface ApiCallRow { id: string; requestId: string; method: string; path: string; statusCode: number; durationMs: number; userId: string | null; ip: string | null; error: string | null; createdAt: string; user: { email: string } | null; }
 export interface AiCallRow { id: string; requestId: string | null; system: string; agent: string; provider: string; model: string; tier: string | null; promptTokens: number; completionTokens: number; costUsd: number; latencyMs: number; status: string; error: string | null; createdAt: string; }
 export interface AgentSummaryRow { system: string; agent: string; calls: number; costUsd: number; promptTokens: number; completionTokens: number; avgLatencyMs: number; maxLatencyMs: number; failures: number; }
+/** One AgentActivity row, as `GET /admin/agents/runs/:runId` returns it. */
+export interface AgentActivityRow { id: string; runId: string; system: string; agent: string; state: AgentState; peer: string | null; detail: string | null; durationMs: number | null; createdAt: string; }
+export interface RunActivity { run: RunRow | null; activity: AgentActivityRow[]; aiCalls: unknown[]; }
+/** One end-of-session review written by the daily learning cycle. */
+export interface LearningCycleRow { id: string; sessionDate: string; profileId: string; agent: string; tradesAnalysed: number; wins: number; losses: number; rejectedSetups: number; createdAt: string; }
+export interface LearningImprovementRow { id: string; status: string; profileId: string; createdAt: string; [key: string]: unknown; }
 export interface RunRow { runId: string; system: string; trigger: string; symbol: string | null; status: string; surfaced: boolean; confidence: number | null; agentsRan: string[]; durationMs: number | null; startedAt: string; error: string | null; }
 // ---- Agent Trading Laboratory (Phase 0) ------------------------------------
 // Every shape here is a READ. There is no command type because Phase 0 has no
@@ -427,7 +433,7 @@ export const admin = {
   apiPulse: (minutes = 30) => adminApi<PulseRow[]>(`/api-calls/pulse?minutes=${minutes}`),
   agentStates: (system = 'sentinel') => adminApi<AgentNode[]>(`/agents/states?system=${system}`),
   runs: (q: Record<string, string | number | undefined> = {}) => adminApi<RunRow[]>(`/agents/runs?${qs(q)}`),
-  run: (runId: string) => adminApi(`/agents/runs/${encodeURIComponent(runId)}`),
+  run: (runId: string) => adminApi<RunActivity>(`/agents/runs/${encodeURIComponent(runId)}`),
   orders: (q: Record<string, string | number | undefined> = {}) => adminApi<OrderRow[]>(`/orders?${qs(q)}`),
   orderStats: (hours = 24) => adminApi<{ byStatus: Array<{ status: string; count: number }>; bySide: Array<{ side: string; count: number }>; trades: number }>(`/orders/stats?hours=${hours}`),
   trades: (limit = 100, hours = 24) => adminApi(`/trades?limit=${limit}&hours=${hours}`),
@@ -468,6 +474,10 @@ export const admin = {
     agents: () => adminApi<AgentRow[]>('/execution/agents'),
     journal: (q: Record<string, string | number | undefined> = {}) => adminApi<JournalRow[]>(`/execution/journal?${qs(q)}`),
     calibration: () => adminApi<CalibrationRow[]>('/execution/calibration'),
+    // The end-of-session learning pipeline, read-only. Promotion stays on the
+    // Execution page as the operator act it is; nothing here can change it.
+    learningCycles: (limit = 30) => adminApi<LearningCycleRow[]>(`/execution/learning/cycles?limit=${limit}`),
+    learningImprovements: (limit = 50) => adminApi<LearningImprovementRow[]>(`/execution/learning/improvements?limit=${limit}`),
   },
   cognition: {
     overview: () => adminApi<CognitionOverview>('/cognition/overview'),
