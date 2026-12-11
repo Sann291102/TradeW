@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { decideSweep, intrinsicValue, type SweepClock, type SweepPosition } from './square-off-policy';
+import {
+  decideSettlementRetry,
+  decideSweep,
+  intrinsicValue,
+  SETTLEMENT_RETRY_BACKOFF_MS,
+  type SweepClock,
+  type SweepPosition,
+} from './square-off-policy';
 
 const at = (hhmm: string, dayKey = '2026-11-10', tradingDay = true): SweepClock => {
   const [h, m] = hhmm.split(':').map(Number);
@@ -104,5 +111,48 @@ describe('intrinsicValue', () => {
     expect(intrinsicValue('CE', 24000, 0)).toBeNull();
     expect(intrinsicValue('CE', null, 24000)).toBeNull();
     expect(intrinsicValue(null, 24000, 24000)).toBeNull();
+  });
+});
+
+describe('decideSettlementRetry', () => {
+  const clock = { dayKey: '2026-12-10', nowMs: Date.parse('2026-12-10T04:00:00Z') };
+  const hourAgo = clock.nowMs - 60 * 60_000;
+
+  it('attempts a settlement that has never been tried', () => {
+    expect(decideSettlementRetry({ expiryDayKey: '2026-08-04', lastFailureAt: null }, clock)).toEqual({
+      kind: 'due',
+    });
+  });
+
+  it('backs off a long-expired contract that just failed', () => {
+    const lastFailureAt = clock.nowMs - 30_000;
+    expect(decideSettlementRetry({ expiryDayKey: '2026-08-04', lastFailureAt }, clock)).toEqual({
+      kind: 'backing-off',
+      nextAttemptAt: lastFailureAt + SETTLEMENT_RETRY_BACKOFF_MS,
+    });
+  });
+
+  it('attempts again once the backoff has elapsed', () => {
+    expect(decideSettlementRetry({ expiryDayKey: '2026-08-04', lastFailureAt: hourAgo }, clock)).toEqual({
+      kind: 'due',
+    });
+  });
+
+  it('never backs off on the contract its own expiry day — the final tick is still coming', () => {
+    expect(
+      decideSettlementRetry({ expiryDayKey: '2026-12-10', lastFailureAt: clock.nowMs - 1_000 }, clock),
+    ).toEqual({ kind: 'due' });
+  });
+
+  it('never backs off before expiry', () => {
+    expect(
+      decideSettlementRetry({ expiryDayKey: '2026-12-15', lastFailureAt: clock.nowMs - 1_000 }, clock),
+    ).toEqual({ kind: 'due' });
+  });
+
+  it('never backs off when the expiry is unknown', () => {
+    expect(decideSettlementRetry({ expiryDayKey: null, lastFailureAt: clock.nowMs - 1_000 }, clock)).toEqual({
+      kind: 'due',
+    });
   });
 });

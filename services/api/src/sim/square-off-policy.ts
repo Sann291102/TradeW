@@ -18,6 +18,12 @@
  *    throws), and the position and its margin would be stranded forever
  *    (defect D-22). It is cash-settled at intrinsic value instead.
  *
+ *    Settlement needs the underlying's real price on the expiry day, and for a
+ *    contract that expired long ago that bar may simply not be stored. The
+ *    position then cannot be settled honestly at all, and `decideSettlementRetry`
+ *    decides how often it is worth asking again — see its note, and the stuck
+ *    `NIFTY:20260804:24250:CE` that made this necessary.
+ *
  * Square-off uses a MARKET exit through the ordinary order path. Settlement is
  * not an order against a market; it is the exchange's own cash settlement, and
  * takes a price supplied from real data (see `intrinsicValue`).
@@ -39,6 +45,24 @@ export const AGENT_GRACE_MINUTE = 15 * 60 + 25;
 /** A position carried over from a previous session is exited this soon after
  *  the open, once there is a live price to exit against. */
 export const OPEN_CATCH_UP_MINUTE = 9 * 60 + 20;
+/**
+ * How long to wait before retrying the settlement of an option whose expiry is
+ * already past and for which no real underlying price could be found.
+ *
+ * One hour, because of what the retry is actually waiting for. On a contract's
+ * own expiry day the missing input arrives on its own — the session's last bar
+ * is written, or the final tick lands — so retrying every tick is right. Once
+ * that day is behind us nothing in the normal course of events will ever supply
+ * it: the only thing that can change the answer is a human backfilling the
+ * expiry session's bars. Asking every 30 seconds does not make that happen
+ * sooner, and it cost a real session dearly — see `SETTLEMENT_BACKFILL_HINT`.
+ */
+export const SETTLEMENT_RETRY_BACKOFF_MS = 60 * 60_000;
+
+/** What an operator has to do to unblock a settlement, named in the log so the
+ *  person reading it does not have to find this file. */
+export const SETTLEMENT_BACKFILL_HINT =
+  'npm run backfill:candles -w @tradew/market-data-service -- --symbols <UNDERLYING> --timeframes 1d --days <enough to reach the expiry>';
 
 export interface SweepClock {
   /** IST calendar day, `YYYY-MM-DD`. */
@@ -108,6 +132,43 @@ function defer(action: Extract<SweepAction, { kind: 'square-off' }>, p: SweepPos
     return { kind: 'none', reason: 'managed by an agent; platform backstop starts at 15:25 IST' };
   }
   return action;
+}
+
+export interface SettlementAttempt {
+  /** Contract expiry as an IST calendar day `YYYY-MM-DD`. */
+  expiryDayKey: string | null;
+  /** When settling this position last failed for want of a real underlying
+   *  price, as ms since the epoch; null when it has not been tried yet. */
+  lastFailureAt: number | null;
+}
+
+export type SettlementRetry =
+  | { kind: 'due' }
+  | { kind: 'backing-off'; nextAttemptAt: number };
+
+/**
+ * Whether a settlement that has already failed is worth attempting again now.
+ *
+ * Pure, so the backoff is asserted without a clock or a database. The sweep
+ * consults this BEFORE it claims an agent's position (`OPEN` -> `EXITING`):
+ * a decision not to attempt must not flip the position's state, or the agent's
+ * own manager sees it leave and re-enter `OPEN` twice a minute forever.
+ *
+ * Every call returns `due` while the contract still expires today or later —
+ * the input it needs can arrive at any tick. The backoff applies only once the
+ * expiry is behind us, where the answer cannot change without a backfill.
+ */
+export function decideSettlementRetry(
+  attempt: SettlementAttempt,
+  clock: { dayKey: string; nowMs: number },
+): SettlementRetry {
+  if (attempt.lastFailureAt == null) return { kind: 'due' };
+  // Unknown or not-yet-past expiry: today's bar or final tick is still coming.
+  if (attempt.expiryDayKey == null || attempt.expiryDayKey >= clock.dayKey) return { kind: 'due' };
+
+  const nextAttemptAt = attempt.lastFailureAt + SETTLEMENT_RETRY_BACKOFF_MS;
+  if (clock.nowMs >= nextAttemptAt) return { kind: 'due' };
+  return { kind: 'backing-off', nextAttemptAt };
 }
 
 /**
