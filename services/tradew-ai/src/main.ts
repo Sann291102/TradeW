@@ -8,7 +8,28 @@ import { resolve } from 'node:path';
 loadEnv({ path: resolve(__dirname, '../../../.env'), override: true });
 
 import { NestFactory } from '@nestjs/core';
+import { forwardingSinkFromEnv, setTelemetrySink } from '@tradew/ai-core';
 import { AppModule } from './app.module';
+
+/** Same as services/sentinel: forward agent telemetry to the API, or say plainly that it is not. */
+function installTelemetryForwarding() {
+  let lastWarnAt = 0;
+  const sink = forwardingSinkFromEnv('tradew-ai', 'SERVICE_TOKEN', process.env, {
+    onError: (message) => {
+      if (Date.now() - lastWarnAt < 60_000) return;
+      lastWarnAt = Date.now();
+      console.warn(`[telemetry] ${message}`);
+    },
+  });
+  if (!sink) {
+    console.log('[telemetry] TELEMETRY_INGEST_URL not set — assistant telemetry is not forwarded.');
+    return null;
+  }
+  setTelemetrySink(sink);
+  sink.start();
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => void sink.stop());
+  return sink;
+}
 
 /**
  * TradeW AI (Research) runtime — AI-OPERATING-SYSTEM.md §3, layer 1.
@@ -21,6 +42,7 @@ import { AppModule } from './app.module';
  * one.
  */
 async function bootstrap() {
+  installTelemetryForwarding();
   const app = await NestFactory.create(AppModule);
   app.enableShutdownHooks();
 

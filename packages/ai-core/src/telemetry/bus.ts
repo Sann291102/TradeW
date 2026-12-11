@@ -6,6 +6,7 @@ import type {
   AgentRunStartEvent,
   AgentState,
   AiCallEvent,
+  ComponentHeartbeatEvent,
   TelemetrySink,
 } from './interfaces';
 
@@ -211,4 +212,28 @@ export async function trackAgent<T>(
     });
     throw err;
   }
+}
+
+/**
+ * Report that a registered component completed (or failed) one unit of work.
+ *
+ * Call it where the work ends — after the sweep, after the pass — so the beat
+ * means the work happened. Never call it from a free-running timer.
+ */
+export function emitHeartbeat(
+  componentId: string,
+  status: ComponentHeartbeatEvent['status'],
+  extra: { detail?: string; error?: string; kind?: ComponentHeartbeatEvent['kind']; meta?: Record<string, unknown> } = {},
+): void {
+  safely(() =>
+    sink?.heartbeat?.({
+      componentId,
+      status,
+      kind: extra.kind ?? 'cycle',
+      detail: extra.detail?.slice(0, 300),
+      error: extra.error?.slice(0, 500),
+      meta: extra.meta,
+      at: Date.now(),
+    }),
+  );
 }

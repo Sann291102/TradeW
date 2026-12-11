@@ -9,6 +9,9 @@ import {
   SimpleContextManager,
   createProviderManager,
   loadProvidersConfigFromEnv,
+  emitHeartbeat,
+  runAgentRun,
+  trackAgent,
 } from '@tradew/ai-core';
 import { parsePlan, type PlanDto } from './plan-schema';
 
@@ -82,14 +85,33 @@ export class AssistantService {
       throw new ServiceUnavailableException('conversation brain not configured');
     }
 
-    const result = await this.runtime.invoke({
-      agentName: 'assistant-planner',
-      userId: input.userId ?? null,
-      input: input.utterance,
-      data: input.context,
+    // One AgentRun per request with the planner's turn inside it, so the LLM
+    // call (instrumented by the provider manager) correlates to the run and the
+    // console can show this agent's real runs instead of a permanently grey node.
+    const runtime = this.runtime;
+    let result!: Awaited<ReturnType<typeof runtime.invoke>>;
+    await runAgentRun({ system: 'tradew-ai', trigger: 'interpret', userId: input.userId ?? undefined }, async () => {
+      result = await trackAgent(
+        'assistant-planner',
+        () =>
+          runtime.invoke({
+            agentName: 'assistant-planner',
+            userId: input.userId ?? null,
+            input: input.utterance,
+            data: input.context,
+          }),
+        { peer: 'api', detail: 'planning' },
+      );
+      return { surfaced: true };
+    }).catch((err: unknown) => {
+      emitHeartbeat('tradew-ai.assistant-planner', 'error', { error: err instanceof Error ? err.message : String(err) });
+      throw err;
     });
 
     const plan = parsePlan(result.output);
+    emitHeartbeat('tradew-ai.assistant-planner', plan.dropped > 0 ? 'degraded' : 'ok', {
+      detail: plan.dropped > 0 ? `${plan.dropped} invalid action(s) dropped` : `${plan.steps.length} step(s) planned`,
+    });
 
     if (plan.dropped > 0) {
       // Never silent. A model emitting actions outside the vocabulary is the

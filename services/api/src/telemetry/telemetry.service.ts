@@ -6,8 +6,11 @@ import {
   type AgentRunEndEvent,
   type AgentRunStartEvent,
   type AiCallEvent,
+  type ComponentHeartbeatEvent,
+  type TelemetryBatch,
   type TelemetrySink,
 } from '@tradew/ai-core';
+import { randomUUID } from 'node:crypto';
 import { LeaderElectionService } from '../common/leader-election';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -90,7 +93,32 @@ export class TelemetryService implements TelemetrySink, OnModuleInit, OnModuleDe
   private aiCalls: AiCallEvent[] = [];
   private activity: AgentActivityEvent[] = [];
   private runStarts: AgentRunStartEvent[] = [];
-  private runEnds: AgentRunEndEvent[] = [];
+  /**
+   * `onlySystems` is set on ends forwarded by another process: such an end may
+   * only close a run of a system that sender may speak for, so a forwarded
+   * run id can never close (or overwrite) one of the API's own runs.
+   */
+  private runEnds: Array<AgentRunEndEvent & { onlySystems?: string[] }> = [];
+  /**
+   * Heartbeats coalesce per (component, instance) between flushes: a 2 s
+   * manager loop beating every tick would otherwise be one upsert per beat.
+   * What survives a flush window is the LATEST beat plus how many arrived and
+   * how many were errors — which is everything the registry reads.
+   */
+  private heartbeats = new Map<string, { event: ComponentHeartbeatEvent; count: number; errors: number; lastError?: { message: string; at: number } }>();
+
+  /** This API process's own instance id, stamped on the heartbeats it emits. */
+  readonly instanceId = `api-${process.pid}-${randomUUID().slice(0, 8)}`;
+
+  /**
+   * Per remote sender, what its forwarder last delivered. In memory only: it
+   * answers "is sentinel's telemetry arriving right now?", which is a property
+   * of this process's ingress, not history worth a table.
+   */
+  private readonly remoteSources = new Map<
+    string,
+    { instanceId: string; lastBatchAt: number; batches: number; events: number; droppedBySender: number }
+  >();
 
   private timer: NodeJS.Timeout | null = null;
   private flushing = false;
@@ -218,6 +246,67 @@ export class TelemetryService implements TelemetrySink, OnModuleInit, OnModuleDe
     this.bus.emit('run', { phase: 'end', ...event });
   }
 
+  heartbeat(event: ComponentHeartbeatEvent): void {
+    const stamped: ComponentHeartbeatEvent = {
+      ...event,
+      instanceId: event.instanceId ?? this.instanceId,
+      process: event.process ?? 'api',
+    };
+    const key = `${stamped.componentId}|${stamped.instanceId}`;
+    const prev = this.heartbeats.get(key);
+    const isError = stamped.status === 'error';
+    const lastError = isError ? { message: stamped.error ?? stamped.detail ?? 'error', at: stamped.at } : prev?.lastError;
+    this.heartbeats.set(key, {
+      event: !prev || prev.event.at <= stamped.at ? stamped : prev.event,
+      count: (prev?.count ?? 0) + 1,
+      errors: (prev?.errors ?? 0) + (isError ? 1 : 0),
+      lastError,
+    });
+    // Bounded like every other buffer: a runaway emitter cannot grow this.
+    if (this.heartbeats.size > MAX_BUFFER) {
+      const oldest = this.heartbeats.keys().next().value;
+      if (oldest !== undefined) this.heartbeats.delete(oldest);
+    }
+    this.bus.emit('heartbeat', stamped);
+  }
+
+  /**
+   * Accept one batch forwarded by another process (`createForwardingSink`).
+   *
+   * `source` is the AUTHENTICATED sender, decided by the controller — never
+   * read from the body. Every event is re-stamped with it, so a sender can
+   * only ever write rows attributed to itself.
+   */
+  ingest(source: string, batch: TelemetryBatch, systems: readonly string[] = []): { accepted: number } {
+    const instanceId = String(batch.instanceId ?? 'unknown').slice(0, 80);
+    let accepted = 0;
+    for (const e of batch.runStarts ?? []) { this.runStart({ ...e, system: e.system }); accepted++; }
+    for (const e of batch.activity ?? []) { this.agentActivity(e); accepted++; }
+    for (const e of batch.aiCalls ?? []) { this.aiCall(e); accepted++; }
+    for (const e of batch.runEnds ?? []) {
+      push(this.runEnds, { ...e, onlySystems: [...systems] });
+      accepted++;
+    }
+    for (const e of batch.heartbeats ?? []) {
+      this.heartbeat({ ...e, instanceId, process: source });
+      accepted++;
+    }
+    const prev = this.remoteSources.get(source);
+    this.remoteSources.set(source, {
+      instanceId,
+      lastBatchAt: Date.now(),
+      batches: (prev?.batches ?? 0) + 1,
+      events: (prev?.events ?? 0) + accepted,
+      droppedBySender: (prev?.droppedBySender ?? 0) + Math.max(0, Number(batch.dropped) || 0),
+    });
+    return { accepted };
+  }
+
+  /** What each remote sender's forwarder last delivered (see `remoteSources`). */
+  remoteSenders() {
+    return [...this.remoteSources.entries()].map(([source, s]) => ({ source, ...s, lastBatchAt: new Date(s.lastBatchAt) }));
+  }
+
   // ----------------------------------------------------------------- flush
 
   /**
@@ -235,13 +324,15 @@ export class TelemetryService implements TelemetrySink, OnModuleInit, OnModuleDe
     const activity = this.activity;
     const runStarts = this.runStarts;
     const runEnds = this.runEnds;
-    if (!apiCalls.length && !aiCalls.length && !activity.length && !runStarts.length && !runEnds.length) return;
+    const heartbeats = this.heartbeats;
+    if (!apiCalls.length && !aiCalls.length && !activity.length && !runStarts.length && !runEnds.length && !heartbeats.size) return;
 
     this.apiCalls = [];
     this.aiCalls = [];
     this.activity = [];
     this.runStarts = [];
     this.runEnds = [];
+    this.heartbeats = new Map();
     this.flushing = true;
 
     try {
@@ -329,6 +420,21 @@ export class TelemetryService implements TelemetrySink, OnModuleInit, OnModuleDe
       // restart mid-run. `catch` and move on: losing the tail of one run is not
       // worth failing the batch that follows it.
       for (const end of runEnds) {
+        const data = {
+          status: end.status,
+          agentsRan: end.agentsRan,
+          surfaced: end.surfaced,
+          confidence: end.confidence ?? null,
+          error: end.error?.slice(0, 500) ?? null,
+          durationMs: end.durationMs,
+          finishedAt: new Date(end.at),
+        };
+        if (end.onlySystems) {
+          await this.prisma.agentRun
+            .updateMany({ where: { runId: end.runId, system: { in: end.onlySystems } }, data })
+            .catch(() => undefined);
+          continue;
+        }
         await this.prisma.agentRun
           .update({
             where: { runId: end.runId },
@@ -343,6 +449,28 @@ export class TelemetryService implements TelemetrySink, OnModuleInit, OnModuleDe
             },
           })
           .catch(() => undefined);
+      }
+
+      // One upsert per (component, instance) per window. Bounded by the number
+      // of registered components times instances — dozens, not traffic.
+      for (const { event, count, errors, lastError } of heartbeats.values()) {
+        const at = new Date(event.at);
+        const common = {
+          process: (event.process ?? 'api').slice(0, 40),
+          status: event.status,
+          kind: event.kind ?? 'cycle',
+          detail: event.detail?.slice(0, 300) ?? null,
+          meta: (event.meta ?? undefined) as never,
+          lastBeatAt: at,
+          ...(lastError ? { lastError: lastError.message.slice(0, 500), lastErrorAt: new Date(lastError.at) } : {}),
+        };
+        await this.prisma.componentHeartbeat
+          .upsert({
+            where: { componentId_instanceId: { componentId: event.componentId.slice(0, 120), instanceId: event.instanceId ?? this.instanceId } },
+            create: { componentId: event.componentId.slice(0, 120), instanceId: event.instanceId ?? this.instanceId, ...common, beatCount: count, errorCount: errors, firstBeatAt: at },
+            update: { ...common, beatCount: { increment: count }, errorCount: { increment: errors } },
+          })
+          .catch((err: unknown) => this.logger.warn(`heartbeat upsert failed for ${event.componentId}: ${err instanceof Error ? err.message : String(err)}`));
       }
     } catch (err) {
       // One line, not one per record — a database outage must not also produce

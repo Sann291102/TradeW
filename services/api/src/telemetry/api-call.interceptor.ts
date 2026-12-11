@@ -1,7 +1,7 @@
 import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Observable, tap } from 'rxjs';
-import { withTelemetryContext } from '@tradew/ai-core';
+import { TELEMETRY_INGEST_PATH, withTelemetryContext } from '@tradew/ai-core';
 import { TelemetryService } from './telemetry.service';
 
 /**
@@ -35,6 +35,10 @@ export class ApiCallInterceptor implements NestInterceptor {
 
     const http = context.switchToHttp();
     const req = http.getRequest<TelemetryRequest>();
+    // The telemetry ingress is not product traffic. Logging it would write a
+    // row every two seconds per forwarding process about the act of writing
+    // rows; its own health is measured by `TelemetryService.remoteSenders()`.
+    if ((req.url ?? '').split('?')[0] === TELEMETRY_INGEST_PATH) return next.handle();
     const res = http.getResponse<{ statusCode?: number }>();
     const startedAt = Date.now();
 

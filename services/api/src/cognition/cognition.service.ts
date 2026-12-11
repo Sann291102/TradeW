@@ -1,3 +1,4 @@
+import { emitHeartbeat } from '@tradew/ai-core';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import {
   CognitiveNetwork,
@@ -161,10 +162,12 @@ export class CognitionService implements OnModuleInit, OnModuleDestroy {
     }
     this.passing = true;
     try {
-      await this.runPass({ trigger: 'scheduled', windowMs: PASS_INTERVAL_MS });
+      const episode = await this.runPass({ trigger: 'scheduled', windowMs: PASS_INTERVAL_MS });
       await this.prune();
+      emitHeartbeat('api.cognition-network', 'ok', { detail: `pass complete: ${episode.percepts.length} percept(s)` });
     } catch (err) {
       this.logger.error(`cognition pass failed: ${String(err)}`);
+      emitHeartbeat('api.cognition-network', 'error', { error: String(err) });
     } finally {
       this.passing = false;
     }

@@ -12,6 +12,7 @@ import os
 from datetime import datetime, timezone
 
 from app.core.lease import JobLease
+from app.core import telemetry
 from app.market.clock import is_market_open, non_trading_reason, session_key
 from app.market.feed import MarketDataUnavailableError, fetch_index_candles, fetch_option_candles
 from app.intrade.monitor import Direction, evaluate_position
@@ -22,6 +23,10 @@ from app.watch.evaluator import evaluate, measure_flag, measure_zone, measure_li
 from app.watch.state_machine import Transition, WatchState, advance
 
 logger = logging.getLogger("sentinel.watch")
+
+# Registry id (packages/ai-core/src/registry/catalog.ts).
+COMPONENT_ID = "sentinel-py.watch-poller"
+
 
 SWEEP_JOB_NAME = "sentinel-py-watch-sweep"
 
@@ -437,7 +442,10 @@ async def _loop(lease: JobLease) -> None:
             if not await lease.acquire_or_renew():
                 logger.debug("not the sweep leader — standing by")
             elif is_market_open(now := datetime.now(timezone.utc)):
-                await sweep_once()
+                evaluated = await sweep_once()
+                await telemetry.heartbeat(
+                    COMPONENT_ID, "ok", detail=f"{evaluated} watch(es) evaluated", meta={"evaluated": evaluated}
+                )
             else:
                 # Naming the reason costs one call and answers the question an
                 # operator actually asks ("why is nothing being observed?").
@@ -445,10 +453,12 @@ async def _loop(lease: JobLease) -> None:
                 # branch is now also the weekend/holiday branch.
                 reason = non_trading_reason(now) or "outside session hours"
                 logger.debug("market closed (%s) — skipping sweep", reason)
+                await telemetry.heartbeat(COMPONENT_ID, "ok", detail=f"skipped: market closed ({reason})")
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception("sweep loop iteration failed")
+            await telemetry.heartbeat(COMPONENT_ID, "error", error=str(exc))
         await asyncio.sleep(interval)
 
 

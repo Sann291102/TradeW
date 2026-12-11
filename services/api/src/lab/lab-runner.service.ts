@@ -1,3 +1,4 @@
+import { emitHeartbeat } from '@tradew/ai-core';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { LeaderElectionService } from '../common/leader-election';
 import { PrismaService } from '../prisma/prisma.service';
@@ -95,9 +96,13 @@ export class LabRunnerService implements OnModuleInit, OnModuleDestroy {
     if (this.ticking) return;
     this.ticking = true;
     try {
-      await this.runOnce();
+      const health = await this.runOnce();
+      emitHeartbeat('api.agent-lab', health.canObserve ? 'ok' : 'degraded', {
+        detail: health.canObserve ? `observing (${health.state})` : `cannot observe: ${health.blockedBy.join('; ')}`.slice(0, 280),
+      });
     } catch (err) {
       this.logger.error(`lab tick failed: ${(err as Error).message}`);
+      emitHeartbeat('api.agent-lab', 'error', { error: (err as Error).message });
     } finally {
       this.ticking = false;
     }

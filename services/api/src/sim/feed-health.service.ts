@@ -1,3 +1,4 @@
+import { emitHeartbeat } from '@tradew/ai-core';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { LeaderElectionService } from '../common/leader-election';
 import { isTradingDay } from '../discipline/market-calendar';
@@ -148,11 +149,15 @@ export class FeedHealthService implements OnModuleInit, OnModuleDestroy {
     if (this.running) return;
     this.running = true;
     try {
-      await this.check(now);
+      const read = await this.check(now);
+      // `ok` means the CHECK ran; the feed's own state is in the detail, and the
+      // connection telemetry is where a dead feed turns red.
+      emitHeartbeat('api.feed-health', 'ok', { detail: `feed ${read.health}: ${read.detail}`.slice(0, 280) });
     } catch (err) {
       // A health check that can throw into a timer is a health check that stops
       // reporting at the first hiccup.
       this.logger.warn(`feed-health check failed: ${(err as Error).message}`);
+      emitHeartbeat('api.feed-health', 'error', { error: (err as Error).message });
     } finally {
       this.running = false;
     }

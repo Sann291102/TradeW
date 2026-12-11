@@ -1,3 +1,4 @@
+import { emitHeartbeat } from '@tradew/ai-core';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { LeaderElectionService } from '../common/leader-election';
 import { isTradingDay } from '../discipline/market-calendar';
@@ -239,6 +240,9 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
         inconclusive: validation.inconclusive,
         durationMs: Date.now() - startedAt,
       });
+      emitHeartbeat('api.execution-learning', 'ok', {
+        detail: `${dayKey}: ${cycle.cycles.length} profile(s) reviewed, ${validation.validated} supported / ${validation.rejected} refuted`,
+      });
       this.logger.log(
         `daily learning cycle ${dayKey}: ${cycle.cycles.length} profile(s) reviewed; ` +
           `validation ${validation.validated} supported / ${validation.rejected} refuted / ${validation.inconclusive} inconclusive. ` +
@@ -246,6 +250,7 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
       );
     } catch (err) {
       this.logger.error('daily learning cycle failed', err as Error);
+      emitHeartbeat('api.execution-learning', 'error', { error: err instanceof Error ? err.message : String(err) });
       // After the log, and it cannot change control flow: `lastLearnedDate` is
       // already left unstamped above, so the next tick retries the day either
       // way. The write itself can never throw — see `LearningEventService`.
@@ -276,8 +281,13 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
       if (acted.length) {
         for (const r of acted) this.logger.log(`${r.profileName}: ${r.outcome} — ${r.reason}`);
       }
+      emitHeartbeat('api.paper-execution', 'ok', {
+        detail: `${results.length} profile(s) evaluated, ${acted.length} acted`,
+        meta: { profiles: results.length, acted: acted.length },
+      });
     } catch (err) {
       this.logger.error('evaluate tick failed', err as Error);
+      emitHeartbeat('api.paper-execution', 'error', { error: err instanceof Error ? err.message : String(err) });
     } finally {
       this.evaluating = false;
     }
@@ -297,8 +307,10 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
       if (result.filled || result.failed || result.closed) {
         this.logger.log(`reconcile: ${result.filled} filled, ${result.closed} closed, ${result.failed} failed.`);
       }
+      emitHeartbeat('api.paper-reconciler', 'ok', { detail: `${result.filled} filled, ${result.closed} closed, ${result.failed} failed` });
     } catch (err) {
       this.logger.error('reconcile tick failed', err as Error);
+      emitHeartbeat('api.paper-reconciler', 'error', { error: err instanceof Error ? err.message : String(err) });
     } finally {
       this.reconciling = false;
     }
@@ -336,8 +348,12 @@ export class ExecutionSchedulerService implements OnModuleInit, OnModuleDestroy 
       for (const exit of summary.exits) {
         this.logger.log(`exit ${exit.reason} — ${exit.contract}: ${exit.detail}`);
       }
+      emitHeartbeat('api.paper-position-manager', summary.errors > 0 ? 'degraded' : 'ok', {
+        detail: `${summary.evaluated} open: ${summary.exited} exited, ${summary.held} held, ${summary.errors} errored`,
+      });
     } catch (err) {
       this.logger.error('manage tick failed', err as Error);
+      emitHeartbeat('api.paper-position-manager', 'error', { error: err instanceof Error ? err.message : String(err) });
     } finally {
       this.managing = false;
     }

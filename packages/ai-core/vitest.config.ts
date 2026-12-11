@@ -18,6 +18,9 @@ export default defineConfig({
       // The rule is the part worth pinning — a weight update that silently does
       // nothing produces a console that looks alive and never learns.
       'src/cognition/cognition.spec.ts',
+      // The cross-process telemetry forwarder: bounded, drop-oldest, never a
+      // default destination, never throws into the caller.
+      'src/telemetry/forwarder.spec.ts',
     ],
     environment: 'node',
     testTimeout: 5_000,

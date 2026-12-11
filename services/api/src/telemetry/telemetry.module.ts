@@ -1,6 +1,7 @@
 import { Global, Module } from '@nestjs/common';
 import { APP_INTERCEPTOR } from '@nestjs/core';
 import { ApiCallInterceptor } from './api-call.interceptor';
+import { TelemetryIngestController } from './telemetry-ingest.controller';
 import { TelemetryService } from './telemetry.service';
 
 /**
@@ -16,6 +17,7 @@ import { TelemetryService } from './telemetry.service';
  */
 @Global()
 @Module({
+  controllers: [TelemetryIngestController],
   providers: [TelemetryService, { provide: APP_INTERCEPTOR, useClass: ApiCallInterceptor }],
   exports: [TelemetryService],
 })

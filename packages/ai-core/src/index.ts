@@ -52,3 +52,5 @@ export * from './news/news-event-classifier';
 export * from './telemetry/interfaces';
 export * from './telemetry/bus';
 export * from './telemetry/instrument';
+export * from './telemetry/forwarder';
+export * from './registry/catalog';

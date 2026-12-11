@@ -59,7 +59,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { tradableSpec, TRADABLE_SPECS } from '@tradew/market-data';
 // The in-process telemetry bus, and nothing else from ai-core: no model, no
 // provider, no prompt. See `observeTick`.
-import { emitAgentActivity, runAgentRun } from '@tradew/ai-core';
+import { emitAgentActivity, emitHeartbeat, runAgentRun } from '@tradew/ai-core';
 import { LeaderElectionService } from '../common/leader-election';
 import { BrainJournalService } from './brain-journal.service';
 import { OutcomeResolverService } from './outcome-resolver.service';
@@ -406,6 +406,12 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
         if (accepted > 0) {
           this.logger.log(`brain accepted ${accepted} candidate(s) across ${scanned} scanned market(s) — journalled, not traded.`);
         }
+        emitHeartbeat('api.autonomous-observer', managed.errors > 0 || executionErrors > 0 || outcomeWriteFailures > 0 ? 'degraded' : 'ok', {
+          detail:
+            `${scanned}/${symbols.length} scanned, ${candidates} candidate(s), ${accepted} accepted, ${traded} traded; ` +
+            `${managed.evaluated} open managed`,
+          meta: { scanned, symbols: symbols.length, candidates, accepted, traded, managed: managed.evaluated, engineEnabled: autonomousExecutionEnabled() },
+        });
 
         // `surfaced` means "this run produced its output". For the chat
         // orchestrator that is user-facing copy; for the brain it is a TRADE.
@@ -420,6 +426,7 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
       });
     } catch (err) {
       this.logger.error(`observe tick failed: ${err instanceof Error ? err.message : String(err)}`);
+      emitHeartbeat('api.autonomous-observer', 'error', { error: err instanceof Error ? err.message : String(err) });
     } finally {
       this.observing = false;
     }
@@ -442,7 +449,11 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
       if (summary.resolved > 0) {
         this.logger.log(`resolved ${summary.resolved} shadow outcome(s), ${summary.stillOpen} still open.`);
       }
+      emitHeartbeat('api.autonomous-outcome-resolver', 'ok', {
+        detail: `${summary.examined} examined, ${summary.resolved} resolved, ${summary.stillOpen} still open`,
+      });
     } catch (err) {
+      emitHeartbeat('api.autonomous-outcome-resolver', 'error', { error: err instanceof Error ? err.message : String(err) });
       this.logger.error(`resolve tick failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.resolving = false;

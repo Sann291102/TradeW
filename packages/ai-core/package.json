@@ -8,7 +8,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "//build:if-stale": "Same outcome as build, but a no-op when src/ has not changed. Services resolve this package through dist/, so without it a service boots against the previous telemetry sink and registry. See scripts/build-if-stale.mjs.",
+    "build:if-stale": "node scripts/build-if-stale.mjs"
   },
   "devDependencies": {
     "typescript": "^5.7.2",

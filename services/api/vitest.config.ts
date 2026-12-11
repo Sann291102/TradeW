@@ -429,6 +429,19 @@ export default defineConfig({
       //    confound — spot crypto cannot short — left to be inferred from the
       //    numbers rather than stated beside them.
       'src/paper-execution/cross-market-performance.spec.ts',
+      // ---- AI organization, Phase 2: registry and runtime telemetry -------
+      //  · status is derived from measurements only, and "no measurement" is
+      //    never drawn as idle or healthy
+      'src/registry/component-status.spec.ts',
+      //  · the registry is pinned to the code: an unregistered lease job,
+      //    agent name, perceptor or heartbeat id fails here
+      'src/registry/registry-catalog.spec.ts',
+      //  · the ingress only accepts what a token may speak for
+      'src/telemetry/telemetry-ingest.spec.ts',
+      //  · the probe never guesses loopback inside a container
+      'src/registry/service-probe.spec.ts',
+      //  · the same against real Postgres (skips without TEST_DATABASE_URL)
+      'src/registry/registry.db.spec.ts',
     ],
     environment: 'node',
     // The suite is deterministic and clock-injected; a slow test means a real

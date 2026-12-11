@@ -9,10 +9,41 @@ import { resolve } from 'node:path';
 loadEnv({ path: resolve(__dirname, '../../../.env'), override: true });
 
 import { NestFactory } from '@nestjs/core';
+import { forwardingSinkFromEnv, setTelemetrySink } from '@tradew/ai-core';
 import { AppModule } from './app.module';
 
+/**
+ * Forward this process's agent telemetry to the API, which persists it.
+ *
+ * Until this existed Sentinel installed no sink, so every run, transition and
+ * LLM call its agents emitted was dropped and the console drew them as idle.
+ * Needs TELEMETRY_INGEST_URL (no default — see `forwardingSinkFromEnv`) and
+ * the SERVICE_TOKEN this process already validates inbound calls with.
+ */
+function installTelemetryForwarding() {
+  let lastWarnAt = 0;
+  const sink = forwardingSinkFromEnv('sentinel', 'SERVICE_TOKEN', process.env, {
+    onError: (message) => {
+      // One line a minute at most: an API restart must not flood this log.
+      if (Date.now() - lastWarnAt < 60_000) return;
+      lastWarnAt = Date.now();
+      console.warn(`[telemetry] ${message}`);
+    },
+  });
+  if (!sink) {
+    console.log('[telemetry] TELEMETRY_INGEST_URL not set — Sentinel agent telemetry is not forwarded.');
+    return null;
+  }
+  setTelemetrySink(sink);
+  sink.start();
+  return sink;
+}
+
 async function bootstrap() {
+  const telemetry = installTelemetryForwarding();
   const app = await NestFactory.create(AppModule);
+  // Best-effort flush of whatever is buffered when the process is asked to stop.
+  if (telemetry) for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => void telemetry.stop());
   // SIGTERM must run the module destructors, not skip them: the market watch,
   // adaptive calibration and the ingestion queue all hold interval timers and
   // in-flight work that should stop cleanly on a deploy rather than being cut

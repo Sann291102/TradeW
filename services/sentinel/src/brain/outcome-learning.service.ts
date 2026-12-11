@@ -1,3 +1,4 @@
+import { emitHeartbeat } from '@tradew/ai-core';
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { MemoryStore } from '@tradew/ai-core';
 import { MarketDataProvider } from '@tradew/types';
@@ -104,7 +105,10 @@ export class OutcomeLearningService implements OnModuleInit, OnModuleDestroy {
    */
   async tick(at: Date = new Date()): Promise<{ evaluated: number; skipped: 'in-progress' | 'market-closed' | null }> {
     if (this.ticking) return { evaluated: 0, skipped: 'in-progress' };
-    if (!isMarketOpen(at)) return { evaluated: 0, skipped: 'market-closed' };
+    if (!isMarketOpen(at)) {
+      emitHeartbeat('sentinel.outcome-learning', 'ok', { detail: 'skipped: market closed' });
+      return { evaluated: 0, skipped: 'market-closed' };
+    }
 
     this.ticking = true;
     try {
@@ -114,6 +118,7 @@ export class OutcomeLearningService implements OnModuleInit, OnModuleDestroy {
       if (evaluated > 0) {
         this.logger.log(`tagged ${evaluated} pattern occurrence(s) with an outcome`);
       }
+      emitHeartbeat('sentinel.outcome-learning', 'ok', { detail: `${evaluated} occurrence(s) tagged` });
       return { evaluated, skipped: null };
     } finally {
       this.ticking = false;

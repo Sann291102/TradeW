@@ -1,3 +1,4 @@
+import { emitHeartbeat } from '@tradew/ai-core';
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import type { Signal } from '../../domain';
 import { MarketIntelligenceService, type MarketSnapshot } from '../../intelligence/market-intelligence.service';
@@ -274,12 +275,19 @@ export class MarketWatchService implements OnModuleInit, OnModuleDestroy {
         `sweep recorded ${recorded} occurrence(s) across ${symbols.length} symbol(s), reasoned about ${reasoned}`,
       );
     }
+    emitHeartbeat('sentinel.market-watch', 'ok', {
+      detail: `${symbols.length} symbol(s) swept, ${detections} detection(s), ${recorded} recorded, ${reasoned} reasoned`,
+      meta: { symbols: symbols.length, detections, recorded, reasoned },
+    });
     return { skipped: null, symbols: symbols.length, detections, recorded, reasoned };
   }
 
   /** A tick that legitimately did no work, remembered so `status()` can say why. */
   private declined(reason: Exclude<WatchSweepResult['skipped'], null>): WatchSweepResult {
     this.lastSkip = reason;
+    // A legitimate decline is still the loop doing its job (it checked and had
+    // nothing to do). An overlapping tick is not a unit of work, so no beat.
+    if (reason !== 'in-progress') emitHeartbeat('sentinel.market-watch', 'ok', { detail: `sweep declined: ${reason}` });
     return { skipped: reason, symbols: 0, detections: 0, recorded: 0, reasoned: 0 };
   }
 

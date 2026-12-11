@@ -1,3 +1,4 @@
+import { emitHeartbeat } from '@tradew/ai-core';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
 import { isMarketOpen, isTradingDay } from '../market-clock';
@@ -152,9 +153,11 @@ export class AdaptiveCalibrationService implements OnModuleInit, OnModuleDestroy
 
     this.lastRunDate = decision.istDate;
     try {
-      await this.runDailyPass();
+      const { calibrations } = await this.runDailyPass();
+      emitHeartbeat('sentinel.adaptive-calibration', 'ok', { detail: `${calibrations.length} (regime, strategy) pair(s) calibrated` });
     } catch (err) {
       this.logger.error(`daily calibration pass failed: ${err}`);
+      emitHeartbeat('sentinel.adaptive-calibration', 'error', { error: String(err) });
       // Allow a retry later today rather than losing the day entirely.
       this.lastRunDate = null;
     }

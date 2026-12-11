@@ -1510,6 +1510,38 @@ model ApiCallLog {
 // `@tradew/ai-core`, so it captures calls from every system — Sentinel's
 // agents, the TradeW AI assistant, research, and the learning pipeline —
 // rather than only the ones someone remembered to instrument.
+/// The latest unit of work each registered component reported, per process
+/// instance. One row per (componentId, instanceId), upserted on every beat.
+///
+/// A row exists only because the component's own code said "I did my work" (or
+/// "I failed", or "I am switched off") — or, for `kind = probe`, because the
+/// API asked the process and got an answer. Nothing here is inferred. The ids
+/// are registry ids from `packages/ai-core/src/registry/catalog.ts`.
+model ComponentHeartbeat {
+  id           String    @id @default(uuid())
+  componentId  String
+  // Random per process boot, so two replicas (or a restart) are two rows.
+  instanceId   String
+  // `api` | `sentinel` | `sentinel-py` | `tradew-ai` | `live-feed` | ...
+  process      String
+  // `ok` | `degraded` | `error` | `disabled`
+  status       String
+  // `cycle` | `boot` | `probe`
+  kind         String    @default("cycle")
+  detail       String?
+  meta         Json?
+  beatCount    Int       @default(1)
+  errorCount   Int       @default(0)
+  lastError    String?
+  lastErrorAt  DateTime?
+  firstBeatAt  DateTime  @default(now())
+  lastBeatAt   DateTime  @default(now())
+
+  @@unique([componentId, instanceId])
+  @@index([componentId, lastBeatAt])
+  @@index([process, lastBeatAt])
+}
+
 model AiCallLog {
   id               String   @id @default(uuid())
   // Correlates back to the ApiCallLog that triggered it, when there was one.

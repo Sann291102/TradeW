@@ -1,3 +1,4 @@
+import { emitHeartbeat } from '@tradew/ai-core';
 import { Injectable, Logger } from '@nestjs/common';
 import {
   CORE_GUARDRAILS,
@@ -107,6 +108,19 @@ export class OrchestratorService {
   }
 
   async ask(input: AskInput, now: Date = new Date()): Promise<AskResult> {
+    // One heartbeat per answered (or failed) question, emitted where the work
+    // ends — so "active" in the registry means someone was actually answered.
+    try {
+      const result = await this.answer(input, now);
+      emitHeartbeat('api.tara-orchestrator', 'ok', { detail: 'question answered' });
+      return result;
+    } catch (err) {
+      emitHeartbeat('api.tara-orchestrator', 'error', { error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
+  }
+
+  private async answer(input: AskInput, now: Date): Promise<AskResult> {
     const personaName = (await this.persona.nameFor(input.userId)) ?? 'TradeW AI';
 
     // Persist the user's turn first, so a crash mid-answer still leaves the

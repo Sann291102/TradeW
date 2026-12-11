@@ -1,3 +1,4 @@
+import { COMPONENTS } from '@tradew/ai-core';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -811,61 +812,24 @@ export class AdminService {
  * either means adding it here, or it will run unseen.
  * See `docs/product-architecture/AGENT-LAYERS.md`.
  */
-const KNOWN_AGENTS: Record<string, Array<{ name: string; label: string; role: string }>> = {
-  sentinel: [
-    // ---- the /observe engines (layer B) --------------------------------
-    { name: 'orchestrator', label: 'Orchestrator', role: 'The only user-facing voice on /observe. Synthesises corroborating signals into one message.' },
-    { name: 'market-technical', label: 'Market Technical', role: 'Observes structure — EMA, RSI, VWAP, CPR, volume, OI, IV, breadth.' },
-    { name: 'emotion', label: 'Emotion', role: "Observes the trader's own pacing, sizing drift and loss streaks." },
-    { name: 'trap-safety', label: 'Trap Safety', role: 'Composite trap detection — sweeps, false breakouts, expiry traps.' },
-    { name: 'news', label: 'News', role: 'Newswire scan — classifies events into the standard categories.' },
-    { name: 'compliance-audit', label: 'Compliance Audit', role: 'Labels each observation with a SEBI category and its evidence.' },
+const KNOWN_AGENTS: Record<string, Array<{ name: string; label: string; role: string }>> = rosterFromRegistry();
 
-    // ---- the SentinelIntelligence agents (layer A) ----------------------
-    // These run on every /intelligence/reason AND autonomously on every watch
-    // sweep. Their ids are the `AgentId` union verbatim, so an activity row
-    // written by `AgentRegistryService.run` lands on the node it belongs to.
-    { name: 'market-intelligence', label: 'Market Intelligence', role: 'Reads the shared snapshot and reports a stance on current structure.' },
-    { name: 'strategy-intelligence', label: 'Strategy Intelligence', role: 'Whether a named, book-derived setup is confirming on this chart right now.' },
-    { name: 'news-intelligence', label: 'News Intelligence', role: 'Whether an event changes how the structure reads — volatility, never direction.' },
-    { name: 'options-chain-intelligence', label: 'Options Chain Intelligence', role: 'Positioning in the chain — OI, IV, and what the strikes imply.' },
-    { name: 'risk-intelligence', label: 'Risk Intelligence', role: 'Exposure and hazard from the computed risk assessment.' },
-    { name: 'emotion-intelligence', label: 'Emotion Intelligence', role: "The trader's own behavioural state, from their recent trades." },
-    { name: 'trap-intelligence', label: 'Trap Intelligence', role: 'Trap structure in the current tape — sweeps, false breaks, expiry effects.' },
-    { name: 'historical-pattern-intelligence', label: 'Historical Pattern', role: 'What happened last time this shape appeared, by self-similarity and live base rate.' },
-    { name: 'compliance-intelligence', label: 'Compliance Intelligence', role: 'Audits every agent’s output for directive language. Can veto a run outright.' },
-    { name: 'learning-intelligence', label: 'Learning Intelligence', role: 'The concepts and corpus passages that explain what is happening.' },
-  ],
-  // One agent, because one agent exists. `research` and `orchestrator` were
-  // listed here for a roster that was never built, so the orbit drew two
-  // permanently-idle nodes for code that does not exist. `services/tradew-ai`
-  // does not emit agent telemetry yet, so even this node reads idle — that is
-  // a real gap in that service, and now an honest one.
-  'tradew-ai': [
-    { name: 'assistant-planner', label: 'Assistant Planner', role: 'Turns an utterance plus workspace context into a validated navigation plan.' },
-  ],
-  // ---- The parallel brain — the only agents that actually trade ----------
-  //
-  // A SECOND system, not three more Sentinel nodes. The brain runs beside
-  // Sentinel on the same live market by design, and folding them together
-  // would draw one orbit from two independent sets of agents and make neither
-  // readable.
-  //
-  // Registered here because `agentStates` returns `KNOWN_AGENTS[system] ?? []`
-  // — so without this entry the loop could write every activity row correctly
-  // and the console would still show nothing at all. Writing the rows is not
-  // the same as rendering them.
-  //
-  // Each name is a real unit of work with a service behind it.
-  // `autonomous-brain` in particular is the identity stamped on
-  // `Order.placedByAgent`, so the orbit and the orders blotter name the same
-  // actor rather than two conventions that can drift.
-  autonomous: [
-    { name: 'autonomous-setup-scanner', label: 'Setup Scanner', role: 'Scans every watched index for a named setup confirming on 15m structure.' },
-    { name: 'autonomous-brain', label: 'Autonomous Brain', role: 'Runs the execution gates on an accepted candidate and places the paper order. The identity on Order.placedByAgent.' },
-    { name: 'autonomous-position-manager', label: 'Position Manager', role: 'Advances the stop, trails, and exits money already committed. Runs before the scan, every pass.' },
-  ],
-};
+/**
+ * The roster is now derived from the component registry
+ * (`packages/ai-core/src/registry/catalog.ts`) instead of being a second,
+ * hand-maintained list that could drift from it. Every component that writes
+ * agent telemetry under a (system, agent) pair appears here under its system,
+ * in catalog order, with its catalog name and first responsibility.
+ */
+function rosterFromRegistry(): Record<string, Array<{ name: string; label: string; role: string }>> {
+  const roster: Record<string, Array<{ name: string; label: string; role: string }>> = {};
+  for (const c of COMPONENTS) {
+    const { system, agent } = c.telemetry;
+    if (!system || !agent) continue;
+    (roster[system] ??= []).push({ name: agent, label: c.name, role: c.responsibilities[0] ?? '' });
+  }
+  return roster;
+}
 
 /**
  * How far back `agentStates` looks, per system.
