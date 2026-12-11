@@ -257,10 +257,10 @@ export class PerformanceService implements OnModuleInit, OnModuleDestroy {
    *  more authoritative to open a brand-new account's history from.
    *
    *  That fallback got closer when `dailyPnl` started netting the day's
-   *  charges — while it was gross, this understated the opening mark by them
-   *  and so overstated the first day's return. It is still not exact: see
-   *  `today()`, where the same expression is used, on the settled holdings
-   *  that move `netWorth` without moving `dailyPnl`. */
+   *  charges and counting the settled holdings' day move — it had been
+   *  understating the opening mark by both. Exact now for any day on which
+   *  no settled holding was sold; see `today()`, where the same expression
+   *  is used, for the one term still outside it. */
   private async openingValueFor(userId: string, dateKey: string, fallback: number): Promise<number> {
     const { dayKey: epochDay } = await this.epochOf(userId);
     const prior = await this.prisma.portfolioSnapshot.findFirst({
@@ -399,17 +399,16 @@ export class PerformanceService implements OnModuleInit, OnModuleDestroy {
     const dateKey = istDateKey();
     const dayAgg = await this.dayTradeAggregate(userId, dateKey);
     const movers = await this.dayMovers(userId, dateKey);
-    // No longer short by the day's charges, now that `dailyPnl` nets them —
-    // gross, this sat that much below the real opening mark and
-    // `todaysReturnPct` was measured from there.
+    // `dailyPnl` now nets the day's charges AND carries the settled
+    // holdings' own move, so both terms that used to be missing from this
+    // subtraction are in it: gross, it sat a day's charges below the real
+    // opening mark, and holdings-blind, it missed their day change too.
     //
-    // Still not exact, for a reason that predates this and is NOT fixed here:
-    // `dailyPnl` takes its mark-to-market term from
-    // `PositionService.todaysMarkToMarketChanges`, which covers open POSITIONS
-    // only, while `netWorth` also carries `holdingsValue`. A settled
-    // holding's move today therefore reaches net worth and not Today's P&L,
-    // so this opening value is off by that move. `HoldingsService` already
-    // computes a per-row `dayChange`; nothing sums it into the account total.
+    // One term is still outside it — a holding SOLD today contributes its
+    // whole multi-day gain rather than the part earned today, because
+    // nothing records what it was worth at the session open. See
+    // `PortfolioSummary.dailyPnl`. So: much closer than it was, not exact,
+    // and exact for any day no settled holding was sold.
     const openingValue = round2(summary.netWorth - summary.dailyPnl);
 
     return {

@@ -52,6 +52,11 @@ interface HoldingLike {
   overallPnl: number;
   currentValue: number;
   investedValue: number;
+  /** Required, not optional: a stub that omitted it made `dailyPnl` NaN and
+   *  every case here still passed, because none of them asserted `dailyPnl`.
+   *  Both are fixed — the field is mandatory and the holdings case below
+   *  asserts the figure. */
+  dayChange: number;
 }
 
 function portfolioService(opts: {
@@ -118,7 +123,7 @@ describe('PortfolioService.summary — Overall P&L against Available Balance', (
       },
       charges: 38,
       positions: [{ unrealizedPnl: 2_000, positionValue: 52_000, avgPrice: 500, quantity: 100 }],
-      holdings: [{ overallPnl: 500, currentValue: 10_500, investedValue: 10_000 }],
+      holdings: [{ overallPnl: 500, currentValue: 10_500, investedValue: 10_000, dayChange: 0 }],
     }).summary('u1');
 
     expect(summary.overallPnl).toBe(3_962); // 1,500 + 2,500 - 38
@@ -205,6 +210,57 @@ describe("PortfolioService.summary — Today's P&L against the day's charges", (
     expect(summary.overallPnl).toBe(7_500); // lifetime still nets the lifetime figure
     expect(summary.todaysCharges).toBe(40);
     expect(summary.lifetimeCharges).toBe(2_500);
+  });
+
+  it("counts a settled holding's move today, which no position row carries", async () => {
+    // The gap: `netWorth` carries `holdingsValue`, so a holding that moved
+    // today moved the account's worth — but the mark-to-market term came
+    // from open POSITIONS only, and a holding is not one. The account below
+    // has no positions and traded nothing today, so Today's P&L is exactly
+    // the two holdings' day change and nothing else: 1,250 - 300.
+    const summary = await portfolioService({
+      wallet: { startingBalance: 1_000_000, cashBalance: 900_000, marginUsed: 0, realizedPnl: 0 },
+      charges: 0,
+      holdings: [
+        { overallPnl: 4_000, currentValue: 54_000, investedValue: 50_000, dayChange: 1_250 },
+        { overallPnl: -900, currentValue: 49_100, investedValue: 50_000, dayChange: -300 },
+      ],
+    }).summary('u1');
+
+    expect(summary.dailyPnl).toBe(950);
+  });
+
+  it('contributes 0 for a holding the feed cannot price, rather than a guess', async () => {
+    // `HoldingsService.toDto` reports `dayChange: 0` when the live feed has
+    // no session-open mark it can vouch for. That zero has to pass straight
+    // through: substituting anything for it would date a multi-day move to
+    // today, which is the whole reason the service refuses to guess.
+    const summary = await portfolioService({
+      wallet: { startingBalance: 1_000_000, cashBalance: 900_000, marginUsed: 0, realizedPnl: 0 },
+      charges: 0,
+      holdings: [
+        { overallPnl: 12_000, currentValue: 62_000, investedValue: 50_000, dayChange: 0 },
+        { overallPnl: 500, currentValue: 50_500, investedValue: 50_000, dayChange: 410 },
+      ],
+    }).summary('u1');
+
+    expect(summary.dailyPnl).toBe(410);
+  });
+
+  it("adds the holdings' move to the positions' and to today's realized P&L", async () => {
+    // All three terms at once, net of the day's charges: 1,500 realized,
+    // 1,250 from a holding, 0 from the open position (no mark-to-market stub
+    // here), less 38.00.
+    const summary = await portfolioService({
+      wallet: { startingBalance: 1_000_000, cashBalance: 941_462, marginUsed: 50_000, realizedPnl: 1_500 },
+      charges: 38,
+      todaysRealizedPnl: 1_500,
+      todaysCharges: 38,
+      positions: [{ unrealizedPnl: 2_000, positionValue: 52_000, avgPrice: 500, quantity: 100 }],
+      holdings: [{ overallPnl: 500, currentValue: 10_500, investedValue: 10_000, dayChange: 1_250 }],
+    }).summary('u1');
+
+    expect(summary.dailyPnl).toBe(2_712);
   });
 
   it("leaves Today's P&L at 0.00 on an account that has not traded today", async () => {

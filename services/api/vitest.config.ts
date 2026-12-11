@@ -165,6 +165,9 @@ export default defineConfig({
       // The IST day boundary Today's P&L is measured over — it has to be the
       // same instant for both of summary()'s window queries.
       'src/sim/ist-time.spec.ts',
+      // Where a settled holding's day change gets its session-open mark,
+      // now that Today's P&L is summed from it.
+      'src/sim/holdings-day-change.spec.ts',
       // Overall P&L against Available Balance. The same class of defect one
       // tile along: `PaperWallet.realizedPnl` is GROSS of charges while
       // `cashBalance` has them taken out, so `realized + unrealized` printed a

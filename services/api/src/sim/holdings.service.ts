@@ -19,9 +19,18 @@ export interface HoldingDto {
   investedValue: number;
   overallPnl: number;
   overallPnlPct: number;
-  /** (ltp - previousClose) * quantity. 0 with priceStatus 'stale' when no
-   *  Quote row exists yet for this instrument — a holdings sale/refresh must
-   *  never block on that, it just can't show a day-change figure. */
+  /**
+   * (ltp - previousClose) * quantity — this holding's contribution to
+   * Today's P&L, and summed into the account's by `PortfolioService.summary`.
+   *
+   * 0 whenever the live feed cannot vouch for a session-open mark: the
+   * instrument is unpriceable right now (priceStatus 'stale'), or no valid
+   * tick has arrived today so `ltp` is itself a previous session's close and
+   * there is no move to measure (`MarketPriceService.sessionOpenMarkOf`).
+   * Reporting 0 rather than guessing is the same rule `PositionService` and
+   * `daily-pnl.ts` follow — claiming none of a multi-day move for today beats
+   * claiming all of it.
+   */
   dayChange: number;
   dayChangePct: number;
   priceStatus: 'live' | 'stale';
@@ -63,10 +72,29 @@ export class HoldingsService {
   private async toDto(h: HoldingWithInstrument): Promise<HoldingDto> {
     const avgCost = Number(h.avgCost);
     let ltp = avgCost;
+    // The close to measure today's move against, from the SAME call that
+    // supplies the mark — exactly as `PositionService.toDto` reads it, and
+    // deliberately not from the Postgres `Quote` table this used to query.
+    //
+    // Two reasons that table was the wrong source, both stated by the
+    // services it straddles. It is written by a different process whose feed
+    // DEFAULTS TO A SIMULATED RANDOM WALK (see MarketPriceService's
+    // docstring, which is why the OMS prices from the live bridge instead),
+    // so a holding's day change could be measured against a made-up close
+    // while its `ltp` came from the real one. And it carries the exchange's
+    // raw `previousClose` with nothing to say which session the mark belongs
+    // to; `MarketPriceService.sessionOpenMarkOf` returns one only while
+    // today's own session is the quoted one, so a pre-open or weekend read
+    // cannot report the last session's whole move as today's.
+    //
+    // This figure now feeds the account's Today's P&L, not just this row, so
+    // "approximately right" stopped being good enough.
+    let previousClose: number | null = null;
     let priceStatus: HoldingDto['priceStatus'] = 'stale';
     try {
       const price = await this.marketPrice.getPrice(h.instrument);
       ltp = price.ltp;
+      previousClose = price.previousClose ?? null;
       priceStatus = 'live';
     } catch (err) {
       this.logger.warn(`toDto(${h.instrument.symbol}): live price unavailable, using avgCost — ${(err as Error).message}`);
@@ -76,14 +104,11 @@ export class HoldingsService {
     const currentValue = round2(ltp * h.quantity);
     const overallPnl = round2(currentValue - investedValue);
 
-    // Day change needs yesterday's close, which MarketPriceService's live
-    // bridge doesn't carry (see its own docstring) — it comes from the
-    // separately-ingested Quote table instead (services/market-data's own
-    // pipeline). Missing for an instrument the ingestor hasn't covered yet;
-    // degrades to 0 rather than guessing, same "never fabricate" rule
-    // PositionService's priceStatus follows.
-    const quote = await this.prisma.quote.findUnique({ where: { instrumentId: h.instrumentId } });
-    const previousClose = quote?.previousClose != null ? Number(quote.previousClose) : null;
+    // Degrades to 0, never to a figure built from `avgCost`. On the stale
+    // path `ltp` IS `avgCost`, so the old code's `(ltp - previousClose) * qty`
+    // quietly published the holding's whole carried-in gain as today's move
+    // — and with `previousClose` now null on that same path, the guard below
+    // is what the field's docstring always claimed it was.
     const dayChange = previousClose != null ? round2((ltp - previousClose) * h.quantity) : 0;
 
     return {
@@ -99,7 +124,7 @@ export class HoldingsService {
       overallPnl,
       overallPnlPct: investedValue !== 0 ? round2((overallPnl / investedValue) * 100) : 0,
       dayChange,
-      dayChangePct: previousClose && previousClose !== 0 ? round2(((ltp - previousClose) / previousClose) * 100) : 0,
+      dayChangePct: previousClose ? round2(((ltp - previousClose) / previousClose) * 100) : 0,
       priceStatus,
     };
   }

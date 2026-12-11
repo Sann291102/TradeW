@@ -203,6 +203,9 @@ export interface HoldingDto {
   investedValue: number;
   overallPnl: number;
   overallPnlPct: number;
+  /** This holding's move today, and its share of the account's Today's P&L.
+   *  0 when the live feed cannot vouch for a session-open mark for this
+   *  instrument — a real "we don't know", not a real zero. */
   dayChange: number;
   dayChangePct: number;
   priceStatus: 'live' | 'stale';

@@ -37,13 +37,24 @@ export interface PortfolioSummary {
    * `dailyPnl` also stays gross, so the rows will not sum to this; that is
    * deliberate and daily-pnl.ts says why.
    *
-   * Known gap, predating the charges work and NOT closed by it: the
-   * mark-to-market term comes from `PositionService.todaysMarkToMarketChanges`,
-   * which covers open POSITIONS only. A settled Holding's move today moves
-   * `netWorth` (through `holdingsValue`) without moving this, so
-   * `netWorth - dailyPnl` is not quite the account's opening value for a day
-   * its holdings moved. `HoldingsService` already computes a per-row
-   * `dayChange`; nothing sums it into the account total.
+   * Settled Holdings contribute their `dayChange` here, alongside the open
+   * positions' mark-to-market. They have to: `netWorth` carries
+   * `holdingsValue`, so a holding that moved today shifted the account's
+   * worth, and leaving it out put `netWorth - dailyPnl` — the opening value
+   * `PerformanceService.today()` and `captureSnapshot` both derive — off by
+   * that move. It also left the SETTLEMENT day with no mark-to-market at
+   * all: the source Position is closed `SETTLED` and excluded from
+   * `flattenedTodayMtmChange` (correctly — it realized nothing), while the
+   * Holding it became was not summed anywhere.
+   *
+   * Still not every rupee, and the remaining gap is in the SALE: selling a
+   * settled holding puts its whole multi-day gain into the day it was sold,
+   * because `Trade.realizedPnl` is measured against cost basis and nothing
+   * records what the holding was worth at this session's open. A position
+   * has that (`executeFill` stamps `sessionOpenAvgPrice`/`MarketPrice`); a
+   * holding has no such stamp, and `HoldingsService.sell` deletes the row
+   * outright on a full sale. Closing it means stamping the carried-in P&L on
+   * the Trade at sale time — a schema change, deliberately not made here.
    */
   dailyPnl: number;
   /** Open positions' current market value only — see currentValue for
@@ -166,7 +177,14 @@ export class PortfolioService {
       this.positions.todaysChargesForAccount(userId),
       this.orders.lifetimeCharges(userId),
     ]);
-    const markToMarketChanges = await this.positions.todaysMarkToMarketChanges(userId, openPositions);
+    // Positions AND settled holdings. Disjoint row sets — settlement moves
+    // the exposure from one to the other inside a single transaction
+    // (`SettlementService.settleUser`), so no quantity is ever in both — and
+    // between them they cover everything `netWorth` marks to market.
+    const markToMarketChanges = [
+      ...(await this.positions.todaysMarkToMarketChanges(userId, openPositions)),
+      ...holdingRows.map((h) => h.dayChange),
+    ];
 
     const positionsUnrealizedPnl = round2(openPositions.reduce((a, p) => a + p.unrealizedPnl, 0));
     const holdingsUnrealizedPnl = round2(holdingRows.reduce((a, h) => a + h.overallPnl, 0));
@@ -183,12 +201,20 @@ export class PortfolioService {
     // gain realized today from being reported as earned today. See
     // daily-pnl.ts for the algebra and the worked cases.
     //
-    // Known limitation: a settled Holding has no session-open mark anywhere
-    // in the schema, so selling one puts its whole multi-day gain into the
-    // day it was sold. It is counted — `HoldingsService.sell` writes a Trade
-    // and an Order, so the order book shows that P&L and this number now
-    // agrees with it — but the day it lands on is the sale's, not the days
-    // the gain accrued over.
+    // A held Holding's own move today comes from its `dayChange`, above —
+    // measured against the live feed's session-open mark, the same source
+    // and the same session test the positions use, and 0 when the feed
+    // cannot vouch for one.
+    //
+    // Known limitation, in the SALE rather than the holding: nothing records
+    // what a holding was worth at this session's open, so selling one puts
+    // its whole multi-day gain into the day it was sold. It is counted —
+    // `HoldingsService.sell` writes a Trade and an Order, so the order book
+    // shows that P&L and this number agrees with it — but the day it lands
+    // on is the sale's, not the days the gain accrued over. Unlike a
+    // position, whose baseline `executeFill` stamps on the row, a holding's
+    // row is deleted outright on a full sale; the fix is to stamp the
+    // carried-in P&L on the Trade, which needs a migration.
     //
     // Net of the day's charges, like `overallPnl` below: the order book shows
     // each fill's P&L gross with its charge in its own column, and this tile
