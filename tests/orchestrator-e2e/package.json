@@ -1,0 +1,11 @@
+{
+  "name": "tradew-orchestrator-e2e",
+  "private": true,
+  "description": "Playwright journey for the admin console's orchestrator network, run against a RUNNING isolated stack (admin :3101, api :4100). Not an npm workspace.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.59.1"
+  }
+}
