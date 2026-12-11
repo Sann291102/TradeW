@@ -1,3 +1,4 @@
+import { TraderCeoModule } from '../trader-ceo/trader-ceo.module';
 import { Module } from '@nestjs/common';
 import { SimModule } from '../sim/sim.module';
 import { ExecutionAccountService } from './execution-account.service';
@@ -40,7 +41,7 @@ import { SentinelExecutionClient } from './sentinel-execution.client';
  * with `CognitionModule` — the console reads the feature, never the reverse.
  */
 @Module({
-  imports: [SimModule],
+  imports: [SimModule, TraderCeoModule],
   providers: [
     SentinelExecutionClient,
     ExecutionAccountService,

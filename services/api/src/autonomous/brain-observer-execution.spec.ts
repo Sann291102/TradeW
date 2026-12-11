@@ -71,6 +71,9 @@ function harness(over: {
     execution as never,
     { manageAll: vi.fn(async () => ({ evaluated: 0, trailed: 0, exited: 0, held: 0, errors: 0 })) } as never,
     { register: vi.fn(), isLeader: () => true } as never,
+    // Shadow (the default mode): every assertion here doubles as a check that
+    // a shadow-mode Trader CEO changes nothing about execution.
+    { mode: () => 'shadow', deliberate: vi.fn(async () => new Map()) } as never,
   );
   Object.defineProperty(service, 'logger', {
     value: { log: () => {}, warn, error },

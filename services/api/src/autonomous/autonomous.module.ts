@@ -41,9 +41,10 @@ import { SentinelBenchmarkService } from './sentinel-benchmark.service';
 import { SetupScannerService } from './setup-scanner.service';
 import { ExecutionAccountService } from '../paper-execution/execution-account.service';
 import { ExecutionControlService } from '../paper-execution/execution-control.service';
+import { TraderCeoModule } from '../trader-ceo/trader-ceo.module';
 
 @Module({
-  imports: [PrismaModule, CommonModule, SimModule],
+  imports: [PrismaModule, CommonModule, SimModule, TraderCeoModule],
   providers: [
     DhanBridgeSource,
     BinanceSource,

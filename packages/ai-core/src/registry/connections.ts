@@ -155,7 +155,8 @@ export const CONNECTIONS: ConnectionSpec[] = [
     latencyBudgetMs: 20_000,
   }),
   http('api', 'sentinel', 'intelligence', 'Layer A desk questions and the latest desk run', ['/intelligence'], {
-    callers: ['api.tara-orchestrator', 'api.sentinel-benchmark'],
+    // Not the benchmark: it reads ExecutionEvaluationLog and calls nothing.
+    callers: ['api.tara-orchestrator', 'api.trader-ceo'],
     latencyBudgetMs: 30_000,
   }),
   http('api', 'sentinel', 'learning', 'Brain search, strategy stats, calibration and market-close review', ['/learning', '/brain', '/strategies', '/improvement', '/market-close', '/reasoning'], {
@@ -240,6 +241,23 @@ export const CONNECTIONS: ConnectionSpec[] = [
   }),
   inProcess('api.autonomous-setup-scanner', 'api.autonomous-brain', 'api', 'Accepted setup candidates handed to the execution gates (engine on only)', {
     gate: { env: 'AUTONOMOUS_ENGINE_ENABLED', defaultOn: false },
+  }),
+  inProcess('api.autonomous-setup-scanner', 'api.trader-ceo', 'api', 'Accepted, journalled candidates (the StrategyCore finding) for a verdict', {
+    gate: { env: 'TRADER_CEO_MODE', defaultOn: true, offValues: ['off'] },
+  }),
+  {
+    id: 'api.paper-execution->api.trader-ceo',
+    from: 'api.paper-execution',
+    to: 'api.trader-ceo',
+    fromProcess: 'api',
+    toProcess: 'api',
+    transport: 'database',
+    carries: "Sentinel's Layer B verdict (ExecutionEvaluationLog, written by Path A) weighed by a CEO decision; recorded only when a fresh row was consumed",
+    expectedIntervalMs: null,
+    gate: { env: 'TRADER_CEO_MODE', defaultOn: true, offValues: ['off'] },
+  },
+  inProcess('api.trader-ceo', 'api.autonomous-brain', 'api', 'The verdict applied before the execution gates (TRADER_CEO_MODE=active with the engine armed)', {
+    gate: { env: 'TRADER_CEO_MODE', defaultOn: false, onValues: ['active'] },
   }),
   inProcess('api.autonomous-brain', 'api.paper-oms', 'api', 'Accepted Path B entries as PAPER orders', {
     gate: { env: 'AUTONOMOUS_ENGINE_ENABLED', defaultOn: false },

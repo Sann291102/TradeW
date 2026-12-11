@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { COMPONENTS, PROCESSES, ROSTER_DISPLAY, componentForAgent, connectionById } from '@tradew/ai-core';
+import { COMPONENTS, PROCESSES, ROSTER_DISPLAY, componentForAgent, connectionById, gateIsOn } from '@tradew/ai-core';
 
 /**
  * Pins the component registry to the code. Each test reads the SOURCE, not a
@@ -125,5 +125,17 @@ describe('component registry ↔ code', () => {
       expect(c.findings === null || typeof c.findings === 'string', c.id).toBe(true);
       expect(c.decisionPath === null || typeof c.decisionPath === 'string', c.id).toBe(true);
     }
+  });
+
+  it('a multi-value switch is read by value, not as a boolean', () => {
+    const ceo = { env: 'TRADER_CEO_MODE', defaultOn: true, offValues: ['off'] };
+    const activeOnly = { env: 'TRADER_CEO_MODE', defaultOn: false, onValues: ['active'] };
+    expect(gateIsOn(ceo, {})).toBe(true);
+    expect(gateIsOn(ceo, { TRADER_CEO_MODE: 'shadow' })).toBe(true);
+    expect(gateIsOn(ceo, { TRADER_CEO_MODE: 'OFF' })).toBe(false);
+    expect(gateIsOn(activeOnly, {})).toBe(false);
+    expect(gateIsOn(activeOnly, { TRADER_CEO_MODE: 'shadow' })).toBe(false);
+    expect(gateIsOn(activeOnly, { TRADER_CEO_MODE: 'active' })).toBe(true);
+    expect(gateIsOn({ env: 'X', defaultOn: false }, { X: 'true' })).toBe(true);
   });
 });

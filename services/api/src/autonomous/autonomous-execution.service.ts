@@ -87,6 +87,16 @@ export const MAX_ENTRY_DRIFT_R = 0.25;
 
 export type ExecutionRefusal =
   | 'execution-disabled'
+  /**
+   * TRADER_CEO_MODE=active only: the Trader CEO's verdict for this candidate
+   * was not TRADE (`ceo-wait`, `ceo-reject`, `ceo-halted`), or no verdict could
+   * be recorded (`ceo-unavailable`, fail closed). Recorded by the observer
+   * BEFORE `execute()` is called; `execute()` itself never returns these.
+   */
+  | 'ceo-wait'
+  | 'ceo-reject'
+  | 'ceo-halted'
+  | 'ceo-unavailable'
   | 'no-plan'
   /**
    * The instrument is priced outside the Dhan bridge (BTCUSDT on Binance). The

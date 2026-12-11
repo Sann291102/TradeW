@@ -1,6 +1,7 @@
 import { withEdge } from '@tradew/ai-core';
 import { omsLinkFailure } from '../connections/link-failure';
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { TraderCeoService } from '../trader-ceo/trader-ceo.service';
 import { ExecutionEvaluationOutcome, ExecutionIntentStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { isTradingDay } from '../discipline/market-calendar';
@@ -104,6 +105,9 @@ export class PaperExecutionService {
     private readonly positions: PositionManagerService,
     private readonly calibration: ExecutionCalibrationService,
     private readonly control: ExecutionControlService,
+    // Optional so the existing unit harnesses construct this unchanged; in the
+    // app it is always provided (TraderCeoModule).
+    @Optional() private readonly ceo?: TraderCeoService,
   ) {}
 
   /**
@@ -511,6 +515,21 @@ export class PaperExecutionService {
       fillModel: sizedFill,
       calibration,
     });
+
+    // The Trader CEO's view of this Path A intent, SHADOW ONLY: recorded beside
+    // Path A's own decision, never consulted by it. Fire-and-forget so it can
+    // never delay or fail an order; `shadowPathA` never throws.
+    if (!created.duplicate && this.ceo) {
+      const bias = evaluation.sideInFocus?.bias ?? (selected.optionType === 'CE' ? 'bullish' : 'bearish');
+      void this.ceo.shadowPathA({
+        intentId: created.intent.id,
+        symbol: profile.symbol,
+        direction: bias === 'bullish' ? 'long' : bias === 'bearish' ? 'short' : null,
+        strategyId: evaluation.strategyId ?? profile.strategyId ?? null,
+        strategyName: evaluation.strategyName ?? profile.strategyName ?? null,
+        evaluationRowId: null,
+      }, now);
+    }
 
     if (created.duplicate) {
       return record({

@@ -446,6 +446,9 @@ export default defineConfig({
       //  · status from observed traffic only; "no traffic" is never green
       'src/connections/connection-status.spec.ts',
       'src/connections/market-distribution.spec.ts',
+      'src/trader-ceo/ceo-synthesis.spec.ts',
+      'src/trader-ceo/trader-ceo-observer.spec.ts',
+      'src/trader-ceo/trader-ceo.db.spec.ts',
       //  · deltas add up, the ingress confines edges to their caller, and
       //    only the lease holder records a transition (real Postgres)
       'src/connections/connections.db.spec.ts',

@@ -1587,6 +1587,58 @@ model ConnectionStatusEvent {
   @@index([at])
 }
 
+// ============================================================================
+// TRADER CEO — one verdict per opportunity, with every contributor's finding.
+//
+// services/api/src/trader-ceo. Insert-only: a decision is what was concluded
+// on the evidence of THAT moment, so nothing ever updates it; what happened
+// afterwards is joined (AutonomousCandidate execution fields, AutonomousTrade,
+// AutonomousOutcome), never written in.
+//
+// No foreign keys on purpose: deleting or pruning a scan or candidate must
+// never delete the record of why the CEO decided what it did.
+// ============================================================================
+model TraderCeoDecision {
+  id            String   @id @default(uuid())
+  // `B:<AutonomousCandidate.id>` or `A:<ExecutionIntent.id>` — one decision
+  // per subject, so a repeated observer pass converges on the first one.
+  subjectKey    String   @unique
+  // 'B' = autonomous brain (Path B), 'A' = Sentinel paper execution (Path A,
+  // recorded in shadow only).
+  path          String
+  candidateId   String?
+  intentId      String?
+  scanId        String?
+  symbol        String
+  venue         String?
+  setupId       String?
+  setupName     String?
+  direction     String?
+  // TRADE | WAIT | REJECT | HALTED
+  verdict       String
+  // shadow | active — what the verdict was allowed to do when it was made.
+  mode          String
+  engineEnabled Boolean
+  summary       String
+  reasons       Json
+  // Every contributor, present or absent, with stance, confidence, age,
+  // source id and the sentence a human reads.
+  contributors  Json
+  conflicts     Json
+  risk          Json
+  supporting    Int
+  opposing      Int
+  ceoVersion    String
+  brainVersion  String?
+  decidedAt     DateTime @default(now())
+
+  @@index([decidedAt])
+  @@index([symbol, decidedAt])
+  @@index([verdict, decidedAt])
+  @@index([candidateId])
+  @@index([scanId])
+}
+
 model AiCallLog {
   id               String   @id @default(uuid())
   // Correlates back to the ApiCallLog that triggered it, when there was one.

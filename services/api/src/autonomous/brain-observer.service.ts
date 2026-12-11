@@ -59,7 +59,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { tradableSpec, TRADABLE_SPECS } from '@tradew/market-data';
 // The in-process telemetry bus, and nothing else from ai-core: no model, no
 // provider, no prompt. See `observeTick`.
-import { emitAgentActivity, emitHeartbeat, runAgentRun, withEdge } from '@tradew/ai-core';
+import { emitAgentActivity, emitHeartbeat, recordEdge, runAgentRun, withEdge } from '@tradew/ai-core';
 import { LeaderElectionService } from '../common/leader-election';
 import { BrainJournalService } from './brain-journal.service';
 import { OutcomeResolverService } from './outcome-resolver.service';
@@ -68,6 +68,8 @@ import { AutonomousExecutionService, AUTONOMOUS_AGENT } from './autonomous-execu
 import { AutonomousPositionManagerService } from './autonomous-position-manager.service';
 import { autonomousExecutionEnabled } from './setup-scanner.service';
 import { SetupScannerService } from './setup-scanner.service';
+import { TraderCeoService, type StoredVerdict } from '../trader-ceo/trader-ceo.service';
+import { vetoRefusal } from '../trader-ceo/ceo-synthesis';
 
 /**
  * The `system` every row from this loop carries.
@@ -135,6 +137,12 @@ export interface ObserverStatus {
     accepted: number;
     /** Accepted candidates that had no journalled row, so execution could not even be attempted. */
     unjournalled: number;
+    /** Trader CEO verdicts recorded this pass (first sight of a candidate only). */
+    ceoDecided: number;
+    /** Scans on which the CEO could not record a verdict. */
+    ceoErrors: number;
+    /** Entries the CEO withheld (TRADER_CEO_MODE=active only). */
+    ceoWithheld: number;
     /** Candidates whose `execute` THREW (recorded as `execution-error`, and the pass went on). */
     executionErrors: number;
     /** Outcomes computed but not persisted — `executionCheckedAt` stays null for these. */
@@ -166,6 +174,7 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
     private readonly execution: AutonomousExecutionService,
     private readonly positions: AutonomousPositionManagerService,
     private readonly leader: LeaderElectionService,
+    private readonly ceo: TraderCeoService,
   ) {}
 
   onModuleInit(): void {
@@ -277,6 +286,9 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
         let scanned = 0;
         let traded = 0;
         let unjournalled = 0;
+        let ceoDecided = 0;
+        let ceoErrors = 0;
+        let ceoWithheld = 0;
         let executionErrors = 0;
         let outcomeWriteFailures = 0;
 
@@ -304,6 +316,38 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
             }
           }
 
+          // The journalled row of every ACCEPTED candidate. Looked up in every
+          // mode, not only when the engine is armed: the Trader CEO decides on
+          // them with the engine off too (that is what shadow mode is for).
+          const acceptedRows: Array<{ candidate: (typeof result.candidates)[number]; row: string | null }> = [];
+          for (const candidate of result.candidates.filter((c) => c.accepted)) {
+            acceptedRows.push({ candidate, row: await this.journal.findCandidateId(candidate) });
+          }
+
+          // ── The Trader CEO ──────────────────────────────────────────────
+          // AFTER the brain's decision is journalled and the benchmark
+          // attached, so nothing the CEO reads can reach the brain's own
+          // decision. One verdict per candidate, recorded once (see
+          // `TraderCeoService.deliberate`). A CEO failure never stops the pass.
+          const ceoMode = this.ceo.mode();
+          let verdicts = new Map<string, StoredVerdict>();
+          let ceoFailed = false;
+          const subjects = acceptedRows.filter((a) => a.row !== null).map((a) => ({ candidateId: a.row as string, candidate: a.candidate }));
+          if (ceoMode !== 'off' && subjects.length > 0) {
+            try {
+              verdicts = await withEdge('api.autonomous-setup-scanner->api.trader-ceo', () =>
+                this.ceo.deliberate({ scanId: write.scanId, symbol: result.symbol, venue }, subjects, now),
+              );
+              ceoDecided += [...verdicts.values()].filter((v) => v.fresh).length;
+            } catch (err) {
+              ceoFailed = true;
+              ceoErrors += 1;
+              const detail = err instanceof Error ? err.message : String(err);
+              this.logger.error(`Trader CEO could not record a verdict for ${result.symbol}: ${detail}`);
+              emitHeartbeat('api.trader-ceo', 'error', { error: detail });
+            }
+          }
+
           // Execution is attempted only for candidates that were both ACCEPTED
           // and journalled — the persisted row's id is what makes the attempt
           // idempotent, so an unjournalled decision is deliberately unexecutable.
@@ -311,8 +355,7 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
             // Named `candidate`, not `accepted`: the outer counter is called
             // `accepted` too, and one of them silently shadowing the other in
             // the body below is a mistake waiting to be made.
-            for (const candidate of result.candidates.filter((c) => c.accepted)) {
-              const row = await this.journal.findCandidateId(candidate);
+            for (const { candidate, row } of acceptedRows) {
               if (!row) {
                 // Nothing to hang an outcome on, so this one cannot be recorded
                 // against the candidate — but it must not vanish. It used to be
@@ -324,6 +367,30 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
                     `journalled row, so execution was NOT attempted and no outcome can be recorded.`,
                 );
                 continue;
+              }
+              // TRADER_CEO_MODE=active: only a recorded TRADE verdict may go on
+              // to the execution gates. The CEO can withhold an entry; it can
+              // never create one, and it never touches exits. No verdict (the
+              // CEO failed) fails CLOSED. In shadow mode nothing here runs.
+              if (ceoMode === 'active') {
+                const verdict = ceoFailed ? null : (verdicts.get(row)?.verdict ?? null);
+                recordEdge('api.trader-ceo->api.autonomous-brain', { ok: verdict !== null, error: verdict === null ? 'no verdict recorded' : undefined });
+                const refusal = vetoRefusal(verdict);
+                if (refusal) {
+                  ceoWithheld += 1;
+                  const detail =
+                    verdict === null
+                      ? 'The Trader CEO could not record a verdict, so no entry is taken (fail closed).'
+                      : `The Trader CEO's verdict is ${verdict}; only TRADE may proceed to the execution gates.`;
+                  const persisted = await this.journal.recordExecutionOutcome(
+                    row,
+                    { refusal, detail, checks: [{ id: 'trader-ceo', passed: false, detail }] },
+                    now,
+                  );
+                  if (persisted === false) outcomeWriteFailures += 1;
+                  emitAgentActivity(AUTONOMOUS_AGENT, 'idle', { detail: `withheld [${refusal}] ${candidate.symbol}` });
+                  continue;
+                }
               }
               emitAgentActivity(AUTONOMOUS_AGENT, 'thinking', {
                 detail: `${candidate.symbol} ${candidate.setupId} — running the execution gates`,
@@ -390,6 +457,9 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
           candidates,
           accepted,
           unjournalled,
+          ceoDecided,
+          ceoErrors,
+          ceoWithheld,
           executionErrors,
           outcomeWriteFailures,
         };
@@ -406,11 +476,11 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
         if (accepted > 0) {
           this.logger.log(`brain accepted ${accepted} candidate(s) across ${scanned} scanned market(s) — journalled, not traded.`);
         }
-        emitHeartbeat('api.autonomous-observer', managed.errors > 0 || executionErrors > 0 || outcomeWriteFailures > 0 ? 'degraded' : 'ok', {
+        emitHeartbeat('api.autonomous-observer', managed.errors > 0 || executionErrors > 0 || outcomeWriteFailures > 0 || ceoErrors > 0 ? 'degraded' : 'ok', {
           detail:
             `${scanned}/${symbols.length} scanned, ${candidates} candidate(s), ${accepted} accepted, ${traded} traded; ` +
             `${managed.evaluated} open managed`,
-          meta: { scanned, symbols: symbols.length, candidates, accepted, traded, managed: managed.evaluated, engineEnabled: autonomousExecutionEnabled() },
+          meta: { scanned, symbols: symbols.length, candidates, accepted, traded, managed: managed.evaluated, engineEnabled: autonomousExecutionEnabled(), ceoMode: this.ceo.mode(), ceoDecided, ceoWithheld, ceoErrors },
         });
 
         // `surfaced` means "this run produced its output". For the chat

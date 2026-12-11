@@ -53,6 +53,13 @@ export interface ComponentGate {
   env: string;
   /** `true` → on only when the variable is exactly 'true'. `false` → on unless it is 'false'. */
   defaultOn: boolean;
+  /**
+   * For a switch that is not a boolean (TRADER_CEO_MODE = off | shadow |
+   * active). When set, an UNSET variable means `defaultOn`; a set one is on
+   * exactly when it is one of `onValues`, or not one of `offValues`.
+   */
+  onValues?: string[];
+  offValues?: string[];
 }
 
 export interface ComponentSpec {
@@ -274,6 +281,31 @@ export const COMPONENTS: ComponentSpec[] = [
     parent: 'api.autonomous-observer',
   },
   {
+    id: 'api.trader-ceo',
+    name: 'Trader CEO',
+    kind: 'orchestrator',
+    layer: 'decision',
+    process: 'api',
+    responsibilities: [
+      'Consolidates StrategyCore, Sentinel Layer A, Sentinel Layer B, historical memory and calibration into one verdict per opportunity',
+      'Resolves their conflicts (a confident opposing or risk-raising finding vetoes) and records why',
+      'In active mode withholds a Path B entry whose verdict is not TRADE; never originates an order, never touches exits',
+    ],
+    source: 'services/api/src/trader-ceo/trader-ceo.service.ts',
+    trigger: 'Each observer pass with an accepted, journalled candidate (once per candidate); each Path A intent (shadow record)',
+    cadenceMs: null,
+    inputs: ['AutonomousCandidate (StrategyCore)', 'ExecutionEvaluationLog (Layer B)', 'Sentinel GET /intelligence/latest (Layer A, cache read)', 'AutonomousOutcome (historical memory)', 'StrategyCalibration', 'ExecutionControl (halt)'],
+    outputs: ['TraderCeoDecision: TRADE | WAIT | REJECT | HALTED with every contributor finding'],
+    storesIn: ['TraderCeoDecision'],
+    marketData: [],
+    analysesMarket: false,
+    findings: 'one verdict per opportunity, with contributors, conflicts and risk',
+    decisionPath: 'shadow (default): recorded only; active: a non-TRADE verdict withholds the Path B entry before the execution gates',
+    gate: { env: 'TRADER_CEO_MODE', defaultOn: true, offValues: ['off'] },
+    telemetry: { system: 'autonomous', agent: 'trader-ceo', heartbeat: true },
+    parent: 'api.autonomous-observer',
+  },
+  {
     id: 'api.autonomous-position-manager',
     name: 'Autonomous position manager (Path B exits)',
     kind: 'background-worker',
@@ -412,7 +444,7 @@ export const COMPONENTS: ComponentSpec[] = [
     marketData: [],
     analysesMarket: false,
     findings: 'learning cycle report and proposed improvements',
-    decisionPath: 'Promoted improvements become StrategyCalibration, applied by Path A and the Trader CEO',
+    decisionPath: 'Promoted improvements become StrategyCalibration, applied by Path A and reported to the Trader CEO as its calibration finding',
     gate: { env: 'PAPER_EXECUTION_ENABLED', defaultOn: false },
     telemetry: { heartbeat: true, leaseJob: 'paper-execution-learn' },
   },
@@ -937,6 +969,11 @@ export function componentForAgent(system: string, agent: string): ComponentSpec 
 export function gateIsOn(gate: ComponentGate | undefined, env: NodeJS.ProcessEnv | Record<string, string | undefined>): boolean {
   if (!gate) return true;
   const raw = (env[gate.env] ?? '').trim().toLowerCase();
+  if (gate.onValues || gate.offValues) {
+    if (!raw) return gate.defaultOn;
+    if (gate.onValues) return gate.onValues.includes(raw);
+    return !(gate.offValues as string[]).includes(raw);
+  }
   return gate.defaultOn ? raw !== 'false' : raw === 'true';
 }
 
@@ -966,5 +1003,6 @@ export const ROSTER_DISPLAY: Record<string, { label: string; role: string }> = {
   'tradew-ai|assistant-planner': { label: 'Assistant Planner', role: "Turns an utterance plus workspace context into a validated navigation plan." },
   'autonomous|autonomous-setup-scanner': { label: 'Setup Scanner', role: "Scans every watched index for a named setup confirming on 15m structure." },
   'autonomous|autonomous-brain': { label: 'Autonomous Brain', role: "Runs the execution gates on an accepted candidate and places the paper order. The identity on Order.placedByAgent." },
+  'autonomous|trader-ceo': { label: 'Trader CEO', role: 'Weighs StrategyCore, Sentinel Layer A and Layer B, history and calibration into one recorded verdict per opportunity. Shadow by default.' },
   'autonomous|autonomous-position-manager': { label: 'Position Manager', role: "Advances the stop, trails, and exits money already committed. Runs before the scan, every pass." },
 };

@@ -14,6 +14,7 @@ import { ServiceTokenGuard } from '../app.controller';
 import { SentinelIntelligenceService } from './sentinel-intelligence.service';
 import { WorkspaceService } from './visual/workspace.service';
 import type { ReasonRequest } from './types';
+import { parseSymbols, summarizeRun } from './latest-run-summary';
 
 /**
  * SentinelIntelligence's HTTP surface, mounted under `/intelligence`.
@@ -46,6 +47,21 @@ export class SentinelIntelligenceController {
   @Get('status')
   status() {
     return this.engine.status();
+  }
+
+  /**
+   * Layer A's latest finding per symbol, for the Trader CEO.
+   *
+   * A CACHE READ ONLY: it returns what the background market watch already
+   * computed and runs nothing — no agent, no model, no retrieval. A symbol with
+   * no run is `null` (answered 200, not 404: the link worked, there is simply
+   * no finding).
+   */
+  @Get('latest')
+  latest(@Query('symbols') symbols?: string) {
+    const runs: Record<string, ReturnType<typeof summarizeRun>> = {};
+    for (const symbol of parseSymbols(symbols)) runs[symbol] = summarizeRun(this.engine.latestRun(symbol));
+    return { at: new Date().toISOString(), runs };
   }
 
   /**

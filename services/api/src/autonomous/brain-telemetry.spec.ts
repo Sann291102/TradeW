@@ -88,6 +88,9 @@ function harness(over: {
     execution as never,
     positions as never,
     leader as never,
+    // Shadow (the default mode): records, changes nothing — so every
+    // assertion below is also a check that shadow mode is the baseline.
+    { mode: () => 'shadow', deliberate: vi.fn(async () => new Map()) } as never,
   );
   Object.defineProperty(service, 'logger', {
     value: { log: () => {}, warn: () => {}, error: () => {} },
