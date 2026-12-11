@@ -8,10 +8,23 @@
 
 /** Reinterprets `now` as if its wall-clock time were already IST, returning
  *  the millisecond offset needed to convert an IST-local Date back to a
- *  real UTC instant. */
+ *  real UTC instant.
+ *
+ *  `now`'s milliseconds are dropped before the offset is measured, and that
+ *  is not a nicety. `toLocaleString` emits no milliseconds, so `istAsLocal`
+ *  always lands on `.000` while `now` rarely does — measured against `now`
+ *  unrounded, the offset absorbs `now`'s millisecond count and EVERY boundary
+ *  built from it comes out that many milliseconds late. Since the count
+ *  changes between calls, the same boundary differed from one call to the
+ *  next inside a single request: `PortfolioService.summary` asks
+ *  `startOfIstDay()` twice (today's realized P&L, today's charges) and the
+ *  two windows did not start at the same instant. Both IST and any host zone
+ *  are whole-minute offsets from UTC, so the true boundary has no sub-second
+ *  part at all and rounding it off is exact, not approximate.
+ *  Asserted in ist-time.spec.ts. */
 function istOffsetMs(now: Date): { istAsLocal: Date; offsetMs: number } {
   const istAsLocal = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  return { istAsLocal, offsetMs: now.getTime() - istAsLocal.getTime() };
+  return { istAsLocal, offsetMs: now.getTime() - now.getMilliseconds() - istAsLocal.getTime() };
 }
 
 /** IST calendar-day key ("2026-07-22") — used to detect a new trading session. */

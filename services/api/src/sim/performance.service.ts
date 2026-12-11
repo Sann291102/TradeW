@@ -23,6 +23,26 @@ export interface DailyPnlBar {
   dateKey: string;
   realizedPnl: number;
   unrealizedPnl: number;
+  /** Charges paid that day — subtracted from `netPnl`, and surfaced so the
+   *  bar can be reconciled against `realizedPnl`, which is gross. Same day
+   *  figure as `DiaryEntry.charges`. */
+  charges: number;
+  /**
+   * The bar's height: realized + unrealized, LESS the day's charges.
+   *
+   * Net because the Diary row for the same day already is — a derived day's
+   * `closingValue - openingValue` is `realizedPnl - charges` — so a gross bar
+   * put a different number on the chart than the table beneath it for the
+   * very same date.
+   *
+   * Exact for a derived day (asserted in portfolio-reconciliation.spec.ts).
+   * For a SNAPSHOT day it is still not the day's net-worth change, and
+   * netting the charges does not make it so: `captureSnapshot` stores
+   * `summary.unrealizedPnl`, the whole open stock of unrealized P&L at the
+   * close, not the part that accrued that day. That is a separate defect in
+   * the snapshot's own column, not in this arithmetic, and is left alone
+   * here rather than papered over.
+   */
   netPnl: number;
 }
 export interface MonthlyReturnBar {
@@ -35,6 +55,9 @@ export interface PerformanceOverview {
   prevClose: number;
   changeAmount: number;
   changePct: number;
+  /** `PortfolioSummary.dailyPnl`, net of the day's charges — so it now moves
+   *  in step with `changeAmount` (`netWorth - prevClose`), which has always
+   *  been net. Gross, the two disagreed by the day's charges. */
   todaysPnl: number;
   overallPnl: number;
   /** Lifetime return: overallPnl as a percent of the wallet's starting
@@ -52,11 +75,23 @@ export interface PerformanceOverview {
   lossCount: number;
 }
 export interface TodayPerformance {
+  /** `PortfolioSummary.dailyPnl` — net of `todaysCharges` below, so this is
+   *  not `todaysRealizedPnl + todaysUnrealizedPnl` and is not meant to be
+   *  (that pair is gross, and `todaysUnrealizedPnl` is the whole open stock
+   *  rather than the day's move). */
   todaysPnl: number;
   todaysReturnPct: number;
   todaysTrades: number;
+  /** Gross, as the trade history prints it — `todaysCharges` is the
+   *  companion column, not a deduction already made here. */
   todaysRealizedPnl: number;
   todaysUnrealizedPnl: number;
+  /** What `todaysPnl` has netted. Read from this day's trades through
+   *  `dayTradeAggregate`, whose window is `dayBoundsUtc(istDateKey())`;
+   *  `summary.todaysCharges` asks the same question through
+   *  `startOfIstDay()`. Those are the same instant — two derivations of IST
+   *  midnight that now agree exactly, since `istOffsetMs` stopped folding
+   *  the current millisecond into its offset (see ist-time.util.ts). */
   todaysCharges: number;
   topGainer: { symbol: string; pnl: number } | null;
   topLoser: { symbol: string; pnl: number } | null;
@@ -219,7 +254,13 @@ export class PerformanceService implements OnModuleInit, OnModuleDestroy {
   /** The previous trading day's captured closingValue, or — if none exists
    *  yet (first-ever snapshot) — netWorth minus today's own dailyPnl, i.e.
    *  today's opening mark. Best-effort by construction: there is nothing
-   *  more authoritative to open a brand-new account's history from. */
+   *  more authoritative to open a brand-new account's history from.
+   *
+   *  That fallback got closer when `dailyPnl` started netting the day's
+   *  charges and counting the settled holdings' day move — it had been
+   *  understating the opening mark by both. Exact now for any day on which
+   *  no settled holding was sold; see `today()`, where the same expression
+   *  is used, for the one term still outside it. */
   private async openingValueFor(userId: string, dateKey: string, fallback: number): Promise<number> {
     const { dayKey: epochDay } = await this.epochOf(userId);
     const prior = await this.prisma.portfolioSnapshot.findFirst({
@@ -358,6 +399,16 @@ export class PerformanceService implements OnModuleInit, OnModuleDestroy {
     const dateKey = istDateKey();
     const dayAgg = await this.dayTradeAggregate(userId, dateKey);
     const movers = await this.dayMovers(userId, dateKey);
+    // `dailyPnl` now nets the day's charges AND carries the settled
+    // holdings' own move, so both terms that used to be missing from this
+    // subtraction are in it: gross, it sat a day's charges below the real
+    // opening mark, and holdings-blind, it missed their day change too.
+    //
+    // One term is still outside it — a holding SOLD today contributes its
+    // whole multi-day gain rather than the part earned today, because
+    // nothing records what it was worth at the session open. See
+    // `PortfolioSummary.dailyPnl`. So: much closer than it was, not exact,
+    // and exact for any day no settled holding was sold.
     const openingValue = round2(summary.netWorth - summary.dailyPnl);
 
     return {
@@ -449,7 +500,8 @@ export class PerformanceService implements OnModuleInit, OnModuleDestroy {
       dateKey: e.dateKey,
       realizedPnl: e.realizedPnl,
       unrealizedPnl: e.unrealizedPnl,
-      netPnl: round2(e.realizedPnl + e.unrealizedPnl),
+      charges: e.charges,
+      netPnl: round2(e.realizedPnl + e.unrealizedPnl - e.charges),
     }));
   }
 

@@ -172,6 +172,32 @@ export class PositionService {
   }
 
   /**
+   * Brokerage + statutory charges the account has paid today — the term that
+   * turns the realized figure above into what actually moved its net worth.
+   *
+   * Lives here, beside `todaysRealizedPnlForAccount`, precisely so the two
+   * share one window: `todaysWindowStart(startOfIstDay(), resetAt)`. Asked of
+   * a different service with its own idea of where the day begins, the pair
+   * could straddle the boundary and Today's P&L would net a charge against a
+   * fill it had not counted.
+   *
+   * EVERY fill, with no `realizedPnl: { not: null }` filter — an opening fill
+   * is charged too, and `executeFill` takes that charge out of cash the same
+   * way. Filtering to closing trades as the realized sum does would undercount
+   * the charges on any day that opened a position, which is the one case where
+   * a charge is paid and no P&L is realized at all. Same rule as
+   * `OrderService.lifetimeCharges`.
+   */
+  async todaysChargesForAccount(userId: string): Promise<number> {
+    const from = todaysWindowStart(startOfIstDay(), await this.walletResetAt(userId));
+    const agg = await this.prisma.trade.aggregate({
+      where: { userId, executedAt: { gte: from } },
+      _sum: { charges: true },
+    });
+    return round2(Number(agg._sum.charges ?? 0));
+  }
+
+  /**
    * The mark-to-market contribution of positions that were open when today's
    * session began and have since been flattened by a fill: nothing held now,
    * less whatever unrealized P&L they carried in.

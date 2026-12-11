@@ -31,6 +31,12 @@
  *
  *   account daily P&L = today's realized P&L (all fills, account-wide)
  *                     + Σ over open positions of (mark-to-market change today)
+ *                     - today's charges (all fills, account-wide)
+ *
+ * The charges term is there for the same reason `overallPnl` carries the
+ * lifetime one: the figure is printed beside a balance that has already had
+ * them taken out, so a gross P&L and the cash the account holds disagree by a
+ * number shown nowhere. See `PortfolioSummary.overallPnl`.
  *
  * Pure and dependency-free so the arithmetic can be asserted without a
  * database, the same reasoning as `round-trip.ts` and `order-fill.spec.ts`.
@@ -150,6 +156,19 @@ export function markToMarketChangeToday(unrealizedPnl: number, openUnrealized: n
  * for the day, NOT gathered per open position — or a position flattened today
  * drops out of the total while its order still shows the P&L in the book.
  *
+ * `todaysCharges` is subtracted, so the result is NET: what the account
+ * actually made today, which is what moved its net worth. Account-wide and
+ * over EVERY fill, opening ones included — they are charged too. It is a
+ * separate argument rather than folded into `todaysRealizedPnl` because the
+ * realized term counts closing fills only; see
+ * `PositionService.todaysChargesForAccount`.
+ *
+ * Note what this makes deliberately unequal: Σ of the open rows' own
+ * `PositionDto.dailyPnl` no longer reaches this total, and must not be used
+ * as a substitute (that is the defect above). A row's `dailyPnl` stays GROSS
+ * — a charge is paid per fill on the account, and apportioning it across rows
+ * would invent a per-row figure the trade history could not corroborate.
+ *
  * ## Why a flattened position still has to be in `markToMarketChanges`
  *
  * `Trade.realizedPnl` is measured against COST BASIS, so it is lifetime P&L,
@@ -167,8 +186,15 @@ export function markToMarketChangeToday(unrealizedPnl: number, openUnrealized: n
  * contributes nothing (it was flat at the session open, so its baseline is 0)
  * and its realized P&L stands in full. Both cases are in the spec.
  */
-export function accountDailyPnl(todaysRealizedPnl: number, markToMarketChanges: number[]): number {
-  return round2(markToMarketChanges.reduce((a, c) => a + c, todaysRealizedPnl));
+export function accountDailyPnl(
+  todaysRealizedPnl: number,
+  markToMarketChanges: number[],
+  todaysCharges = 0,
+): number {
+  // One round2 over the whole sum, not per term: rounding the charges off on
+  // their own and subtracting could move the total by a paise the ledger
+  // never saw.
+  return round2(markToMarketChanges.reduce((a, c) => a + c, todaysRealizedPnl - todaysCharges));
 }
 
 /**

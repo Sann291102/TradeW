@@ -227,6 +227,39 @@ export class OrderService {
     });
   }
 
+  /**
+   * Every rupee of brokerage/statutory charge this account has paid, since
+   * its last reset.
+   *
+   * Charges leave `cashBalance` (see `executeFill`'s wallet update and
+   * `HoldingsService.sell`) but are deliberately NOT folded into
+   * `PaperWallet.realizedPnl`, which stays GROSS — the schema spells the
+   * ledger identity out on `PaperWallet.cashBalance` itself:
+   *
+   *     cashBalance = startingBalance + realizedPnl - marginUsed - lifetime charges
+   *
+   * So any screen that reports P&L against the balance needs the subtracted
+   * term by name. Read from the trades rather than inferred as the leftover
+   * of that identity, so a ledger drift shows up as a disagreement instead
+   * of being silently relabelled as a charge.
+   *
+   * Clamped to the wallet's `resetAt` for the same reason every other
+   * lifetime figure is (see `PerformanceService.epochOf` and
+   * `todaysWindowStart`): a reset restores the capital but keeps the trade
+   * rows, so pre-reset charges belong to the account that was closed.
+   */
+  async lifetimeCharges(userId: string): Promise<number> {
+    const wallet = await this.prisma.paperWallet.findUnique({
+      where: { userId },
+      select: { resetAt: true },
+    });
+    const agg = await this.prisma.trade.aggregate({
+      where: { userId, ...(wallet?.resetAt ? { executedAt: { gte: wallet.resetAt } } : {}) },
+      _sum: { charges: true },
+    });
+    return Math.round(Number(agg._sum.charges ?? 0) * 100) / 100;
+  }
+
   async placeOrder(userId: string, input: PlaceOrderInput): Promise<Order> {
     if (!Number.isInteger(input.quantity) || input.quantity <= 0) {
       throw new BadRequestException('Quantity must be a positive integer');

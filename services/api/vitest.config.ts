@@ -162,6 +162,19 @@ export default defineConfig({
       // rows that could not see all of the day's fills. These drive the real
       // services against a stub Prisma and assert the `where` clauses.
       'src/sim/daily-pnl-wiring.spec.ts',
+      // The IST day boundary Today's P&L is measured over — it has to be the
+      // same instant for both of summary()'s window queries.
+      'src/sim/ist-time.spec.ts',
+      // Where a settled holding's day change gets its session-open mark,
+      // now that Today's P&L is summed from it.
+      'src/sim/holdings-day-change.spec.ts',
+      // Overall P&L against Available Balance. The same class of defect one
+      // tile along: `PaperWallet.realizedPnl` is GROSS of charges while
+      // `cashBalance` has them taken out, so `realized + unrealized` printed a
+      // P&L the balance beside it contradicted — by exactly the charges the
+      // account had paid, a figure shown nowhere on the page. Pins the
+      // identity `netWorth === startingBalance + overallPnl`.
+      'src/sim/portfolio-reconciliation.spec.ts',
       // …and WHICH PRICE that figure measures today's move against. The
       // session-open mark used to be the price of the day's first fill, which
       // is not a session-open price: a position carried in and closed by one
