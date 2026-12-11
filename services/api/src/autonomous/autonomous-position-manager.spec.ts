@@ -229,6 +229,71 @@ describe('exits', () => {
   });
 });
 
+/**
+ * MFE — the mark the exit is judged against.
+ *
+ * `manage()` returns from the square-off, stop and target branches before the
+ * ratchet runs, so the exit tick's price is the one price that never reaches
+ * `highWaterPrice`. Reading that mark straight into MFE wrote a real record
+ * that could not be true: a trade sold at 354.25 whose "best price reached"
+ * was stored as 348.45. Nothing financial depended on it — the point of MFE
+ * is to say how much of the move the exit actually captured, and an MFE that
+ * cannot see the exit always says "all of it".
+ */
+describe('MFE is measured against the price the trade actually exited at', () => {
+  it('takes the exit price when the position closed above its stored high-water mark', async () => {
+    // Entry 79, target 109, high-water still at the entry because no manage
+    // pass ran between the fill and the gap through the target.
+    const h = harness({ ltp: 112, exitFill: 112 });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].exitReason).toBe('TARGET');
+    expect(Number(h.updates[0].mfePrice)).toBe(112);
+    // risk = |79 − 69| = 10; (112 − 79) / 10 = 3.3R in favour.
+    expect(Number(h.updates[0].mfeR)).toBeCloseTo(3.3, 3);
+  });
+
+  it('never records an MFE worse than the exit price', async () => {
+    const h = harness({ ltp: 112, exitFill: 112 });
+    await h.service.manageAll(NOW);
+    expect(Number(h.updates[0].mfePrice)).toBeGreaterThanOrEqual(Number(h.updates[0].exitPrice));
+  });
+
+  it('keeps the stored mark when the trade ran further than where it exited', async () => {
+    // Ran to 120, trailed out at 114. The high-water mark is the better
+    // measurement here and the exit price must not drag it back down.
+    const h = harness({
+      trades: [openTrade({ currentStop: 114, highWaterPrice: 120, trailActivated: true })],
+      ltp: 114,
+      exitFill: 114,
+    });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].exitReason).toBe('TRAIL');
+    expect(Number(h.updates[0].mfePrice)).toBe(120);
+  });
+
+  it('measures a SHORT in its own direction — favourable is DOWN', async () => {
+    const h = harness({
+      trades: [openTrade({ direction: 'short', initialStop: 89, initialTarget: 49, currentStop: 89 })],
+      ltp: 45,
+      exitFill: 45,
+    });
+    await h.service.manageAll(NOW);
+
+    expect(h.updates[0].exitReason).toBe('TARGET');
+    expect(Number(h.updates[0].mfePrice)).toBe(45);
+    // risk = |79 − 89| = 10; (79 − 45) / 10 = 3.4R in favour.
+    expect(Number(h.updates[0].mfeR)).toBeCloseTo(3.4, 3);
+  });
+
+  it('leaves the row’s own high-water mark agreeing with the MFE it wrote', async () => {
+    const h = harness({ ltp: 112, exitFill: 112 });
+    await h.service.manageAll(NOW);
+    expect(Number(h.updates[0].highWaterPrice)).toBe(Number(h.updates[0].mfePrice));
+  });
+});
+
 describe('it fails safe', () => {
   it('holds rather than exiting when the contract cannot be priced', async () => {
     // An exit at a made-up price is worse than a late one.

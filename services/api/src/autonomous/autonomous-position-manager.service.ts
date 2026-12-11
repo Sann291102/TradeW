@@ -518,8 +518,31 @@ export class AutonomousPositionManagerService {
     // slippage, and folding it away would flatter every result.
     const realizedR = initialRisk > 0 ? Math.round((move / initialRisk) * 1000) / 1000 : null;
 
-    const mfePrice = Number(trade.highWaterPrice ?? entry);
-    const mfeMove = trade.direction === 'long' ? mfePrice - entry : entry - mfePrice;
+    // ---- The exit tick ratchets the high-water mark before MFE reads it ----
+    //
+    // `manage()` checks square-off, stop and target and RETURNS from each —
+    // all three branches sit above the ratchet further down, so the one price
+    // never folded into `highWaterPrice` is the price that actually closed the
+    // position. Reading the stored mark alone therefore wrote records that
+    // cannot be true of any trade: NIFTY:20261215:25950:CE exited at TARGET
+    // 354.25 on 2026-12-08 with its MFE stored as 348.45 — a "best price
+    // reached" below a price the position demonstrably reached, since it was
+    // sold there.
+    //
+    // Nothing financial moved: P&L, realised R and charges are all computed
+    // from `exitPrice` above and never from this. What it corrupts is the
+    // judgement of the exit — MFE is how far the trade ran in favour, so an
+    // MFE blind to the exit makes every target hit and every trailing stop
+    // look as though it captured the whole move, which is precisely the
+    // measurement that is supposed to say otherwise.
+    //
+    // `advanceHighWater` rather than a bare `Math.max` so "which way is
+    // favourable" has one definition shared with the ratchet; it can only
+    // move the mark further in favour, so the expiry path's settlement price
+    // cannot drag it back.
+    const direction = trade.direction === 'long' ? 'long' : 'short';
+    const mfePrice = advanceHighWater(direction, Number(trade.highWaterPrice ?? entry), exitPrice, exitPrice);
+    const mfeMove = direction === 'long' ? mfePrice - entry : entry - mfePrice;
 
     await this.prisma.autonomousTrade.update({
       where: { id: trade.id },
@@ -534,6 +557,10 @@ export class AutonomousPositionManagerService {
         realizedR: realizedR == null ? null : new Prisma.Decimal(realizedR),
         mfePrice: new Prisma.Decimal(mfePrice),
         mfeR: initialRisk > 0 ? new Prisma.Decimal(Math.round((mfeMove / initialRisk) * 1000) / 1000) : null,
+        // Kept in step with the mark MFE was taken from. They are the same
+        // measurement, and a closed row whose two copies of it disagree is
+        // the next version of the bug above.
+        highWaterPrice: new Prisma.Decimal(mfePrice),
         holdingSeconds: trade.entryAt ? Math.round((now.getTime() - trade.entryAt.getTime()) / 1000) : null,
         lastManagedAt: now,
       },
