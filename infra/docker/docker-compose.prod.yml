@@ -148,6 +148,10 @@ services:
     environment:
       NODE_ENV: production
       PORT: '4020'
+      # Pinned here because main.ts reads MARKET_DATA_PORT before PORT, and a
+      # .env.prod copied from .env.example carries the LOCAL default (4021, since
+      # 4020 is the assistant on a dev machine). `environment` beats `env_file`.
+      MARKET_DATA_PORT: '4020'
       HOST: 0.0.0.0
     expose: ['4020']
     depends_on:
