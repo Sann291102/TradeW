@@ -1,5 +1,6 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Instrument, InstrumentType } from '@prisma/client';
+import { isVenueOpen, type MarketVenue } from '@tradew/market-data';
 import { PrismaService } from '../prisma/prisma.service';
 import { classifyFeedHealth, type FeedHealthRead } from './feed-health';
 import { istDayKey } from './ist-time.util';
@@ -274,8 +275,20 @@ export class MarketPriceService {
    * bridge is unreachable or no quote carries a stamp. `assessFreshness`
    * treats unknown age as a FAILURE, so a monitoring gap refuses the trade
    * rather than silently passing it.
+   *
+   * ## `venue`, for an instrument that does not trade on NSE hours
+   *
+   * Called with no venue (every existing caller) the answer is unchanged:
+   * index ticks and the bridge's NSE-wide session flag. Called with `'MCX'` it
+   * answers for MCX: the newest COMMODITY tick, and MCX's own session hours
+   * from `venue-session.ts`. Without this an MCX contract after 15:30 IST was
+   * judged on NSE index ticks that had stopped and on an NSE clock that had
+   * closed, and was refused as stale while its own market was trading.
    */
-  async feedFreshness(): Promise<{ quotedAt: Date | null; marketOpen: boolean; instruments: number }> {
+  async feedFreshness(
+    venue?: MarketVenue,
+    now: Date = new Date(),
+  ): Promise<{ quotedAt: Date | null; marketOpen: boolean; instruments: number }> {
     let snapshot: BridgeSnapshot;
     try {
       snapshot = await this.getSnapshot();
@@ -284,8 +297,10 @@ export class MarketPriceService {
       return { quotedAt: null, marketOpen: false, instruments: 0 };
     }
 
+    const mcx = venue === 'MCX';
+    const quotes = (mcx ? snapshot.commodities : snapshot.indices) ?? [];
     let newest: number | null = null;
-    for (const quote of snapshot.indices ?? []) {
+    for (const quote of quotes) {
       if (!quote.updatedAt) continue;
       const at = Date.parse(quote.updatedAt);
       if (Number.isNaN(at)) continue;
@@ -294,8 +309,8 @@ export class MarketPriceService {
 
     return {
       quotedAt: newest == null ? null : new Date(newest),
-      marketOpen: snapshot.marketOpen,
-      instruments: snapshot.indices?.length ?? 0,
+      marketOpen: mcx ? isVenueOpen('MCX', now) : snapshot.marketOpen,
+      instruments: quotes.length,
     };
   }
 

@@ -191,7 +191,12 @@ export function authorizeAccount(input: AccountAuthorizationInput): AccountAutho
       : `Refused: ${input.symbol} is not in the permitted market list (${input.allowedSymbols.join(', ')}).`,
   );
 
-  const agentOk = input.allowedAgents.includes(input.agent);
+  // Case-insensitive, on purpose. `splitEnv` upper-cases
+  // PAPER_EXECUTION_ALLOWED_AGENTS (it was written for symbols), while agent
+  // names are stored lower-case — so an exact comparison refused EVERY agent the
+  // moment a deployment set the variable, the listed ones included. Comparing
+  // folded strings can only admit an agent the list actually names.
+  const agentOk = input.allowedAgents.some((a) => a.toLowerCase() === input.agent.toLowerCase());
   push(
     'agent-allowed',
     'Agent allowed',

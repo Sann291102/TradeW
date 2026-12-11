@@ -40,11 +40,14 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PREMIUM_RR_FLOOR, type TradeCandidate } from '@tradew/strategy-core';
+import { tradableSpec } from '@tradew/market-data';
 import { composeTradeReason, type TradeOrigin } from './trade-reason';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrderService } from '../sim/order.service';
 import { MarketPriceService } from '../sim/market-price.service';
 import { assessFreshness } from '../paper-execution/execution-freshness';
+import { ExecutionControlService } from '../paper-execution/execution-control.service';
+import { ExecutionAccountService } from '../paper-execution/execution-account.service';
 import { AUTONOMOUS_AGENT } from '../paper-execution/execution-ownership';
 import { evaluatePolicy } from '../paper-execution/execution-policy';
 import { computeDailyDrawdown, computeExposure } from '../paper-execution/execution-drawdown';
@@ -83,6 +86,21 @@ export const MAX_ENTRY_DRIFT_R = 0.25;
 export type ExecutionRefusal =
   | 'execution-disabled'
   | 'no-plan'
+  /**
+   * The instrument is priced outside the Dhan bridge (BTCUSDT on Binance). The
+   * paper OMS resolves and fills only through `MarketPriceService`, which is
+   * Dhan-only, so such an order could never be priced. Refused up front, by
+   * name, instead of surfacing later as an `instrument-unresolvable` that reads
+   * like a data outage.
+   */
+  | 'unsupported-instrument'
+  /** The operator's global halt (`ExecutionControlService`) is on. */
+  | 'execution-halted'
+  /**
+   * `ExecutionAccountService.authorize()` refused the profile's account: the
+   * same consent, scope and allowlist check every Sentinel profile passes.
+   */
+  | 'account-unauthorized'
   | 'already-executed'
   | 'symbol-already-open'
   | 'no-profile'
@@ -123,6 +141,11 @@ export class AutonomousExecutionService {
     private readonly orders: OrderService,
     private readonly marketPrice: MarketPriceService,
     private readonly contracts: ContractSelectorService,
+    // The two operator controls Path A has always obeyed. Path B placed orders
+    // without either until 2026-12-11; both are re-read on every call, never
+    // cached, because a cached halt or consent is one that outlives its change.
+    private readonly control: ExecutionControlService,
+    private readonly accounts: ExecutionAccountService,
   ) {}
 
   /**
@@ -176,6 +199,36 @@ export class AutonomousExecutionService {
     if (!candidate.plan || !candidate.accepted) {
       return refuse('no-plan', 'Only an accepted candidate carrying a complete plan may be executed.');
     }
+
+    // ---- 0b. Can the paper OMS price this instrument at all? ---------------
+    const spec = tradableSpec(candidate.symbol);
+    if (spec && spec.quoteSource !== 'dhan') {
+      const detail =
+        `${candidate.symbol} is quoted from ${spec.quoteSource} (${spec.venue}). The paper OMS prices and ` +
+        `fills only through the Dhan bridge, so this instrument is not supported for execution. The ` +
+        `candidate is still journalled and its outcome still tracked.`;
+      check('instrument-supported', false, detail);
+      return refuse('unsupported-instrument', detail);
+    }
+    check('instrument-supported', true, `${candidate.symbol} is priced through the Dhan bridge.`);
+
+    // ---- 0c. The operator's global halt -------------------------------------
+    //
+    // Read before anything touches the market, and on every call. A failed
+    // read THROWS rather than defaulting to "not halted": the observer records
+    // that as `execution-error` and no order is placed, which is the safe way
+    // for a kill switch to fail.
+    const control = await this.control.state();
+    if (control.entriesHalted) {
+      const detail =
+        `Execution is halted by ${control.haltedBy ?? 'an operator'}` +
+        (control.haltedAt ? ` since ${control.haltedAt}` : '') +
+        (control.reason ? `: ${control.reason}` : '.') +
+        ' No new entry may be opened; open positions remain managed.';
+      check('execution-halt', false, detail);
+      return refuse('execution-halted', detail);
+    }
+    check('execution-halt', true, 'Execution is not halted.');
 
     // ---- 1. Has this candidate already been executed? ----------------------
     const existing = await this.prisma.autonomousTrade.findUnique({
@@ -251,6 +304,29 @@ export class AutonomousExecutionService {
     }
     check('profile-armed', true, `Trading account ${profile.accountUserId} via profile ${profile.name}.`);
 
+    // ---- 2b. Is this account authorized for agent paper trading? ------------
+    //
+    // The same check Path A runs: environment is PAPER, the declared scope
+    // matches the account's real shape, a USER_PAPER account holder consented,
+    // a wallet exists, and the agent and symbol are on the allowlists.
+    const auth = await this.accounts.authorize({
+      environment: profile.environment,
+      accountScope: profile.accountScope,
+      accountUserId: profile.accountUserId,
+      symbol: profile.symbol,
+      agent: profile.agent,
+    });
+    if (!auth.authorized) {
+      const failed = auth.checks.find((c) => !c.passed);
+      const detail =
+        `Account authorization refused${failed ? ` [${failed.id}]` : ''}: ` +
+        (auth.reason ?? 'Account authorization failed.');
+      for (const c of auth.checks) checks.push({ id: `account:${c.id}`, passed: c.passed, detail: c.detail });
+      check('account-authorized', false, detail);
+      return refuse('account-unauthorized', detail);
+    }
+    check('account-authorized', true, `Account authorized (${profile.accountScope}).`);
+
     // ---- 3. The tradable contract, and the PREMIUM floor in ITS price space -
     const resolved = await this.contracts.resolve(candidate.symbol, candidate.plan, now);
     if (!resolved.ok) {
@@ -296,7 +372,9 @@ export class AutonomousExecutionService {
     check('instrument', true, `${contract.tradedSymbol} lot ${instrument.lotSize}, ltp ${price.ltp}.`);
 
     // ---- 5. Is the feed ALIVE, and the venue open? -------------------------
-    const feed = await this.marketPrice.feedFreshness();
+    // Judged on the candidate's OWN venue: an MCX contract is fresh and open on
+    // MCX ticks and MCX hours, not on NSE index ticks and the NSE clock.
+    const feed = await this.marketPrice.feedFreshness(spec?.venue, now);
     const freshness = assessFreshness({
       now,
       quotedAt: feed.quotedAt,

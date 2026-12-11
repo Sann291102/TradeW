@@ -9,6 +9,13 @@ export interface WalletResetResult {
   clearedHoldings: number;
 }
 
+/**
+ * The autonomous brain's agent name, as stamped on its orders and profiles.
+ * Kept as a literal here because SimModule imports nothing from the execution
+ * modules (that arrow runs one way); `execution-ownership.ts` is the source.
+ */
+const AUTONOMOUS_AGENT = 'autonomous-brain';
+
 const RESTING_STATUSES = ['PENDING', 'OPEN', 'TRIGGER_PENDING', 'PARTIALLY_FILLED'] as const;
 
 /**
@@ -29,8 +36,8 @@ const RESTING_STATUSES = ['PENDING', 'OPEN', 'TRIGGER_PENDING', 'PARTIALLY_FILLE
  *
  * ## One refusal
  *
- * If a Sentinel agent is holding a position on this account, the reset is
- * refused. Zeroing the OMS position underneath the agent would leave its
+ * If a Sentinel agent or the autonomous brain is holding a position on this
+ * account, the reset is refused. Zeroing the OMS position underneath the agent would leave its
  * managed position and trade journal pointing at nothing, and the agent would
  * never record the outcome its calibration learns from. The caller is told to
  * let the agent close first (or exit it) — a clear, recoverable answer.
@@ -51,6 +58,35 @@ export class WalletResetService {
       if (agentHolding > 0) {
         throw new ConflictException(
           'A Sentinel agent is holding a position on this account. Let it close (or exit it) before resetting your balance.',
+        );
+      }
+      // The autonomous brain (Path B) keeps its positions in AutonomousTrade, not
+      // ExecutionPosition, so the check above never saw them: a reset would zero
+      // the OMS position under a trade the brain is still managing, and its next
+      // exit would sell what the account no longer holds. AutonomousTrade has no
+      // userId, so the account is found two ways: trades whose entry order this
+      // account placed, and claimed-but-unordered PENDING trades on a symbol this
+      // account's autonomous profile trades.
+      const brainOrders = await tx.order.findMany({
+        where: { userId, placedByAgent: AUTONOMOUS_AGENT },
+        select: { id: true },
+      });
+      const brainProfiles = await tx.executionProfile.findMany({
+        where: { accountUserId: userId, agent: AUTONOMOUS_AGENT },
+        select: { symbol: true },
+      });
+      const brainHolding = await tx.autonomousTrade.count({
+        where: {
+          positionStatus: { in: ['OPEN', 'PENDING'] },
+          OR: [
+            { entryOrderId: { in: brainOrders.map((o) => o.id) } },
+            { entryOrderId: null, symbol: { in: brainProfiles.map((p) => p.symbol) } },
+          ],
+        },
+      });
+      if (brainHolding > 0) {
+        throw new ConflictException(
+          'The autonomous agent is holding a position on this account. Let it close (or flatten it) before resetting your balance.',
         );
       }
       const resetAt = new Date();

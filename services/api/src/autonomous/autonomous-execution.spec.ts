@@ -163,13 +163,40 @@ function harness(over: Record<string, unknown> = {}) {
     resolve: vi.fn(async () => (over.contract as unknown) ?? goodContract),
   };
 
+  // The operator's halt. Default: running. `over.halted` turns it on;
+  // `over.haltThrows` makes the read itself fail.
+  const control = {
+    state: vi.fn(async () => {
+      if (over.haltThrows) throw new Error('database unavailable');
+      return over.halted
+        ? { entriesHalted: true, reason: 'operator test', haltedBy: 'ops', haltedAt: NOW.toISOString(), updatedAt: NOW.toISOString() }
+        : { entriesHalted: false, reason: null, haltedBy: null, haltedAt: null, updatedAt: null };
+    }),
+  };
+
+  // Account authorization. Default: authorized. `over.unauthorized` refuses it
+  // with the same shape `authorizeAccount` returns.
+  const accounts = {
+    authorize: vi.fn(async () =>
+      over.unauthorized
+        ? {
+            authorized: false,
+            reason: 'Agent autonomous-brain is not on the allowlist.',
+            checks: [{ id: 'agent-allowed', label: 'Agent allowed', passed: false, detail: 'not allowlisted' }],
+          }
+        : { authorized: true, reason: null, checks: [] },
+    ),
+  };
+
   const service = new AutonomousExecutionService(
     prisma as never,
     orders as never,
     marketPrice as never,
     contracts as never,
+    control as never,
+    accounts as never,
   );
-  return { service, prisma, orders, marketPrice, contracts, created, placed };
+  return { service, prisma, orders, marketPrice, contracts, control, accounts, created, placed };
 }
 
 beforeEach(() => {
@@ -509,5 +536,86 @@ describe('one open position per symbol', () => {
         where: expect.objectContaining({ positionStatus: 'OPEN' }),
       }),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1 (2026-12-11): Path B obeys the same operator controls as Path A.
+// ---------------------------------------------------------------------------
+
+describe('the global halt', () => {
+  it('refuses every entry while halted, before any market call, and places nothing', async () => {
+    const h = harness({ halted: true });
+    const out = await h.service.execute('cand-1', candidate(), 'agent', NOW);
+    expect(out.executed).toBe(false);
+    expect(out.refusal).toBe('execution-halted');
+    expect(out.detail).toMatch(/halted by ops/);
+    expect(h.placed).toEqual([]);
+    expect(h.created).toEqual([]);
+    expect(h.contracts.resolve).not.toHaveBeenCalled();
+    expect(h.marketPrice.getPrice).not.toHaveBeenCalled();
+    expect(out.checks.find((c) => c.id === 'execution-halt')?.passed).toBe(false);
+  });
+
+  it('fails closed when the halt cannot be read: the error propagates and no order is placed', async () => {
+    const h = harness({ haltThrows: true });
+    await expect(h.service.execute('cand-1', candidate(), 'agent', NOW)).rejects.toThrow('database unavailable');
+    expect(h.placed).toEqual([]);
+    expect(h.created).toEqual([]);
+  });
+
+  it('re-reads the halt on every call (never cached)', async () => {
+    const h = harness();
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
+    await h.service.execute('cand-2', candidate(), 'agent', NOW);
+    expect(h.control.state).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('account authorization', () => {
+  it('refuses an unauthorized account, records the failing check, and places nothing', async () => {
+    const h = harness({ unauthorized: true });
+    const out = await h.service.execute('cand-1', candidate(), 'agent', NOW);
+    expect(out.executed).toBe(false);
+    expect(out.refusal).toBe('account-unauthorized');
+    expect(out.detail).toMatch(/\[agent-allowed\]/);
+    expect(h.placed).toEqual([]);
+    expect(h.created).toEqual([]);
+    expect(out.checks.some((c) => c.id === 'account:agent-allowed' && !c.passed)).toBe(true);
+  });
+
+  it('authorizes against the armed profile, not the candidate', async () => {
+    const h = harness();
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
+    expect(h.accounts.authorize).toHaveBeenCalledWith(
+      expect.objectContaining({ environment: 'PAPER', accountUserId: 'u1' }),
+    );
+  });
+});
+
+describe('instruments the paper OMS cannot price', () => {
+  it('refuses BTCUSDT up front with a clear unsupported-instrument reason', async () => {
+    const h = harness();
+    const out = await h.service.execute('cand-1', candidate({ symbol: 'BTCUSDT', market: 'CRYPTO' }), 'agent', NOW);
+    expect(out.executed).toBe(false);
+    expect(out.refusal).toBe('unsupported-instrument');
+    expect(out.detail).toMatch(/BTCUSDT is quoted from binance/);
+    expect(h.placed).toEqual([]);
+    expect(h.marketPrice.resolveInstrument).not.toHaveBeenCalled();
+    expect(h.control.state).not.toHaveBeenCalled();
+  });
+});
+
+describe('venue-aware freshness', () => {
+  it('judges a GOLD (MCX) candidate on MCX ticks and hours', async () => {
+    const h = harness();
+    await h.service.execute('cand-1', candidate({ symbol: 'GOLD', market: 'GOLD' }), 'agent', NOW);
+    expect(h.marketPrice.feedFreshness).toHaveBeenCalledWith('MCX', NOW);
+  });
+
+  it('judges a NIFTY candidate on the NSE feed', async () => {
+    const h = harness();
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
+    expect(h.marketPrice.feedFreshness).toHaveBeenCalledWith('NSE', NOW);
   });
 });

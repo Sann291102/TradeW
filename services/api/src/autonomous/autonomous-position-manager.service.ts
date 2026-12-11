@@ -58,7 +58,21 @@ export type AutonomousExitReason =
   // brain decided — it is the reconciliation of a row against a position the
   // platform's own square-off sweep had already settled. See
   // `closeExpiredContract`.
-  | 'EXPIRY';
+  | 'EXPIRY'
+  // Closed on an operator's flatten instruction (`flattenAll`), not on a market
+  // condition. Never produced by `manageOne`, so an operator flatten cannot be
+  // confused with a stop or a target in the journal — the same rule Path A's
+  // `KILL_SWITCH` follows.
+  | 'KILL_SWITCH';
+
+export interface AutonomousFlattenResult {
+  requested: number;
+  flattened: number;
+  /** Positions left OPEN because they could not be priced — never closed at a guess. */
+  held: number;
+  errors: number;
+  positions: { tradeId: string; tradedSymbol: string; outcome: 'flattened' | 'held' | 'error'; detail: string }[];
+}
 
 /**
  * The expiry DATE of a contract, as a `YYYY-MM-DD` string.
@@ -142,6 +156,96 @@ export class AutonomousPositionManagerService {
    * finds its positions on the first tick.
    */
   async manageAll(now: Date = new Date()): Promise<ManageSummary> {
+    return this.serialized(() => this.manageAllNow(now));
+  }
+
+  /**
+   * One pass at a time, in this process. `manageAll` (the observer's tick) and
+   * `flattenAll` (an operator request) both close positions through `close`,
+   * which has no atomic claim of its own; running them one after the other
+   * means a flatten that lands mid-pass waits for the pass, re-reads the rows,
+   * and never sells a position the pass has just exited.
+   */
+  private queue: Promise<unknown> = Promise.resolve();
+  private serialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Close every OPEN autonomous position now, on an operator's instruction.
+   *
+   * The Path B half of the console's flatten: Path A's `PositionManagerService.
+   * flatten` only ever saw `ExecutionPosition`. Each position goes through the
+   * SAME `close` the manager uses — the same never-sell-what-is-not-held check,
+   * the same OMS, the same realised-P&L arithmetic — stamped `KILL_SWITCH`.
+   *
+   * A position that cannot be priced is HELD and reported, not closed at a made-
+   * up price; the manager keeps trying it on every tick. `profileId` limits the
+   * flatten to that profile: an autonomous profile flattens its own symbol, any
+   * other profile (a Sentinel one) has no autonomous positions to flatten.
+   */
+  async flattenAll(args: {
+    operator: string;
+    reason?: string | null;
+    profileId?: string;
+    now?: Date;
+  }): Promise<AutonomousFlattenResult> {
+    return this.serialized(async () => {
+      const now = args.now ?? new Date();
+      const empty: AutonomousFlattenResult = { requested: 0, flattened: 0, held: 0, errors: 0, positions: [] };
+      let symbol: string | undefined;
+      if (args.profileId) {
+        const profile = await this.prisma.executionProfile.findUnique({
+          where: { id: args.profileId },
+          select: { agent: true, symbol: true },
+        });
+        if (!profile || profile.agent !== AUTONOMOUS_AGENT) return empty;
+        symbol = profile.symbol;
+      }
+      const open = await this.prisma.autonomousTrade.findMany({
+        where: { positionStatus: 'OPEN', ...(symbol ? { symbol } : {}) },
+        orderBy: { entryAt: 'asc' },
+      });
+      const result: AutonomousFlattenResult = { ...empty, requested: open.length, positions: [] };
+      if (open.length === 0) return result;
+
+      const trimmed = args.reason?.trim();
+      const detail =
+        `Operator flatten by ${args.operator}` + (trimmed ? `: ${trimmed}` : '.') +
+        ' Closed on instruction, not on a market condition.';
+      this.logger.warn(`KILL SWITCH: flattening ${open.length} autonomous position(s) on ${args.operator}'s instruction.`);
+
+      for (const trade of open) {
+        try {
+          const instrument = await this.marketPrice.resolveInstrument(trade.tradedSymbol);
+          const price = await this.marketPrice.getPrice(instrument);
+          if (!Number.isFinite(price.ltp) || price.ltp <= 0) {
+            result.held += 1;
+            result.positions.push({
+              tradeId: trade.id,
+              tradedSymbol: trade.tradedSymbol,
+              outcome: 'held',
+              detail: `No usable price (${price.ltp}); left OPEN and still managed rather than closed at a guess.`,
+            });
+            continue;
+          }
+          await this.close(trade, instrument.id, price.ltp, 'KILL_SWITCH', now, detail);
+          result.flattened += 1;
+          result.positions.push({ tradeId: trade.id, tradedSymbol: trade.tradedSymbol, outcome: 'flattened', detail: `Closed at ${price.ltp}.` });
+        } catch (err) {
+          result.errors += 1;
+          const message = err instanceof Error ? err.message : String(err);
+          this.logger.error(`flatten ${trade.id} failed: ${message}`);
+          result.positions.push({ tradeId: trade.id, tradedSymbol: trade.tradedSymbol, outcome: 'error', detail: message });
+        }
+      }
+      return result;
+    });
+  }
+
+  private async manageAllNow(now: Date): Promise<ManageSummary> {
     const open = await this.prisma.autonomousTrade.findMany({
       where: { positionStatus: 'OPEN' },
       orderBy: { entryAt: 'asc' },

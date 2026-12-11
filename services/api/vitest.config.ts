@@ -70,6 +70,9 @@ export default defineConfig({
       // database rather than from memory. Also asserts structurally that the
       // manager cannot re-derive a setup mid-trade.
       'src/autonomous/autonomous-position-manager.spec.ts',
+      // Path B obeys the halt, account authorization, flatten and wallet-reset
+      // guard — against a real database. Skips without TEST_DATABASE_URL.
+      'src/autonomous/autonomous-safety.db.spec.ts',
       // Backtesting. The money suite pins the identity that makes a result
       // trustworthy — gross - fees - slippage = net, on every trade — plus the
       // pessimistic fill rules (stop before target within a bar, a gap fills at
@@ -203,6 +206,7 @@ export default defineConfig({
       // The 503 contract the Sentinel empty state reads.
       'src/sentinel/sentinel-fault-relay.spec.ts',
       'src/sim/wallet-reset.spec.ts',
+      'src/sim/market-price-venue.spec.ts',
       // Position Management "Convert product type" merge math.
       'src/sim/position-convert.spec.ts',
       // …and the session-open baseline that conversion used to throw away.
