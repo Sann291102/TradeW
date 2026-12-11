@@ -826,6 +826,14 @@ describe('PENDING recovery', () => {
     expect(h.audits[0]).toMatchObject({ metadata: expect.objectContaining({ linkedNow: true }) });
   });
 
+  it('never fails a claim it could not search for (no instrument recorded)', async () => {
+    const h = harness({ trades: [], pending: [pendingTrade({ instrumentId: null })] });
+    const summary = await h.service.manageAll(NOW);
+    expect(summary.recovered).toBe(0);
+    expect(h.updates).toEqual([]);
+    expect(h.errors.join('\n')).toMatch(/Left PENDING for an operator/);
+  });
+
   it('leaves a trade whose order is still resting alone', async () => {
     const h = harness({
       trades: [],

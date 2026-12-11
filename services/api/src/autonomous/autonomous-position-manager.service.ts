@@ -338,6 +338,17 @@ export class AutonomousPositionManagerService {
         },
       });
 
+    if (!orderId && (!profile || !trade.instrumentId)) {
+      // Without the account or the contract the orphan-order search above could
+      // not run, so "no order" is unproven. Failing it would free the symbol for
+      // a second entry while an unseen order may exist: left for an operator.
+      this.logger.error(
+        `PENDING ${trade.id} (${trade.tradedSymbol}) cannot be reconciled: ` +
+          `${!profile ? 'no autonomous profile for ' + trade.symbol : 'no instrumentId on the trade'}. Left PENDING for an operator.`,
+      );
+      return false;
+    }
+
     if (!orderId) {
       const reason = 'recovered: no entry order was ever placed for this claim (process stopped between claim and order).';
       await this.prisma.autonomousTrade.update({
