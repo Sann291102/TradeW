@@ -2,7 +2,7 @@ import { ConflictException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import { WalletResetService } from './wallet-reset.service';
 
-function fakePrisma(agentPositions: number) {
+function fakePrisma(agentPositions: number, brainPositions = 0) {
   const calls: Record<string, unknown[]> = {};
   const record = (name: string, count: number) =>
     vi.fn(async (arg: unknown) => {
@@ -11,7 +11,9 @@ function fakePrisma(agentPositions: number) {
     });
   const tx = {
     executionPosition: { count: vi.fn(async () => agentPositions) },
-    order: { updateMany: record('order', 2) },
+    order: { updateMany: record('order', 2), findMany: vi.fn(async () => [{ id: 'brain-order-1' }]) },
+    executionProfile: { findMany: vi.fn(async () => [{ symbol: 'BANKNIFTY' }]) },
+    autonomousTrade: { count: vi.fn(async () => brainPositions) },
     position: { updateMany: record('position', 3) },
     holding: { updateMany: record('holding', 1) },
     paperWallet: {
@@ -54,5 +56,13 @@ describe('WalletResetService', () => {
     await expect(new WalletResetService(prisma as never).reset('u1')).rejects.toBeInstanceOf(ConflictException);
     expect(calls.wallet).toBeUndefined();
     expect(calls.order).toBeUndefined();
+  });
+
+  it('refuses while the autonomous brain (Path B) is holding a position, and changes nothing', async () => {
+    const { prisma, calls } = fakePrisma(0, 1);
+    await expect(new WalletResetService(prisma as never).reset('u1')).rejects.toThrow(/autonomous agent/);
+    expect(calls.wallet).toBeUndefined();
+    expect(calls.order).toBeUndefined();
+    expect(calls.position).toBeUndefined();
   });
 });

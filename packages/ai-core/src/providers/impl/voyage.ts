@@ -13,7 +13,7 @@ export class VoyageEmbeddingProvider implements EmbeddingProvider {
   readonly name = 'voyage';
   readonly dimensions: number;
   private baseUrl: string;
-  private model: string;
+  readonly model: string;
 
   constructor(private config: VoyageConfig) {
     this.baseUrl = (config.baseUrl ?? 'https://api.voyageai.com').replace(/\/$/, '');

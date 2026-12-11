@@ -1,4 +1,10 @@
-import { BadGatewayException, BadRequestException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadGatewayException,
+  BadRequestException,
+  GatewayTimeoutException,
+  Injectable,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
 /**
@@ -15,6 +21,15 @@ import { PrismaService } from '../prisma/prisma.service';
  * account summary here — tables `services/api` owns — and passes them along
  * with each call.
  */
+/**
+ * Ceilings on calls to Sentinel. These calls had none before 2026-12-11: a
+ * Sentinel that accepted the connection and stalled held the trader's request
+ * open indefinitely. A reasoning call runs an LLM, so the ceiling is generous;
+ * it exists to end a hang, not to rush an answer.
+ */
+const REQUEST_TIMEOUT_MS = Number(process.env.SENTINEL_INTELLIGENCE_TIMEOUT_MS ?? 90_000);
+const REINDEX_TIMEOUT_MS = Number(process.env.SENTINEL_REINDEX_TIMEOUT_MS ?? 600_000);
+
 @Injectable()
 export class SentinelIntelligenceApiService {
   constructor(private readonly prisma: PrismaService) {}
@@ -57,7 +72,8 @@ export class SentinelIntelligenceApiService {
   }
 
   reindex(force = false) {
-    return this.post(`/intelligence/reindex?force=${force ? 'true' : 'false'}`, {});
+    // A full re-index walks the whole knowledge base: far longer than a question.
+    return this.request('POST', `/intelligence/reindex?force=${force ? 'true' : 'false'}`, {}, REINDEX_TIMEOUT_MS);
   }
 
   /**
@@ -114,12 +130,16 @@ export class SentinelIntelligenceApiService {
     return this.request('POST', path, body);
   }
 
-  private async request(method: string, path: string, body?: unknown) {
+  private async request(method: string, path: string, body?: unknown, timeoutMs: number = REQUEST_TIMEOUT_MS) {
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
       headers: this.headers,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
     }).catch((err) => {
+      if (err?.name === 'TimeoutError') {
+        throw new GatewayTimeoutException(`Sentinel did not answer ${path.split('?')[0]} within ${timeoutMs}ms`);
+      }
       throw new BadGatewayException(`Sentinel service unreachable: ${err.message}`);
     });
 

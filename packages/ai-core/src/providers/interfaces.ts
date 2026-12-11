@@ -25,6 +25,12 @@ export interface LlmProvider {
 export interface EmbeddingProvider {
   readonly name: string;
   readonly dimensions: number;
+  /**
+   * The model id behind `name`, when the provider knows it. Vectors from two
+   * models are not comparable even at the same dimension, so stores tag rows
+   * with provider AND model and only search within one model.
+   */
+  readonly model?: string;
   embed(request: EmbeddingRequest): Promise<EmbeddingResponse>;
   healthCheck(): Promise<boolean>;
 }

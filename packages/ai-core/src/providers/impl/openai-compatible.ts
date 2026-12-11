@@ -201,6 +201,12 @@ export interface OpenAiCompatibleEmbeddingConfig {
   apiKey?: string;
   model: string;
   dimensions: number;
+  /**
+   * Sent as `dimensions` on every request when set. Matryoshka models
+   * (`nvidia/nemotron-3.5-embed-1b` returns 2048 by default) truncate to this
+   * size; fixed-size models must leave it unset, as some reject the field.
+   */
+  requestDimensions?: number;
   /** Ceiling on one embedding call. Defaults to `DEFAULT_EMBEDDING_TIMEOUT_MS`. */
   timeoutMs?: number;
 }
@@ -219,11 +225,13 @@ const DEFAULT_EMBEDDING_TIMEOUT_MS = 15_000;
 export class OpenAiCompatibleEmbeddingProvider implements EmbeddingProvider {
   readonly name: string;
   readonly dimensions: number;
+  readonly model: string;
   private baseUrl: string;
 
   constructor(private config: OpenAiCompatibleEmbeddingConfig) {
     this.name = config.name;
     this.dimensions = config.dimensions;
+    this.model = config.model;
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
   }
 
@@ -233,6 +241,7 @@ export class OpenAiCompatibleEmbeddingProvider implements EmbeddingProvider {
     if (this.name === 'nvidia-nim') {
       body.input_type = request.inputType === 'query' ? 'query' : 'passage';
     }
+    if (this.config.requestDimensions) body.dimensions = this.config.requestDimensions;
     // Timeout mirrored from the completion path in this same file (see the
     // `chat/completions` call above). It was set there and not here, and the
     // asymmetry mattered: embeddings sit on `/observe` via

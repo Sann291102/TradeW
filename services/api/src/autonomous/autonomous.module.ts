@@ -39,6 +39,8 @@ import { DhanBridgeSource } from './dhan-bridge.source';
 import { OutcomeResolverService } from './outcome-resolver.service';
 import { SentinelBenchmarkService } from './sentinel-benchmark.service';
 import { SetupScannerService } from './setup-scanner.service';
+import { ExecutionAccountService } from '../paper-execution/execution-account.service';
+import { ExecutionControlService } from '../paper-execution/execution-control.service';
 
 @Module({
   imports: [PrismaModule, CommonModule, SimModule],
@@ -53,6 +55,12 @@ import { SetupScannerService } from './setup-scanner.service';
     AutonomousExecutionService,
     AutonomousPositionManagerService,
     BrainObserverService,
+    // The operator's halt and the account authorization Path A obeys. Provided
+    // here rather than imported from PaperExecutionModule, which would pull the
+    // whole Sentinel loop in; both hold no state of their own (every read goes
+    // to the database), so a second instance cannot disagree with the first.
+    ExecutionControlService,
+    ExecutionAccountService,
   ],
   exports: [
     SetupScannerService,

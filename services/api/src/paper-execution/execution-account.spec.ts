@@ -194,6 +194,13 @@ describe('authorizeAccount — market and agent allowlists', () => {
     expect(check(r, 'agent-allowed').passed).toBe(false);
   });
 
+  it('matches an agent from PAPER_EXECUTION_ALLOWED_AGENTS (read upper-cased) to its lower-case name', () => {
+    // `splitEnv` upper-cases the env list; agent names are stored lower-case.
+    // Before 2026-12-11 this comparison was exact and refused every agent.
+    expect(auth({ agent: 'sentinel-alpha', allowedAgents: ['SENTINEL-ALPHA'] }).authorized).toBe(true);
+    expect(auth({ agent: 'autonomous-brain', allowedAgents: ['SENTINEL-ALPHA'] }).authorized).toBe(false);
+  });
+
   it('honours a deployment-specific allowlist', () => {
     expect(auth({ symbol: 'SENSEX', allowedSymbols: ['SENSEX'] }).authorized).toBe(true);
     expect(auth({ symbol: 'NIFTY', allowedSymbols: ['SENSEX'] }).authorized).toBe(false);

@@ -58,7 +58,21 @@ export type AutonomousExitReason =
   // brain decided — it is the reconciliation of a row against a position the
   // platform's own square-off sweep had already settled. See
   // `closeExpiredContract`.
-  | 'EXPIRY';
+  | 'EXPIRY'
+  // Closed on an operator's flatten instruction (`flattenAll`), not on a market
+  // condition. Never produced by `manageOne`, so an operator flatten cannot be
+  // confused with a stop or a target in the journal — the same rule Path A's
+  // `KILL_SWITCH` follows.
+  | 'KILL_SWITCH';
+
+export interface AutonomousFlattenResult {
+  requested: number;
+  flattened: number;
+  /** Positions left OPEN because they could not be priced — never closed at a guess. */
+  held: number;
+  errors: number;
+  positions: { tradeId: string; tradedSymbol: string; outcome: 'flattened' | 'held' | 'error'; detail: string }[];
+}
 
 /**
  * The expiry DATE of a contract, as a `YYYY-MM-DD` string.
@@ -121,7 +135,20 @@ export interface ManageSummary {
   exited: number;
   held: number;
   errors: number;
+  /** PENDING trades reconciled this pass (see `recoverPending`). */
+  recovered?: number;
 }
+
+/**
+ * How long a trade may sit PENDING before the sweeper reconciles it. A MARKET
+ * order resolves in the same call that placed it, so a PENDING row older than
+ * this is a claim whose process died, or whose order resolved later (a LIMIT
+ * filled by the matching engine) without anything writing that back here.
+ */
+export const PENDING_RECOVERY_AFTER_MS = 2 * 60_000;
+
+/** Order statuses that will never fill. */
+const DEAD_ORDER_STATUSES = new Set(['CANCELLED', 'REJECTED', 'EXPIRED']);
 
 @Injectable()
 export class AutonomousPositionManagerService {
@@ -142,12 +169,249 @@ export class AutonomousPositionManagerService {
    * finds its positions on the first tick.
    */
   async manageAll(now: Date = new Date()): Promise<ManageSummary> {
+    return this.serialized(() => this.manageAllNow(now));
+  }
+
+  /**
+   * One pass at a time, in this process. `manageAll` (the observer's tick) and
+   * `flattenAll` (an operator request) both close positions through `close`,
+   * which has no atomic claim of its own; running them one after the other
+   * means a flatten that lands mid-pass waits for the pass, re-reads the rows,
+   * and never sells a position the pass has just exited.
+   */
+  private queue: Promise<unknown> = Promise.resolve();
+  private serialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Close every OPEN autonomous position now, on an operator's instruction.
+   *
+   * The Path B half of the console's flatten: Path A's `PositionManagerService.
+   * flatten` only ever saw `ExecutionPosition`. Each position goes through the
+   * SAME `close` the manager uses — the same never-sell-what-is-not-held check,
+   * the same OMS, the same realised-P&L arithmetic — stamped `KILL_SWITCH`.
+   *
+   * A position that cannot be priced is HELD and reported, not closed at a made-
+   * up price; the manager keeps trying it on every tick. `profileId` limits the
+   * flatten to that profile: an autonomous profile flattens its own symbol, any
+   * other profile (a Sentinel one) has no autonomous positions to flatten.
+   */
+  async flattenAll(args: {
+    operator: string;
+    reason?: string | null;
+    profileId?: string;
+    now?: Date;
+  }): Promise<AutonomousFlattenResult> {
+    return this.serialized(async () => {
+      const now = args.now ?? new Date();
+      const empty: AutonomousFlattenResult = { requested: 0, flattened: 0, held: 0, errors: 0, positions: [] };
+      let symbol: string | undefined;
+      if (args.profileId) {
+        const profile = await this.prisma.executionProfile.findUnique({
+          where: { id: args.profileId },
+          select: { agent: true, symbol: true },
+        });
+        if (!profile || profile.agent !== AUTONOMOUS_AGENT) return empty;
+        symbol = profile.symbol;
+      }
+      const open = await this.prisma.autonomousTrade.findMany({
+        where: { positionStatus: 'OPEN', ...(symbol ? { symbol } : {}) },
+        orderBy: { entryAt: 'asc' },
+      });
+      const result: AutonomousFlattenResult = { ...empty, requested: open.length, positions: [] };
+      if (open.length === 0) return result;
+
+      const trimmed = args.reason?.trim();
+      const detail =
+        `Operator flatten by ${args.operator}` + (trimmed ? `: ${trimmed}` : '.') +
+        ' Closed on instruction, not on a market condition.';
+      this.logger.warn(`KILL SWITCH: flattening ${open.length} autonomous position(s) on ${args.operator}'s instruction.`);
+
+      for (const trade of open) {
+        try {
+          const instrument = await this.marketPrice.resolveInstrument(trade.tradedSymbol);
+          const price = await this.marketPrice.getPrice(instrument);
+          if (!Number.isFinite(price.ltp) || price.ltp <= 0) {
+            result.held += 1;
+            result.positions.push({
+              tradeId: trade.id,
+              tradedSymbol: trade.tradedSymbol,
+              outcome: 'held',
+              detail: `No usable price (${price.ltp}); left OPEN and still managed rather than closed at a guess.`,
+            });
+            continue;
+          }
+          await this.close(trade, instrument.id, price.ltp, 'KILL_SWITCH', now, detail);
+          result.flattened += 1;
+          result.positions.push({ tradeId: trade.id, tradedSymbol: trade.tradedSymbol, outcome: 'flattened', detail: `Closed at ${price.ltp}.` });
+        } catch (err) {
+          result.errors += 1;
+          const message = err instanceof Error ? err.message : String(err);
+          this.logger.error(`flatten ${trade.id} failed: ${message}`);
+          result.positions.push({ tradeId: trade.id, tradedSymbol: trade.tradedSymbol, outcome: 'error', detail: message });
+        }
+      }
+      return result;
+    });
+  }
+
+  /**
+   * Reconcile PENDING trades against the OMS. Never deletes a row.
+   *
+   * A PENDING `AutonomousTrade` was claimed but its outcome was never written:
+   * the process died between the claim and the order, or between the order and
+   * the update, or a resting order resolved later. Left alone, it blocks its
+   * symbol forever (the per-symbol guard counts PENDING) and, if its order did
+   * fill, leaves a real paper position nobody manages.
+   *
+   *   entry order FILLED                 → OPEN, with the real fill
+   *   entry order CANCELLED/REJECTED/... → FAILED, with the order's reason
+   *   entry order still resting          → left PENDING (it is still live)
+   *   no order linked:
+   *     an unlinked brain order for this contract after the claim → linked, then as above
+   *     none                              → FAILED: no order was ever placed
+   *
+   * Every change writes an `AuditEvent` naming the trade, the old and new state
+   * and the evidence, so a recovery is never silent.
+   */
+  async recoverPending(now: Date = new Date()): Promise<number> {
+    const stale = await this.prisma.autonomousTrade.findMany({
+      where: { positionStatus: 'PENDING', createdAt: { lt: new Date(now.getTime() - PENDING_RECOVERY_AFTER_MS) } },
+      orderBy: { createdAt: 'asc' },
+    });
+    let recovered = 0;
+    for (const trade of stale) {
+      try {
+        if (await this.recoverOne(trade, now)) recovered += 1;
+      } catch (err) {
+        this.logger.error(`PENDING recovery of ${trade.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return recovered;
+  }
+
+  private async recoverOne(
+    trade: Prisma.AutonomousTradeGetPayload<Record<string, never>>,
+    now: Date,
+  ): Promise<boolean> {
+    const profile = await this.prisma.executionProfile.findFirst({
+      where: { agent: AUTONOMOUS_AGENT, symbol: trade.symbol },
+      select: { accountUserId: true },
+    });
+
+    let orderId = trade.entryOrderId;
+    let linkedNow = false;
+    if (!orderId && profile && trade.instrumentId) {
+      // The crash window between `placeOrder` returning and the trade update:
+      // an order exists, placed by the brain on this contract after the claim,
+      // that no trade points at.
+      const candidates = await this.prisma.order.findMany({
+        where: {
+          userId: profile.accountUserId,
+          instrumentId: trade.instrumentId,
+          placedByAgent: AUTONOMOUS_AGENT,
+          side: 'BUY',
+          placedAt: { gte: trade.createdAt },
+        },
+        orderBy: { placedAt: 'asc' },
+        select: { id: true },
+      });
+      for (const c of candidates) {
+        const taken = await this.prisma.autonomousTrade.findFirst({ where: { entryOrderId: c.id }, select: { id: true } });
+        if (!taken) {
+          orderId = c.id;
+          linkedNow = true;
+          break;
+        }
+      }
+    }
+
+    const audit = (to: string, evidence: Record<string, unknown>) =>
+      this.prisma.auditEvent.create({
+        data: {
+          userId: profile?.accountUserId ?? null,
+          eventType: 'autonomous.pending-recovered',
+          metadata: { tradeId: trade.id, tradedSymbol: trade.tradedSymbol, from: 'PENDING', to, ...evidence } as Prisma.InputJsonValue,
+        },
+      });
+
+    if (!orderId && (!profile || !trade.instrumentId)) {
+      // Without the account or the contract the orphan-order search above could
+      // not run, so "no order" is unproven. Failing it would free the symbol for
+      // a second entry while an unseen order may exist: left for an operator.
+      this.logger.error(
+        `PENDING ${trade.id} (${trade.tradedSymbol}) cannot be reconciled: ` +
+          `${!profile ? 'no autonomous profile for ' + trade.symbol : 'no instrumentId on the trade'}. Left PENDING for an operator.`,
+      );
+      return false;
+    }
+
+    if (!orderId) {
+      const reason = 'recovered: no entry order was ever placed for this claim (process stopped between claim and order).';
+      await this.prisma.autonomousTrade.update({
+        where: { id: trade.id },
+        data: { orderStatus: 'FAILED', positionStatus: 'FAILED', exitReason: reason, lastManagedAt: now },
+      });
+      await audit('FAILED', { reason });
+      this.logger.warn(`PENDING ${trade.id} (${trade.tradedSymbol}): ${reason}`);
+      return true;
+    }
+
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: { id: true, status: true, avgFillPrice: true, filledQuantity: true, placedAt: true, rejectReason: true },
+    });
+    if (!order) return false; // A dangling id is an inconsistency for a human, not a guess.
+
+    if (order.status === 'FILLED') {
+      await this.prisma.autonomousTrade.update({
+        where: { id: trade.id },
+        data: {
+          entryOrderId: order.id,
+          orderStatus: 'FILLED',
+          actualFillPrice: order.avgFillPrice,
+          filledQuantity: order.filledQuantity,
+          entryAt: order.placedAt,
+          positionStatus: 'OPEN',
+          highWaterPrice: order.avgFillPrice,
+          lastManagedAt: now,
+        },
+      });
+      await audit('OPEN', { orderId: order.id, orderStatus: order.status, linkedNow });
+      this.logger.warn(`PENDING ${trade.id} (${trade.tradedSymbol}): order ${order.id} is FILLED — now OPEN and managed.`);
+      return true;
+    }
+    if (DEAD_ORDER_STATUSES.has(order.status)) {
+      const reason = `recovered: entry order ${order.id} is ${order.status}${order.rejectReason ? ` (${order.rejectReason})` : ''}.`;
+      await this.prisma.autonomousTrade.update({
+        where: { id: trade.id },
+        data: { entryOrderId: order.id, orderStatus: order.status, positionStatus: 'FAILED', exitReason: reason, lastManagedAt: now },
+      });
+      await audit('FAILED', { orderId: order.id, orderStatus: order.status, linkedNow });
+      this.logger.warn(`PENDING ${trade.id} (${trade.tradedSymbol}): ${reason}`);
+      return true;
+    }
+    // Still resting (PENDING/OPEN/TRIGGER_PENDING/PARTIALLY_FILLED): the order is
+    // live, so the trade is genuinely pending. Record the link if we found it.
+    if (linkedNow) {
+      await this.prisma.autonomousTrade.update({ where: { id: trade.id }, data: { entryOrderId: order.id, orderStatus: order.status } });
+      await audit('PENDING', { orderId: order.id, orderStatus: order.status, linkedNow });
+      return true;
+    }
+    return false;
+  }
+
+  private async manageAllNow(now: Date): Promise<ManageSummary> {
+    const recovered = await this.recoverPending(now);
     const open = await this.prisma.autonomousTrade.findMany({
       where: { positionStatus: 'OPEN' },
       orderBy: { entryAt: 'asc' },
     });
 
-    const summary: ManageSummary = { evaluated: open.length, trailed: 0, exited: 0, held: 0, errors: 0 };
+    const summary: ManageSummary = { evaluated: open.length, trailed: 0, exited: 0, held: 0, errors: 0, recovered };
 
     for (const trade of open) {
       try {

@@ -21,6 +21,12 @@ import { defineConfig } from 'vitest/config';
  */
 export default defineConfig({
   test: {
+    // The real-database specs share one Postgres and some state in it is global
+    // by design (the `ExecutionControl` halt row). Run in parallel, the Path B
+    // safety spec's halt made the Path A lifecycle spec's entries refuse. With a
+    // TEST_DATABASE_URL, files therefore run one at a time; without one (CI, the
+    // default) every DB spec skips and files stay parallel.
+    fileParallelism: !process.env.TEST_DATABASE_URL,
     include: [
       // The autonomous scanner: the master switch defaulting OFF, the
       // market-data port routing each market to its own source and its own
@@ -70,6 +76,9 @@ export default defineConfig({
       // database rather than from memory. Also asserts structurally that the
       // manager cannot re-derive a setup mid-trade.
       'src/autonomous/autonomous-position-manager.spec.ts',
+      // Path B obeys the halt, account authorization, flatten and wallet-reset
+      // guard — against a real database. Skips without TEST_DATABASE_URL.
+      'src/autonomous/autonomous-safety.db.spec.ts',
       // Backtesting. The money suite pins the identity that makes a result
       // trustworthy — gross - fees - slippage = net, on every trade — plus the
       // pessimistic fill rules (stop before target within a bar, a gap fills at
@@ -203,6 +212,11 @@ export default defineConfig({
       // The 503 contract the Sentinel empty state reads.
       'src/sentinel/sentinel-fault-relay.spec.ts',
       'src/sim/wallet-reset.spec.ts',
+      'src/sim/market-price-venue.spec.ts',
+      // Network ceilings: a silent bridge or Sentinel fails fast instead of hanging.
+      'src/sim/network-timeouts.spec.ts',
+      // AI chat prices: live bridge overlay; stored rows flagged stale.
+      'src/ai/market/market-context-live.spec.ts',
       // Position Management "Convert product type" merge math.
       'src/sim/position-convert.spec.ts',
       // …and the session-open baseline that conversion used to throw away.

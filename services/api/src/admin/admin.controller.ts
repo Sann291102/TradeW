@@ -4,6 +4,7 @@ import { IsArray, IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsOptional, IsStrin
 import { AdminAccessGuard } from './admin-access.guard';
 import { AdminService } from './admin.service';
 import { BrainJournalService } from '../autonomous/brain-journal.service';
+import { AutonomousPositionManagerService } from '../autonomous/autonomous-position-manager.service';
 import { FeedHealthService } from '../sim/feed-health.service';
 import { RuntimeMarkerService } from '../common/runtime-marker.service';
 import { CognitionService } from '../cognition/cognition.service';
@@ -353,6 +354,7 @@ export class AdminController {
     private readonly brainJournal: BrainJournalService,
     private readonly feedHealth: FeedHealthService,
     private readonly runtime: RuntimeMarkerService,
+    private readonly autonomousPositions: AutonomousPositionManagerService,
   ) {}
 
   // -------------------------------------------------------------- overview
@@ -843,14 +845,32 @@ export class AdminController {
    * Note this does NOT halt entries. Flatten without halting and an armed
    * profile may open again on its next pass; that is why the halt endpoint
    * exists and why the console should offer them together.
+   *
+   * Covers BOTH execution paths. The top-level fields are Path A's
+   * (`ExecutionPosition`), unchanged; `autonomous` is Path B's
+   * (`AutonomousTrade`), which this endpoint never reached before 2026-12-11.
+   * Path A runs first, then Path B; one path failing does not skip the other.
    */
   @Post('execution/flatten')
-  flattenExecutionPositions(@Body() body: FlattenPositionsDto, @Req() req: { user?: { sub?: string } }) {
-    return this.positions.flatten({
-      profileId: body.profileId,
-      reason: body.reason ?? null,
-      operator: req.user?.sub ?? 'unknown',
-    });
+  async flattenExecutionPositions(@Body() body: FlattenPositionsDto, @Req() req: { user?: { sub?: string } }) {
+    const operator = req.user?.sub ?? 'unknown';
+    const reason = body.reason ?? null;
+    const [sentinel, autonomous] = await Promise.allSettled([
+      this.positions.flatten({ profileId: body.profileId, reason, operator }),
+      this.autonomousPositions.flattenAll({ profileId: body.profileId, reason, operator }),
+    ]);
+    if (sentinel.status === 'rejected' && autonomous.status === 'rejected') throw sentinel.reason;
+    const pathA =
+      sentinel.status === 'fulfilled'
+        ? sentinel.value
+        : { requested: 0, flattened: 0, errors: 1, positions: [], error: String(sentinel.reason) };
+    return {
+      ...pathA,
+      autonomous:
+        autonomous.status === 'fulfilled'
+          ? autonomous.value
+          : { requested: 0, flattened: 0, held: 0, errors: 1, positions: [], error: String(autonomous.reason) },
+    };
   }
 
   /**

@@ -40,11 +40,14 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PREMIUM_RR_FLOOR, type TradeCandidate } from '@tradew/strategy-core';
+import { tradableSpec } from '@tradew/market-data';
 import { composeTradeReason, type TradeOrigin } from './trade-reason';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrderService } from '../sim/order.service';
 import { MarketPriceService } from '../sim/market-price.service';
 import { assessFreshness } from '../paper-execution/execution-freshness';
+import { ExecutionControlService } from '../paper-execution/execution-control.service';
+import { ExecutionAccountService } from '../paper-execution/execution-account.service';
 import { AUTONOMOUS_AGENT } from '../paper-execution/execution-ownership';
 import { evaluatePolicy } from '../paper-execution/execution-policy';
 import { computeDailyDrawdown, computeExposure } from '../paper-execution/execution-drawdown';
@@ -83,6 +86,21 @@ export const MAX_ENTRY_DRIFT_R = 0.25;
 export type ExecutionRefusal =
   | 'execution-disabled'
   | 'no-plan'
+  /**
+   * The instrument is priced outside the Dhan bridge (BTCUSDT on Binance). The
+   * paper OMS resolves and fills only through `MarketPriceService`, which is
+   * Dhan-only, so such an order could never be priced. Refused up front, by
+   * name, instead of surfacing later as an `instrument-unresolvable` that reads
+   * like a data outage.
+   */
+  | 'unsupported-instrument'
+  /** The operator's global halt (`ExecutionControlService`) is on. */
+  | 'execution-halted'
+  /**
+   * `ExecutionAccountService.authorize()` refused the profile's account: the
+   * same consent, scope and allowlist check every Sentinel profile passes.
+   */
+  | 'account-unauthorized'
   | 'already-executed'
   | 'symbol-already-open'
   | 'no-profile'
@@ -104,6 +122,13 @@ export type ExecutionRefusal =
    */
   | 'execution-error';
 
+/** Thrown inside the claim transaction when the symbol is already held. */
+class SymbolBusyError extends Error {
+  constructor(readonly tradeId: string) {
+    super(`symbol already held by ${tradeId}`);
+  }
+}
+
 export interface ExecutionResult {
   executed: boolean;
   tradeId: string | null;
@@ -123,6 +148,11 @@ export class AutonomousExecutionService {
     private readonly orders: OrderService,
     private readonly marketPrice: MarketPriceService,
     private readonly contracts: ContractSelectorService,
+    // The two operator controls Path A has always obeyed. Path B placed orders
+    // without either until 2026-12-11; both are re-read on every call, never
+    // cached, because a cached halt or consent is one that outlives its change.
+    private readonly control: ExecutionControlService,
+    private readonly accounts: ExecutionAccountService,
   ) {}
 
   /**
@@ -177,6 +207,36 @@ export class AutonomousExecutionService {
       return refuse('no-plan', 'Only an accepted candidate carrying a complete plan may be executed.');
     }
 
+    // ---- 0b. Can the paper OMS price this instrument at all? ---------------
+    const spec = tradableSpec(candidate.symbol);
+    if (spec && spec.quoteSource !== 'dhan') {
+      const detail =
+        `${candidate.symbol} is quoted from ${spec.quoteSource} (${spec.venue}). The paper OMS prices and ` +
+        `fills only through the Dhan bridge, so this instrument is not supported for execution. The ` +
+        `candidate is still journalled and its outcome still tracked.`;
+      check('instrument-supported', false, detail);
+      return refuse('unsupported-instrument', detail);
+    }
+    check('instrument-supported', true, `${candidate.symbol} is priced through the Dhan bridge.`);
+
+    // ---- 0c. The operator's global halt -------------------------------------
+    //
+    // Read before anything touches the market, and on every call. A failed
+    // read THROWS rather than defaulting to "not halted": the observer records
+    // that as `execution-error` and no order is placed, which is the safe way
+    // for a kill switch to fail.
+    const control = await this.control.state();
+    if (control.entriesHalted) {
+      const detail =
+        `Execution is halted by ${control.haltedBy ?? 'an operator'}` +
+        (control.haltedAt ? ` since ${control.haltedAt}` : '') +
+        (control.reason ? `: ${control.reason}` : '.') +
+        ' No new entry may be opened; open positions remain managed.';
+      check('execution-halt', false, detail);
+      return refuse('execution-halted', detail);
+    }
+    check('execution-halt', true, 'Execution is not halted.');
+
     // ---- 1. Has this candidate already been executed? ----------------------
     const existing = await this.prisma.autonomousTrade.findUnique({
       where: { candidateId },
@@ -223,8 +283,10 @@ export class AutonomousExecutionService {
     // which Prisma's schema cannot express — so it would drift from the
     // schema and `migrate dev` would try to drop it. Left as an application
     // guard with the limit stated rather than a hidden index that lies.
+    // PENDING counts as held: a claimed trade whose order has not resolved is a
+    // position in flight, and a second claim beside it is the same double risk.
     const openOnSymbol = await this.prisma.autonomousTrade.findFirst({
-      where: { symbol: candidate.symbol, positionStatus: 'OPEN' },
+      where: { symbol: candidate.symbol, positionStatus: { in: ['OPEN', 'PENDING'] } },
       select: { id: true, tradedSymbol: true, entryAt: true },
     });
     if (openOnSymbol) {
@@ -250,6 +312,29 @@ export class AutonomousExecutionService {
       );
     }
     check('profile-armed', true, `Trading account ${profile.accountUserId} via profile ${profile.name}.`);
+
+    // ---- 2b. Is this account authorized for agent paper trading? ------------
+    //
+    // The same check Path A runs: environment is PAPER, the declared scope
+    // matches the account's real shape, a USER_PAPER account holder consented,
+    // a wallet exists, and the agent and symbol are on the allowlists.
+    const auth = await this.accounts.authorize({
+      environment: profile.environment,
+      accountScope: profile.accountScope,
+      accountUserId: profile.accountUserId,
+      symbol: profile.symbol,
+      agent: profile.agent,
+    });
+    if (!auth.authorized) {
+      const failed = auth.checks.find((c) => !c.passed);
+      const detail =
+        `Account authorization refused${failed ? ` [${failed.id}]` : ''}: ` +
+        (auth.reason ?? 'Account authorization failed.');
+      for (const c of auth.checks) checks.push({ id: `account:${c.id}`, passed: c.passed, detail: c.detail });
+      check('account-authorized', false, detail);
+      return refuse('account-unauthorized', detail);
+    }
+    check('account-authorized', true, `Account authorized (${profile.accountScope}).`);
 
     // ---- 3. The tradable contract, and the PREMIUM floor in ITS price space -
     const resolved = await this.contracts.resolve(candidate.symbol, candidate.plan, now);
@@ -296,7 +381,9 @@ export class AutonomousExecutionService {
     check('instrument', true, `${contract.tradedSymbol} lot ${instrument.lotSize}, ltp ${price.ltp}.`);
 
     // ---- 5. Is the feed ALIVE, and the venue open? -------------------------
-    const feed = await this.marketPrice.feedFreshness();
+    // Judged on the candidate's OWN venue: an MCX contract is fresh and open on
+    // MCX ticks and MCX hours, not on NSE index ticks and the NSE clock.
+    const feed = await this.marketPrice.feedFreshness(spec?.venue, now);
     const freshness = assessFreshness({
       now,
       quotedAt: feed.quotedAt,
@@ -423,7 +510,24 @@ export class AutonomousExecutionService {
     // ---- 9. CLAIM the candidate, THEN place the order -----------------------
     let tradeId: string;
     try {
-      const claimed = await this.prisma.autonomousTrade.create({
+      // Narrowed above (`no-plan`); bound here so the closure below keeps it.
+      const plan = candidate.plan;
+      // ---- 9a. Per-symbol atomicity at the claim ---------------------------
+      //
+      // The check at 1b ran before the network calls above, so another worker
+      // could have claimed this symbol since. The re-check and the insert run in
+      // ONE short transaction holding a Postgres advisory lock keyed on the
+      // symbol: two API processes serialize here, and the second one sees the
+      // first one's row. No schema change and no partial index for Prisma to
+      // drift from (see the note at 1b); the lock is released at commit.
+      const claimed = await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`autonomous-trade:${candidate.symbol}`}))`;
+        const busy = await tx.autonomousTrade.findFirst({
+          where: { symbol: candidate.symbol, positionStatus: { in: ['OPEN', 'PENDING'] } },
+          select: { id: true },
+        });
+        if (busy) throw new SymbolBusyError(busy.id);
+        return tx.autonomousTrade.create({
         data: {
           candidateId,
           market: candidate.market,
@@ -436,7 +540,7 @@ export class AutonomousExecutionService {
           // read a long put as a short, and it exited the position on the tick
           // it opened. The index view is not lost — `optionType` carries it
           // (CE = bullish, PE = bearish).
-          direction: contract.optionType ? 'long' : candidate.plan.direction,
+          direction: contract.optionType ? 'long' : plan.direction,
           brainVersion: BRAIN_VERSION,
           tradedSymbol: contract.tradedSymbol,
           instrumentId: instrument.id,
@@ -446,10 +550,10 @@ export class AutonomousExecutionService {
           lotSize: instrument.lotSize,
           lots: sizing.lots,
           quantity: sizing.quantity,
-          indexEntry: new Prisma.Decimal(candidate.plan.entry),
-          indexStop: new Prisma.Decimal(candidate.plan.stop),
-          indexTarget: new Prisma.Decimal(candidate.plan.target),
-          indexFirstReward: new Prisma.Decimal(candidate.plan.firstRewardPrice),
+          indexEntry: new Prisma.Decimal(plan.entry),
+          indexStop: new Prisma.Decimal(plan.stop),
+          indexTarget: new Prisma.Decimal(plan.target),
+          indexFirstReward: new Prisma.Decimal(plan.firstRewardPrice),
           plannedEntry: new Prisma.Decimal(contract.tradable.entry),
           initialStop: new Prisma.Decimal(contract.tradable.stop),
           initialTarget: new Prisma.Decimal(contract.tradable.target),
@@ -476,7 +580,7 @@ export class AutonomousExecutionService {
             symbol: candidate.symbol,
             regime: candidate.regime,
             bias: candidate.bias,
-            indexDirection: candidate.plan.direction,
+            indexDirection: plan.direction,
             tradedSymbol: contract.tradedSymbol,
             optionType: contract.optionType,
             entry: contract.tradable.entry,
@@ -503,9 +607,17 @@ export class AutonomousExecutionService {
           } as unknown as Prisma.InputJsonValue,
         },
         select: { id: true },
+        });
       });
       tradeId = claimed.id;
     } catch (err) {
+      if (err instanceof SymbolBusyError) {
+        const detail =
+          `${candidate.symbol} was claimed by trade ${err.tradeId} while this candidate was being ` +
+          `priced. One directional view, one position — no second order was placed.`;
+        check('symbol-concurrency', false, detail);
+        return refuse('symbol-already-open', detail);
+      }
       // A unique violation here is another worker winning the race — the
       // correct, quiet outcome.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {

@@ -45,11 +45,19 @@ const openTrade = (over: Record<string, unknown> = {}) => ({
 
 function harness(over: Record<string, unknown> = {}) {
   const updates: Record<string, unknown>[] = [];
+  const audits: Record<string, unknown>[] = [];
   const placed: Record<string, unknown>[] = [];
 
   const prisma = {
     autonomousTrade: {
-      findMany: vi.fn(async () => (over.trades as unknown[]) ?? [openTrade()]),
+      // Honours the one filter that matters here: the PENDING-recovery query
+      // gets `over.pending` (default none), every other read the open trades.
+      findMany: vi.fn(async (args?: { where?: { positionStatus?: unknown } }) =>
+        args?.where?.positionStatus === 'PENDING'
+          ? ((over.pending as unknown[]) ?? [])
+          : ((over.trades as unknown[]) ?? [openTrade()]),
+      ),
+      findFirst: vi.fn(async () => (over.entryOrderTaken ? { id: 'other-trade' } : null)),
       update: vi.fn(async (args: { where: { id: string }; data: Record<string, unknown> }) => {
         updates.push(args.data);
         return {};
@@ -72,7 +80,15 @@ function harness(over: Record<string, unknown> = {}) {
     // The closing fill the OMS already recorded — a cash settlement, a 15:15
     // square-off or a manual exit. The expiry path reads its price from here
     // and never from a quote.
+    auditEvent: {
+      create: vi.fn(async (args: { data: Record<string, unknown> }) => {
+        audits.push(args.data);
+        return {};
+      }),
+    },
     order: {
+      findUnique: vi.fn(async () => (over.entryOrder as unknown) ?? null),
+      findMany: vi.fn(async () => (over.unlinkedOrders as unknown[]) ?? []),
       findFirst: vi.fn(async (_args: { where: Record<string, unknown>; orderBy: unknown; select: unknown }) =>
         over.closingOrder === null
           ? null
@@ -112,7 +128,7 @@ function harness(over: Record<string, unknown> = {}) {
     configurable: true,
   });
 
-  return { service, prisma, orders, marketPrice, updates, placed, errors };
+  return { service, prisma, orders, marketPrice, updates, placed, errors, audits };
 }
 
 beforeEach(() => vi.clearAllMocks());
@@ -750,5 +766,91 @@ describe('the expiry reconciliation reads the order book carefully', () => {
     expect(h.errors[0]).toContain('still holds');
     // And it keeps refusing to close the row on every one of those passes.
     expect(h.updates).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1 (2026-12-11): PENDING crash recovery. Never deletes; always audits.
+// ---------------------------------------------------------------------------
+
+const pendingTrade = (over: Record<string, unknown> = {}) =>
+  openTrade({
+    positionStatus: 'PENDING',
+    entryOrderId: null,
+    instrumentId: 'i1',
+    createdAt: new Date(NOW.getTime() - 10 * 60_000),
+    ...over,
+  });
+
+describe('PENDING recovery', () => {
+  it('a claim whose order FILLED becomes OPEN with the real fill, and is audited', async () => {
+    const h = harness({
+      trades: [],
+      pending: [pendingTrade({ entryOrderId: 'entry-9' })],
+      entryOrder: { id: 'entry-9', status: 'FILLED', avgFillPrice: 80.5, filledQuantity: 65, placedAt: NOW, rejectReason: null },
+    });
+    const summary = await h.service.manageAll(NOW);
+    expect(summary.recovered).toBe(1);
+    expect(h.updates[0]).toMatchObject({ positionStatus: 'OPEN', orderStatus: 'FILLED', actualFillPrice: 80.5, filledQuantity: 65 });
+    expect(h.audits[0]).toMatchObject({ eventType: 'autonomous.pending-recovered', metadata: expect.objectContaining({ to: 'OPEN' }) });
+  });
+
+  it('a claim whose order was REJECTED becomes FAILED with the reason', async () => {
+    const h = harness({
+      trades: [],
+      pending: [pendingTrade({ entryOrderId: 'entry-9' })],
+      entryOrder: { id: 'entry-9', status: 'REJECTED', avgFillPrice: null, filledQuantity: 0, placedAt: NOW, rejectReason: 'insufficient funds' },
+    });
+    await h.service.manageAll(NOW);
+    expect(h.updates[0]).toMatchObject({ positionStatus: 'FAILED', orderStatus: 'REJECTED' });
+    expect(String(h.updates[0].exitReason)).toMatch(/insufficient funds/);
+  });
+
+  it('a claim with no order at all becomes FAILED, never deleted', async () => {
+    const h = harness({ trades: [], pending: [pendingTrade()] });
+    await h.service.manageAll(NOW);
+    expect(h.updates[0]).toMatchObject({ positionStatus: 'FAILED', orderStatus: 'FAILED' });
+    expect(String(h.updates[0].exitReason)).toMatch(/no entry order was ever placed/);
+    expect((h.prisma.autonomousTrade as Record<string, unknown>).delete).toBeUndefined();
+  });
+
+  it('finds the unlinked order the brain placed just before a crash, and links it', async () => {
+    const h = harness({
+      trades: [],
+      pending: [pendingTrade()],
+      unlinkedOrders: [{ id: 'orphan-order' }],
+      entryOrder: { id: 'orphan-order', status: 'FILLED', avgFillPrice: 79, filledQuantity: 65, placedAt: NOW, rejectReason: null },
+    });
+    await h.service.manageAll(NOW);
+    expect(h.updates[0]).toMatchObject({ entryOrderId: 'orphan-order', positionStatus: 'OPEN' });
+    expect(h.audits[0]).toMatchObject({ metadata: expect.objectContaining({ linkedNow: true }) });
+  });
+
+  it('never fails a claim it could not search for (no instrument recorded)', async () => {
+    const h = harness({ trades: [], pending: [pendingTrade({ instrumentId: null })] });
+    const summary = await h.service.manageAll(NOW);
+    expect(summary.recovered).toBe(0);
+    expect(h.updates).toEqual([]);
+    expect(h.errors.join('\n')).toMatch(/Left PENDING for an operator/);
+  });
+
+  it('leaves a trade whose order is still resting alone', async () => {
+    const h = harness({
+      trades: [],
+      pending: [pendingTrade({ entryOrderId: 'entry-9' })],
+      entryOrder: { id: 'entry-9', status: 'OPEN', avgFillPrice: null, filledQuantity: 0, placedAt: NOW, rejectReason: null },
+    });
+    const summary = await h.service.manageAll(NOW);
+    expect(summary.recovered).toBe(0);
+    expect(h.updates).toEqual([]);
+  });
+
+  it('only looks at PENDING rows older than the recovery window', async () => {
+    const h = harness({ trades: [] });
+    await h.service.manageAll(NOW);
+    const call = h.prisma.autonomousTrade.findMany.mock.calls.find(
+      (c) => (c[0] as { where: { positionStatus: unknown } })?.where?.positionStatus === 'PENDING',
+    ) as unknown as [{ where: { createdAt: { lt: Date } } }];
+    expect(call[0].where.createdAt.lt.getTime()).toBe(NOW.getTime() - 2 * 60_000);
   });
 });
