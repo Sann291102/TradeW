@@ -1022,10 +1022,27 @@ interface DhanPostOptions {
    * credential bad. Defaults to true, which is every pre-existing call site.
    */
   credentialHealthSignal?: boolean;
+  /**
+   * Whether a 'no-market' classification is a real ANSWER for this endpoint.
+   *
+   * `classifyDhanFault` ends with 'no-market' for any 4xx it cannot place, and
+   * the handler below returns `null` for it — correctly, for the derivatives
+   * routes, where Dhan genuinely says "this security has no market under this
+   * segment". For an endpoint with no such concept it is a misdiagnosis: a 400
+   * rejecting a malformed request body would be returned as an empty answer,
+   * logged nowhere (the `return` precedes the warn), and then cached by the
+   * caller's guard as "nothing published for this company".
+   *
+   * That is the fault-versus-absence confusion this file's reliability layer
+   * was written to end, so an endpoint that cannot mean "no market" opts out
+   * and gets a typed fault carrying the status and body instead.
+   */
+  noMarketIsAnswer?: boolean;
 }
 
 async function dhanPost(endpoint: string, body: unknown, options: DhanPostOptions = {}): Promise<unknown> {
   const credentialHealthSignal = options.credentialHealthSignal ?? true;
+  const noMarketIsAnswer = options.noMarketIsAnswer ?? true;
   const accessToken = await dhanCredential.get();
   if (!accessToken) {
     throw new DhanUpstreamError('auth', 0, dhanCredential.state().lastFault ?? 'no Dhan credential available', endpoint);
@@ -1048,7 +1065,12 @@ async function dhanPost(endpoint: string, body: unknown, options: DhanPostOption
 
   if (!resp.ok) {
     const detail = await resp.text().catch(() => '');
-    const kind = classifyDhanFault(resp.status, detail);
+    const classified = classifyDhanFault(resp.status, detail);
+    // An unplaceable 4xx on an endpoint with no "no market" concept is a fault
+    // about the REQUEST, and must be reported as one. 'upstream' also carries
+    // the short fault-cache window, so a fixed request body is retried in
+    // seconds rather than being written off for the caller's whole TTL.
+    const kind = classified === 'no-market' && !noMarketIsAnswer ? 'upstream' : classified;
     if (kind === 'no-market') {
       // Dhan's definitive "this security has no derivatives market under this
       // segment". Information about the instrument, so it is returned as an
@@ -1537,11 +1559,20 @@ async function fetchCompanyInfo(
     // No repository has made a real call to this endpoint, so a 403 here is at
     // least as likely to mean "not on this plan" as "token dead" — and the
     // request body itself is inferred from the docs. See `DhanPostOptions`.
-    { credentialHealthSignal: false },
+    // `noMarketIsAnswer: false` for the same reason: a company either has a
+    // filing or does not, so an unplaceable 4xx here is a rejected request and
+    // saying "no shareholding published" about it would hide the real cause.
+    { credentialHealthSignal: false, noMarketIsAnswer: false },
   )) as { data?: unknown } | null;
 
   const raw = json?.data;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  // Whether Dhan answered about these metrics AT ALL is a different fact from
+  // whether the answer parsed, and the two need different outcomes: the first
+  // is "no filing for this company", the second is "this shape is not what we
+  // inferred". Recorded before parsing, because parsing is what loses it.
+  const answered = metrics.filter((name) => name in (raw as Record<string, unknown>));
 
   const sections: Record<string, Record<string, string>> = {};
   for (const name of metrics) {
@@ -1558,7 +1589,32 @@ async function fetchCompanyInfo(
     if (Object.keys(out).length > 0) sections[name] = out;
   }
 
-  if (Object.keys(sections).length === 0) return null;
+  if (Object.keys(sections).length === 0) {
+    // Dhan named the sections but nothing inside them survived validation, so
+    // the inference about their shape is wrong. Reported as a fault with the
+    // keys actually seen — the single most useful thing to know when the first
+    // real response arrives — rather than as "this company publishes nothing",
+    // which would be cached for the TTL and look like a data gap.
+    if (answered.length > 0) {
+      const seen = answered
+        .map((name) => {
+          const section = (raw as Record<string, unknown>)[name];
+          const keys =
+            section && typeof section === 'object' && !Array.isArray(section)
+              ? Object.keys(section as Record<string, unknown>).slice(0, 12).join(', ')
+              : typeof section;
+          return `${name}: ${keys || '(empty)'}`;
+        })
+        .join(' | ');
+      throw new DhanUpstreamError(
+        'upstream',
+        200,
+        `/data/companyinfo answered for ${meta.symbol} in an unrecognised shape (${seen})`,
+        '/data/companyinfo',
+      );
+    }
+    return null;
+  }
   return {
     symbol: meta.symbol,
     securityId: meta.securityId,

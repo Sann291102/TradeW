@@ -7,8 +7,11 @@ import {
   computeRatios,
   reconcileBalanceSheet,
   resolveFinancialDataProvider,
+  resolveOwnershipProvider,
+  type CompanyProfile,
   type CompanyStatistics,
   type FinancialDataProvider,
+  type OwnershipDataProvider,
   type FinancialStatement,
   type PeriodType,
   type Provenance,
@@ -48,6 +51,17 @@ import {
 export const FINANCIAL_DATA_PROVIDER = 'FINANCIAL_DATA_PROVIDER';
 
 /**
+ * The shareholding source, injected separately from the main provider.
+ *
+ * A second token rather than a richer first one, because the two are chosen on
+ * different grounds: the fundamentals vendor is named by configuration, while
+ * this one is used only when it covers the listing in front of the user. One
+ * token would have made "which vendor" and "does it apply here" the same
+ * question, and they are not.
+ */
+export const OWNERSHIP_DATA_PROVIDER = 'OWNERSHIP_DATA_PROVIDER';
+
+/**
  * Statements change quarterly; a day is comfortably inside that and still
  * refreshes a restatement within one business day.
  */
@@ -83,18 +97,35 @@ const MAX_PERIODS = 8;
 export class ResearchService {
   private readonly logger = new Logger(ResearchService.name);
   private readonly provider: FinancialDataProvider;
+  /**
+   * Null unless an ownership source is configured, which is the default. See
+   * `resolveOwnershipProvider` — an opt-in keeps every spec that injects a fake
+   * fundamentals provider from reaching for the live market-data bridge.
+   */
+  private readonly ownership: OwnershipDataProvider | null;
   /** Statistics are cached in-process only: they are point-in-time market
    *  figures, so persisting them would create a durable stale price — the one
    *  thing this surface must never show. */
   private readonly statsMemo = new Map<string, { at: number; value: CompanyStatistics }>();
+  /** In-flight profile reads, so two sections of one page share one call.
+   *  Not a cache: an entry lives only until its promise settles. */
+  private readonly profileReads = new Map<
+    string,
+    Promise<{ ok: true; value: CompanyProfile } | { ok: false; reason: string }>
+  >();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly nse: NseService,
     private readonly cache: ResearchCacheService,
     @Optional() @Inject(FINANCIAL_DATA_PROVIDER) injected?: FinancialDataProvider,
+    @Optional() @Inject(OWNERSHIP_DATA_PROVIDER) ownership?: OwnershipDataProvider,
   ) {
     this.provider = injected ?? lazyProvider();
+    // A misconfigured source must not take the whole research surface down with
+    // it: every other section is unaffected by it, so the name is reported on
+    // the one section that would have used it and the page still renders.
+    this.ownership = ownership ?? lazyOwnershipProvider();
   }
 
   get providerName(): string {
@@ -119,7 +150,26 @@ export class ResearchService {
 
   // ───────────────────────────────── overview ────────────────────────────────
 
+  /**
+   * The company profile, with concurrent readers of one symbol sharing a call.
+   *
+   * `snapshot()` awaits this AND `ownershipSection()` in the same `Promise.all`,
+   * and the ownership route needs the profile to know which exchange it is
+   * attributing a register to. Without single-flighting, one cold-cache page
+   * view spends two vendor profile calls — and Twelve Data's free tier allows
+   * eight requests a minute, so doubling the commonest call on the page is not
+   * a rounding error. Keyed by symbol and cleared when it settles, so nothing
+   * here is a second cache with its own staleness.
+   */
   private async profileSection(symbol: string) {
+    const inFlight = this.profileReads.get(symbol);
+    if (inFlight) return inFlight;
+    const read = this.readProfile(symbol).finally(() => this.profileReads.delete(symbol));
+    this.profileReads.set(symbol, read);
+    return read;
+  }
+
+  private async readProfile(symbol: string) {
     const cached = await this.cache.readProfile(symbol, PROFILE_MAX_AGE_MS);
     if (cached) return { ok: true as const, value: cached };
     try {
@@ -389,7 +439,46 @@ export class ResearchService {
 
   // ──────────────────────────── ownership & segments ─────────────────────────
 
+  /**
+   * The shareholding register.
+   *
+   * ── ROUTED BY APPLICABILITY, NEVER BY FAILURE ──────────────────────────────
+   *
+   * When an ownership source is configured AND it covers this listing, it IS
+   * the source for this section and its failure is the answer. The configured
+   * fundamentals vendor is asked only for a listing the ownership source does
+   * not cover — which is routing, not a fallback. Asking Twelve Data first and
+   * Dhan afterwards would be the chain `resolveFinancialDataProvider` exists to
+   * forbid: provenance is a per-value field, so a page that silently tries a
+   * second source mislabels whichever one answered.
+   *
+   * The exchange check is not a formality. The bridge resolves a BARE ticker
+   * against the Indian scrip master, so an NYSE listing whose ticker also
+   * exists on the NSE — `INFY` is the standing example, flagged on
+   * `SymbolSearchHit` for this reason — would otherwise be handed an unrelated
+   * company's register under the symbol the user searched. A register
+   * attributed to the wrong company is worse than no register, so when the
+   * profile cannot say which exchange this is, this section refuses rather
+   * than guesses.
+   */
   async ownershipSection(symbol: string) {
+    if (this.ownership) {
+      const profile = await this.profileSection(symbol);
+      if (!profile.ok) {
+        return unavailable<never>(
+          `the shareholding register cannot be attributed without knowing which exchange ${symbol} trades on (${profile.reason})`,
+        ) as ResearchSection<never>;
+      }
+      if (this.ownership.covers(profile.value.exchange)) {
+        try {
+          const data = await this.ownership.getOwnership(symbol);
+          return available(data, data.provenance);
+        } catch (err) {
+          return unavailable<never>(describe(err)) as ResearchSection<never>;
+        }
+      }
+    }
+
     try {
       const data = await this.provider.getOwnership(symbol);
       return available(data, data.provenance);
@@ -828,6 +917,33 @@ export class ResearchService {
       segments,
       provider: this.provider.name,
       generatedAt: new Date().toISOString(),
+    };
+  }
+}
+
+/**
+ * The configured ownership source, or null when none is set.
+ *
+ * Mirrors `lazyProvider`'s reasoning and adds one of its own: a bad
+ * `RESEARCH_OWNERSHIP_PROVIDER` affects exactly ONE section, so it must not
+ * abort API boot and must not take the rest of the research page with it.
+ * Instead the stub refuses with the configuration error as its reason, which
+ * is what puts the misconfiguration on screen where someone will see it.
+ */
+function lazyOwnershipProvider(): OwnershipDataProvider | null {
+  try {
+    return resolveOwnershipProvider();
+  } catch (err) {
+    const reason = err instanceof FundamentalsUnavailableError ? err.detail : String(err);
+    return {
+      name: 'unconfigured',
+      // Claims every listing on purpose: the point is that the misconfiguration
+      // is REPORTED rather than quietly routed around to another vendor, which
+      // would hide it for as long as the env var stayed wrong.
+      covers: () => true,
+      getOwnership: async () => {
+        throw new FundamentalsUnavailableError(reason);
+      },
     };
   }
 }
