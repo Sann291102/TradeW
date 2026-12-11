@@ -17,7 +17,7 @@
  * owner's development database — because it writes and deletes its own rows.
  */
 import { ConflictException } from '@nestjs/common';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import type { TradeCandidate } from '@tradew/strategy-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AdminController } from '../admin/admin.controller';
@@ -344,6 +344,34 @@ describe.skipIf(!hasDatabase)('Path B safety controls, against a real database',
     const result = await manager.flattenAll({ operator: 'phase1-operator', profileId: 'not-an-autonomous-profile' });
     expect(result).toMatchObject({ requested: 0, flattened: 0 });
     expect(profileId).not.toBe('');
+  });
+
+  it('recovers a stuck PENDING claim (no order ever placed): FAILED + audited, row kept', async () => {
+    const template = await prisma.autonomousTrade.findFirst({ where: { candidate: { brainVersion: 'phase1-test' } } });
+    expect(template).not.toBeNull();
+    const { id: _id, candidateId: _c, createdAt: _ca, updatedAt: _u, ...rest } = template!;
+    const stuck = await prisma.autonomousTrade.create({
+      data: {
+        ...(rest as unknown as Prisma.AutonomousTradeUncheckedCreateInput),
+        candidateId: await candidateRow(),
+        entryOrderId: null,
+        orderStatus: 'PENDING',
+        positionStatus: 'PENDING',
+        exitOrderId: null, exitPrice: null, exitAt: null, exitReason: null,
+        createdAt: new Date(NOW.getTime() - 10 * 60_000),
+      },
+    });
+    // While PENDING it holds the symbol: a new candidate is refused.
+    const blocked = await execution.execute(await candidateRow(), candidate(), 'agent', NOW);
+    expect(blocked.refusal).toBe('symbol-already-open');
+
+    const summary = await manager.manageAll(NOW);
+    expect(summary.recovered).toBe(1);
+    const after = await prisma.autonomousTrade.findUnique({ where: { id: stuck.id } });
+    expect(after?.positionStatus).toBe('FAILED');
+    expect(after?.exitReason).toMatch(/no entry order was ever placed/);
+    const audit = await prisma.auditEvent.findFirst({ where: { eventType: 'autonomous.pending-recovered', userId } });
+    expect(audit?.metadata).toMatchObject({ tradeId: stuck.id, from: 'PENDING', to: 'FAILED' });
   });
 
   it('allows the wallet reset once Path B holds nothing', async () => {

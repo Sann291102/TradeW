@@ -122,6 +122,13 @@ export type ExecutionRefusal =
    */
   | 'execution-error';
 
+/** Thrown inside the claim transaction when the symbol is already held. */
+class SymbolBusyError extends Error {
+  constructor(readonly tradeId: string) {
+    super(`symbol already held by ${tradeId}`);
+  }
+}
+
 export interface ExecutionResult {
   executed: boolean;
   tradeId: string | null;
@@ -276,8 +283,10 @@ export class AutonomousExecutionService {
     // which Prisma's schema cannot express — so it would drift from the
     // schema and `migrate dev` would try to drop it. Left as an application
     // guard with the limit stated rather than a hidden index that lies.
+    // PENDING counts as held: a claimed trade whose order has not resolved is a
+    // position in flight, and a second claim beside it is the same double risk.
     const openOnSymbol = await this.prisma.autonomousTrade.findFirst({
-      where: { symbol: candidate.symbol, positionStatus: 'OPEN' },
+      where: { symbol: candidate.symbol, positionStatus: { in: ['OPEN', 'PENDING'] } },
       select: { id: true, tradedSymbol: true, entryAt: true },
     });
     if (openOnSymbol) {
@@ -501,7 +510,24 @@ export class AutonomousExecutionService {
     // ---- 9. CLAIM the candidate, THEN place the order -----------------------
     let tradeId: string;
     try {
-      const claimed = await this.prisma.autonomousTrade.create({
+      // Narrowed above (`no-plan`); bound here so the closure below keeps it.
+      const plan = candidate.plan;
+      // ---- 9a. Per-symbol atomicity at the claim ---------------------------
+      //
+      // The check at 1b ran before the network calls above, so another worker
+      // could have claimed this symbol since. The re-check and the insert run in
+      // ONE short transaction holding a Postgres advisory lock keyed on the
+      // symbol: two API processes serialize here, and the second one sees the
+      // first one's row. No schema change and no partial index for Prisma to
+      // drift from (see the note at 1b); the lock is released at commit.
+      const claimed = await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`autonomous-trade:${candidate.symbol}`}))`;
+        const busy = await tx.autonomousTrade.findFirst({
+          where: { symbol: candidate.symbol, positionStatus: { in: ['OPEN', 'PENDING'] } },
+          select: { id: true },
+        });
+        if (busy) throw new SymbolBusyError(busy.id);
+        return tx.autonomousTrade.create({
         data: {
           candidateId,
           market: candidate.market,
@@ -514,7 +540,7 @@ export class AutonomousExecutionService {
           // read a long put as a short, and it exited the position on the tick
           // it opened. The index view is not lost — `optionType` carries it
           // (CE = bullish, PE = bearish).
-          direction: contract.optionType ? 'long' : candidate.plan.direction,
+          direction: contract.optionType ? 'long' : plan.direction,
           brainVersion: BRAIN_VERSION,
           tradedSymbol: contract.tradedSymbol,
           instrumentId: instrument.id,
@@ -524,10 +550,10 @@ export class AutonomousExecutionService {
           lotSize: instrument.lotSize,
           lots: sizing.lots,
           quantity: sizing.quantity,
-          indexEntry: new Prisma.Decimal(candidate.plan.entry),
-          indexStop: new Prisma.Decimal(candidate.plan.stop),
-          indexTarget: new Prisma.Decimal(candidate.plan.target),
-          indexFirstReward: new Prisma.Decimal(candidate.plan.firstRewardPrice),
+          indexEntry: new Prisma.Decimal(plan.entry),
+          indexStop: new Prisma.Decimal(plan.stop),
+          indexTarget: new Prisma.Decimal(plan.target),
+          indexFirstReward: new Prisma.Decimal(plan.firstRewardPrice),
           plannedEntry: new Prisma.Decimal(contract.tradable.entry),
           initialStop: new Prisma.Decimal(contract.tradable.stop),
           initialTarget: new Prisma.Decimal(contract.tradable.target),
@@ -554,7 +580,7 @@ export class AutonomousExecutionService {
             symbol: candidate.symbol,
             regime: candidate.regime,
             bias: candidate.bias,
-            indexDirection: candidate.plan.direction,
+            indexDirection: plan.direction,
             tradedSymbol: contract.tradedSymbol,
             optionType: contract.optionType,
             entry: contract.tradable.entry,
@@ -581,9 +607,17 @@ export class AutonomousExecutionService {
           } as unknown as Prisma.InputJsonValue,
         },
         select: { id: true },
+        });
       });
       tradeId = claimed.id;
     } catch (err) {
+      if (err instanceof SymbolBusyError) {
+        const detail =
+          `${candidate.symbol} was claimed by trade ${err.tradeId} while this candidate was being ` +
+          `priced. One directional view, one position — no second order was placed.`;
+        check('symbol-concurrency', false, detail);
+        return refuse('symbol-already-open', detail);
+      }
       // A unique violation here is another worker winning the race — the
       // correct, quiet outcome.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {

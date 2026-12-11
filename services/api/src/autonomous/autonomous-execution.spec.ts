@@ -79,6 +79,7 @@ const goodContract = {
 };
 
 function harness(over: Record<string, unknown> = {}) {
+  let claimReads = 0;
   const created: Record<string, unknown>[] = [];
   const placed: Record<string, unknown>[] = [];
 
@@ -86,7 +87,15 @@ function harness(over: Record<string, unknown> = {}) {
     autonomousTrade: {
       findUnique: vi.fn(async () => (over.existingTrade as unknown) ?? null),
       // The per-symbol concurrency guard reads this. Default: nothing open.
-      findFirst: vi.fn(async () => (over.openOnSymbol as unknown) ?? null),
+      findFirst: vi.fn(async () => {
+        if (over.claimRace) {
+          // First call is the early check (clear); the second is the re-check
+          // inside the claim transaction (taken).
+          claimReads += 1;
+          return claimReads > 1 ? { id: 'trade-other-worker', tradedSymbol: 'x', entryAt: null } : null;
+        }
+        return (over.openOnSymbol as unknown) ?? null;
+      }),
       create: vi.fn(async (args: { data: Record<string, unknown> }) => {
         created.push(args.data);
         return { id: 'trade-1' };
@@ -125,6 +134,15 @@ function harness(over: Record<string, unknown> = {}) {
       findUnique: vi.fn(async () => ({ cashBalance: 500_000, marginUsed: 0 })),
     },
   };
+
+  // The claim runs in a transaction holding a per-symbol advisory lock. The
+  // stub runs the callback against itself; `claimRace` simulates another
+  // worker claiming the symbol between the early check and the claim.
+  const txApi = {
+    $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+    $executeRaw: vi.fn(async () => 1),
+  };
+  Object.assign(prisma, txApi);
 
   const orders = {
     placeOrder: vi.fn(async (userId: string, input: Record<string, unknown>) => {
@@ -196,7 +214,7 @@ function harness(over: Record<string, unknown> = {}) {
     control as never,
     accounts as never,
   );
-  return { service, prisma, orders, marketPrice, contracts, control, accounts, created, placed };
+  return { service, prisma, txApi, orders, marketPrice, contracts, control, accounts, created, placed };
 }
 
 beforeEach(() => {
@@ -527,13 +545,13 @@ describe('one open position per symbol', () => {
     );
   });
 
-  it('looks only for an OPEN position on THIS symbol', async () => {
+  it('looks only for an OPEN or PENDING position on THIS symbol', async () => {
     const h = harness();
     await h.service.execute('cand-1', candidate(), 'agent', NOW);
 
     expect(h.prisma.autonomousTrade.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({ positionStatus: 'OPEN' }),
+        where: expect.objectContaining({ symbol: 'NIFTY', positionStatus: { in: ['OPEN', 'PENDING'] } }),
       }),
     );
   });
@@ -617,5 +635,25 @@ describe('venue-aware freshness', () => {
     const h = harness();
     await h.service.execute('cand-1', candidate(), 'agent', NOW);
     expect(h.marketPrice.feedFreshness).toHaveBeenCalledWith('NSE', NOW);
+  });
+});
+
+describe('per-symbol atomicity at the claim', () => {
+  it('re-checks the symbol under an advisory lock and refuses when another worker claimed it', async () => {
+    const h = harness({ claimRace: true });
+    const out = await h.service.execute('cand-1', candidate(), 'agent', NOW);
+    expect(out.executed).toBe(false);
+    expect(out.refusal).toBe('symbol-already-open');
+    expect(out.detail).toMatch(/trade-other-worker/);
+    expect(h.created).toEqual([]);
+    expect(h.placed).toEqual([]);
+    expect(h.txApi.$executeRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats a PENDING trade on the symbol as held', async () => {
+    const h = harness();
+    await h.service.execute('cand-1', candidate(), 'agent', NOW);
+    const firstCheck = h.prisma.autonomousTrade.findFirst.mock.calls[0] as unknown as [{ where: { positionStatus: unknown } }];
+    expect(firstCheck[0].where.positionStatus).toEqual({ in: ['OPEN', 'PENDING'] });
   });
 });
