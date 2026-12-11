@@ -24,6 +24,29 @@ import { TELEMETRY_INGEST_PATH } from './forwarder';
  */
 const LINK_FAILURE_STATUSES = new Set([401, 403, 407, 408, 429]);
 
+/**
+ * Names the calling process on every TradeW-bound request, so the receiver can
+ * account for who it served (the live-feed bridge's per-consumer distribution
+ * counters). Same value as `CALLER_HEADER` in @tradew/market-data.
+ */
+export const TRADEW_CALLER_HEADER = 'x-tradew-caller';
+
+function withCaller(self: string, input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]): [Parameters<typeof fetch>[0], Parameters<typeof fetch>[1]] {
+  try {
+    if (typeof Request !== 'undefined' && input instanceof Request) {
+      if (input.headers.has(TRADEW_CALLER_HEADER)) return [input, init];
+      const headers = new Headers(input.headers);
+      headers.set(TRADEW_CALLER_HEADER, self);
+      return [new Request(input, { headers }), init];
+    }
+    const headers = new Headers(init?.headers);
+    if (!headers.has(TRADEW_CALLER_HEADER)) headers.set(TRADEW_CALLER_HEADER, self);
+    return [input, { ...init, headers }];
+  } catch {
+    return [input, init];
+  }
+}
+
 /** Every URL env var a process is reached through, across all callers. */
 const URL_ENVS: Partial<Record<ProcessId, string[]>> = {
   sentinel: ['SENTINEL_SERVICE_URL', 'SENTINEL_URL'],
@@ -99,8 +122,9 @@ export function installFetchObserver(self: ProcessId, env: NodeJS.ProcessEnv = p
 
     const edgeId = httpConnectionFor(self, dest.process, dest.path);
     const startedAt = Date.now();
+    const [callInput, callInit] = withCaller(self, input, init);
     try {
-      const res = await original(input, init);
+      const res = await original(callInput, callInit);
       const failed =
         res.status >= 500 ||
         LINK_FAILURE_STATUSES.has(res.status) ||

@@ -131,7 +131,9 @@ describe('fetch observer', () => {
       'http://sentinel:4010/health': 500,
       'https://example.com/x': 500,
     };
-    globalThis.fetch = (async (input: string) => {
+    const callers: Array<string | null> = [];
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      callers.push(new Headers(init?.headers).get('x-tradew-caller'));
       const a = answers[input];
       if (a === 'throw') throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
       return new Response('{}', { status: a as number });
@@ -156,5 +158,8 @@ describe('fetch observer', () => {
     // 404 on a fixed endpoint: something else is listening on that port.
     expect(by.get('api->live-feed:status')).toMatchObject({ successes: 0, failures: 1 });
     expect(edges).toHaveLength(5);
+    // Observed TradeW-bound calls name their caller; probes and foreign hosts pass through untouched.
+    expect(callers.filter((c) => c === 'api')).toHaveLength(5);
+    expect(callers.filter((c) => c === null)).toHaveLength(2); // the health probe and the foreign host
   });
 });

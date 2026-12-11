@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PROCESSES } from '@tradew/ai-core';
-import { probeUrl } from './service-probe.service';
+import { probeUrl, reportedState } from './service-probe.service';
 
 const proc = (id: string) => PROCESSES.find((p) => p.id === id)!;
 
@@ -22,5 +22,36 @@ describe('service probe targets', () => {
 
   it('has no probe for a process without a health path', () => {
     expect(probeUrl(proc('postgres'), {})).toBeNull();
+  });
+});
+
+
+describe('reportedState', () => {
+  it('keeps the bridge feed state and distribution, drops everything else, and bounds the size', () => {
+    const body = {
+      status: 'degraded',
+      reason: 'last tick 90 s ago during an open session',
+      feedStatus: 'connected',
+      lastTickAgeMs: 90_000,
+      ticksLastMinute: 0,
+      marketOpen: true,
+      credential: { healthy: true, source: 'file', lastFault: null, token: 'never-kept' },
+      distribution: { since: '2026-12-11T03:30:00.000Z', consumers: [{ consumer: 'api', requests: 3 }] },
+      secret: 'x',
+    };
+    const r = reportedState(body)!;
+    expect(r).toEqual({
+      marketOpen: true,
+      feedStatus: 'connected',
+      lastTickAgeMs: 90_000,
+      ticksLastMinute: 0,
+      credential: { healthy: true, lastFault: null },
+      distribution: { since: '2026-12-11T03:30:00.000Z', consumers: [{ consumer: 'api', requests: 3 }] },
+    });
+    expect(JSON.stringify(r)).not.toContain('never-kept');
+    const huge = reportedState({ feedStatus: 'connected', distribution: { consumers: Array.from({ length: 20 }, () => ({ pad: 'x'.repeat(2_000) })) } })!;
+    expect(huge.distribution).toBeUndefined();
+    expect(reportedState({ status: 'ok' })).toBeUndefined();
+    expect(reportedState(null)).toBeUndefined();
   });
 });

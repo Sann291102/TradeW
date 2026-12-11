@@ -21,6 +21,8 @@ from app.core import telemetry
 
 # Registry id of this link (packages/ai-core/src/registry/connections.ts).
 _EDGE = "sentinel-py->live-feed:candles"
+# Names this service to the bridge's per-consumer distribution counters.
+_CALLER = {"x-tradew-caller": "sentinel-py"}
 
 
 class MarketDataUnavailableError(Exception):
@@ -80,7 +82,7 @@ def _to_candles(payload: dict, what: str, symbol: str) -> list[Candle]:
 
 async def fetch_index_candles(symbol: str, interval: str = "15m", days: int = 1) -> list[Candle]:
     """Spot/index candles — GET /candles on the bridge."""
-    async with httpx.AsyncClient(timeout=_timeout()) as client:
+    async with httpx.AsyncClient(timeout=_timeout(), headers=_CALLER) as client:
         started = time.monotonic()
         try:
             resp = await client.get(
@@ -126,7 +128,7 @@ async def fetch_option_candles(
     }
     if security_id:
         params["securityId"] = security_id
-    async with httpx.AsyncClient(timeout=_timeout()) as client:
+    async with httpx.AsyncClient(timeout=_timeout(), headers=_CALLER) as client:
         started = time.monotonic()
         try:
             resp = await client.get(f"{_feed_url()}/candles/option", params=params)

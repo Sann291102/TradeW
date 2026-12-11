@@ -27,6 +27,11 @@ import {
   type PriceSource,
   type ResolvedCredential,
   type ScripMasterRow,
+  DistributionStats,
+  TickClock,
+  bridgeHealth,
+  consumerOf,
+  routeOf,
 } from '@tradew/market-data';
 import {
   describeExpiryResolution,
@@ -744,6 +749,13 @@ function scheduleBroadcast() {
 }
 
 let feedStatus = 'idle';
+/**
+ * Distribution, measured here at the source (see
+ * packages/market-data/src/distribution): every response this bridge sends,
+ * by consumer and route, and every tick it receives from Dhan.
+ */
+const distribution = new DistributionStats();
+const tickClock = new TickClock();
 let feedReason: string | undefined;
 /** Which last-trade-time encoding the live connection settled on. Published
  *  on /status: the freshness gate is computed from these stamps, so which
@@ -804,6 +816,9 @@ async function startFeed(
   const metaByRef = new Map(allInstruments.map((m) => [`${m.exchangeSegment}:${m.securityId}`, m]));
 
   feed.onTick((tick) => {
+    // Any tick at all, before the filters below: this is the "is Dhan still
+    // delivering?" clock, not the per-instrument price store.
+    tickClock.tick();
     // Option contracts are subscribed on demand and are deliberately not part
     // of `allInstruments` — their price is overlaid onto the option-chain
     // response (see optionLtpBySecurityId) rather than broadcast as a quote.
@@ -1920,6 +1935,25 @@ async function main(): Promise<void> {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', `http://localhost:${PORT}`);
 
+    // Who was served what. Recorded when the response completes (or the
+    // client goes away), with the status actually sent. Health probes are
+    // infrastructure, not distribution, and are left out.
+    const servedAt = Date.now();
+    const consumer = consumerOf(req.headers);
+    const route = routeOf(url.pathname);
+    if (route !== '/health') {
+      let recorded = false;
+      const record = (status: number) => {
+        if (recorded) return;
+        recorded = true;
+        distribution.record(consumer, route, status, Date.now() - servedAt);
+      };
+      res.once('finish', () => record(res.statusCode));
+      // A stream that closes without finishing is a client leaving, which for
+      // /stream is the normal end; for anything else it is a dropped request.
+      res.once('close', () => record(res.writableFinished || route === '/stream' ? res.statusCode : 0));
+    }
+
     // CORS: reflect an allowlisted origin instead of the previous `*`.
     //
     // Everything served here is public read-only market data, so `*` leaked
@@ -1942,6 +1976,40 @@ async function main(): Promise<void> {
     // cookies, and sending it would let a browser attach ambient credentials to
     // requests here.
     res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    // The bridge's own verdict, for the API's service probe and container
+    // healthchecks. Always 200 while this process answers — the verdict is in
+    // the body — so a closed market or a dead token cannot restart-loop it.
+    if (url.pathname === '/health') {
+      const lastTickAt = tickClock.lastAt();
+      const lastTickAgeMs = lastTickAt === null ? null : Date.now() - lastTickAt;
+      const credential = dhanCredential.state();
+      const marketOpen = isMarketOpen();
+      const verdict = bridgeHealth({
+        marketOpen,
+        feedStatus,
+        feedReason,
+        lastTickAgeMs,
+        credentialHealthy: credential.healthy,
+        credentialFault: credential.lastFault,
+      });
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          status: verdict.status,
+          reason: verdict.reason,
+          marketOpen,
+          feedStatus,
+          feedReason: feedReason ?? null,
+          lastTickAt: lastTickAt === null ? null : new Date(lastTickAt).toISOString(),
+          lastTickAgeMs,
+          ticksLastMinute: tickClock.perMinute(),
+          credential: { healthy: credential.healthy, source: credential.source, lastFault: credential.lastFault },
+          distribution: { since: new Date(distribution.since).toISOString(), consumers: distribution.snapshot() },
+        }),
+      );
+      return;
+    }
 
     if (url.pathname === '/status') {
       res.setHeader('Content-Type', 'application/json');
@@ -1973,6 +2041,8 @@ async function main(): Promise<void> {
             file: LAST_PRICE_FILE,
           },
           upstream: { candles: candleGuard.stats(), expiries: expiryGuard.stats(), optionQueueDepth },
+          ticks: { lastAt: tickClock.lastAt() === null ? null : new Date(tickClock.lastAt() as number).toISOString(), lastMinute: tickClock.perMinute() },
+          distribution: { since: new Date(distribution.since).toISOString(), consumers: distribution.snapshot() },
         }),
       );
       return;

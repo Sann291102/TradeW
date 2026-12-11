@@ -79,3 +79,7 @@ export { dhanBucketStart } from './providers/dhan/dhan-bar-bucket';
 // three providers, one shape. Its `currency-policy` module is the single owner
 // of the market-currency vs paper-account-currency distinction.
 export * from './universe';
+
+// Live market-data distribution, measured at the bridge: per-consumer request
+// accounting, tick freshness and the bridge's own health verdict.
+export * from './distribution/distribution';

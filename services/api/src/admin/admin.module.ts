@@ -3,7 +3,7 @@ import { AdminBillingController } from './admin-billing.controller';
 import { AdminNotificationsController } from './admin-notifications.controller';
 import { AdminRegistryController } from './admin-registry.controller';
 import { RegistryModule } from '../registry/registry.module';
-import { AdminConnectionsController } from './admin-connections.controller';
+import { AdminConnectionsController, AdminMarketDistributionController } from './admin-connections.controller';
 import { ConnectionsModule } from '../connections/connections.module';
 import { Module } from '@nestjs/common';
 import { AdminController } from './admin.controller';
@@ -60,7 +60,7 @@ import { PaperExecutionModule } from '../paper-execution/paper-execution.module'
   // and until now no API surface could tell a dead bridge from a dead broker
   // socket from a silent one.
   imports: [CognitionModule, PaperExecutionModule, AutonomousModule, SimModule, BillingModule, RegistryModule, ConnectionsModule],
-  controllers: [AdminController, OperatorController, AdminEmailTemplatesController, AdminBillingController, AdminNotificationsController, AdminRegistryController, AdminConnectionsController],
+  controllers: [AdminController, OperatorController, AdminEmailTemplatesController, AdminBillingController, AdminNotificationsController, AdminRegistryController, AdminConnectionsController, AdminMarketDistributionController],
   providers: [AdminService, AdminGuard, AdminAccessGuard, OperatorService],
 })
 export class AdminModule {}

@@ -20,6 +20,7 @@ export default defineConfig({
       // naive conversion filed every session one calendar day early and put
       // trading sessions on Sundays. Found by auditing the table, not by a
       // test — these are the assertions that would have caught it.
+      'src/distribution/distribution.spec.ts',
       'src/providers/dhan/dhan-bar-bucket.spec.ts',
       // The 2026-08-17 Sentinel outage, as executable regressions: credential
       // lifecycle under Dhan's 24h regulatory cap, fault-vs-absence

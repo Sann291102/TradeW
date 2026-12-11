@@ -15,6 +15,30 @@ export interface ProbeResult {
   latencyMs: number;
   detail: string;
   url: string | null;
+  /** What the process reported about itself, kept verbatim where it is bounded (see `reportedState`). */
+  reported?: Record<string, unknown>;
+}
+
+/**
+ * The parts of a /health body worth keeping on the probe heartbeat. Only the
+ * live-feed bridge reports more than up/degraded today: its Dhan feed state,
+ * tick freshness and who it served (packages/market-data/src/distribution).
+ * Bounded so a misbehaving process cannot bloat the heartbeat row.
+ */
+export function reportedState(body: Record<string, unknown> | null): Record<string, unknown> | undefined {
+  if (!body) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const k of ['marketOpen', 'feedStatus', 'feedReason', 'lastTickAt', 'lastTickAgeMs', 'ticksLastMinute']) {
+    if (k in body) out[k] = body[k];
+  }
+  const cred = body.credential as Record<string, unknown> | undefined;
+  if (cred && typeof cred === 'object') out.credential = { healthy: cred.healthy === true, lastFault: typeof cred.lastFault === 'string' ? cred.lastFault.slice(0, 200) : null };
+  const dist = body.distribution as { since?: unknown; consumers?: unknown } | undefined;
+  if (dist && Array.isArray(dist.consumers)) {
+    out.distribution = { since: dist.since ?? null, consumers: dist.consumers.slice(0, 20) };
+  }
+  if (JSON.stringify(out).length > 16_000) delete out.distribution;
+  return Object.keys(out).length ? out : undefined;
 }
 
 /**
@@ -82,7 +106,7 @@ export class ServiceProbeService implements OnModuleInit, OnModuleDestroy {
           kind: 'probe',
           detail: r.detail,
           error: r.ok ? undefined : r.detail,
-          meta: { latencyMs: r.latencyMs, url: r.url ? new URL(r.url).pathname : null },
+          meta: { latencyMs: r.latencyMs, url: r.url ? new URL(r.url).pathname : null, ...(r.reported ? { reported: r.reported } : {}) },
           at: Date.now(),
         });
       }
@@ -130,6 +154,7 @@ export class ServiceProbeService implements OnModuleInit, OnModuleDestroy {
         latencyMs,
         detail: degraded ? `answered ${res.status}, reports degraded${typeof body?.reason === 'string' ? `: ${body.reason}` : ''}` : `answered ${res.status} in ${latencyMs} ms`,
         url,
+        reported: reportedState(body),
       };
     } catch (err) {
       return { processId: p.id, ok: false, status: 'error', latencyMs: Date.now() - startedAt, detail: errText(err), url };
