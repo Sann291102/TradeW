@@ -1,8 +1,8 @@
 import { MARKET_VENUES, isVenueOpen, venueForExchangeSegment, type MarketVenue } from '@tradew/market-data';
 
 /**
- * Quote freshness per venue — the far end of distribution: did live prices
- * actually reach the database each consumer reads?
+ * Stored-quote freshness per venue: did live prices reach the database the
+ * quotes API and holdings read? (The OMS prices from the bridge directly.)
  *
  * Pure: the service feeds it grouped rows and a clock.
  */
@@ -68,8 +68,8 @@ export function venueFreshness(rows: QuoteGroupRow[], now: Date): VenueFreshness
     } else if (liveInstruments === 0) {
       verdict = 'no-live-quotes';
       reason = simulatedInstruments
-        ? `Session open but only simulated (seed) prices are stored for ${simulatedInstruments} instrument(s).`
-        : 'Session open and no quote is stored for this venue.';
+        ? `Session open but only simulated (seed) prices are stored for ${simulatedInstruments} instrument(s); is the market-data ingestor running?`
+        : 'Session open and no quote is stored for this venue; is the market-data ingestor running?';
     } else if (freshInstruments === 0) {
       verdict = 'stale';
       reason = `Session open; newest live quote is ${fmtAge(ageMs!)} old (fresh means under ${QUOTE_FRESH_MS / 1000} s).`;

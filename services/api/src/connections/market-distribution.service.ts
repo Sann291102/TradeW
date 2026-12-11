@@ -13,7 +13,9 @@ const BRIDGE_REPORT_STALE_MS = 90_000;
  *   1. the bridge's report of itself, from the API's last /health probe —
  *      Dhan feed state, tick freshness, and who it served;
  *   2. the measured links that read from the bridge (connection monitor);
- *   3. quote freshness per venue in the database the consumers actually read.
+ *   3. quote freshness per venue in the database, which the quotes API and
+ *      holdings read (the OMS prices from the bridge, so this is one path of
+ *      several, labelled as such).
  */
 @Injectable()
 export class MarketDistributionService {
@@ -65,7 +67,13 @@ export class MarketDistributionService {
         : null,
       bridgeNote: probe ? null : 'The API has not probed the bridge (no DHAN_LIVE_URL, or the service probe is off), so its own report is unknown.',
       consumers: links.filter((l) => l.toProcess === 'live-feed'),
-      venues: venueFreshness(quoteRows, now),
+      storedQuotes: {
+        note:
+          'Quotes stored in the database by the market-data ingestor, read by the quotes API and holdings. ' +
+          'The paper OMS and the autonomous brain price from the bridge directly, so a venue with no stored ' +
+          'quotes here can still trade: read the bridge report and the links above for that path.',
+        venues: venueFreshness(quoteRows, now),
+      },
     };
   }
 }

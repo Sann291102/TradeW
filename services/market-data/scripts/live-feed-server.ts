@@ -1978,7 +1978,8 @@ async function main(): Promise<void> {
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     // The bridge's own verdict, for the API's service probe and container
-    // healthchecks. Always 200 while this process answers — the verdict is in
+    // healthchecks. NOT on the web app's public /feed allowlist, and must stay
+    // off it: the body names the internal services this bridge serves. Always 200 while this process answers — the verdict is in
     // the body — so a closed market or a dead token cannot restart-loop it.
     if (url.pathname === '/health') {
       const lastTickAt = tickClock.lastAt();
@@ -2042,7 +2043,10 @@ async function main(): Promise<void> {
           },
           upstream: { candles: candleGuard.stats(), expiries: expiryGuard.stats(), optionQueueDepth },
           ticks: { lastAt: tickClock.lastAt() === null ? null : new Date(tickClock.lastAt() as number).toISOString(), lastMinute: tickClock.perMinute() },
-          distribution: { since: new Date(distribution.since).toISOString(), consumers: distribution.snapshot() },
+          // NO per-consumer distribution here: /status is on the web app's
+          // public /feed allowlist (apps/web/feed-proxy-routes.mjs), and which
+          // internal services read this bridge is not the internet's business.
+          // It is on /health, which is not proxied.
         }),
       );
       return;
