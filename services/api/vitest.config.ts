@@ -21,6 +21,12 @@ import { defineConfig } from 'vitest/config';
  */
 export default defineConfig({
   test: {
+    // The real-database specs share one Postgres and some state in it is global
+    // by design (the `ExecutionControl` halt row). Run in parallel, the Path B
+    // safety spec's halt made the Path A lifecycle spec's entries refuse. With a
+    // TEST_DATABASE_URL, files therefore run one at a time; without one (CI, the
+    // default) every DB spec skips and files stay parallel.
+    fileParallelism: !process.env.TEST_DATABASE_URL,
     include: [
       // The autonomous scanner: the master switch defaulting OFF, the
       // market-data port routing each market to its own source and its own
