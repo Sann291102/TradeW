@@ -36,7 +36,12 @@ export interface ConnectionSpec {
   transport: ConnectionTransport;
   /** What flows over it, in operator words. */
   carries: string;
-  /** Components that make these calls, when `from` is a process. */
+  /**
+   * DECLARED callers, when `from` is a process: the components whose code
+   * makes these calls. Traffic is measured per process, not per caller, so
+   * this list must never be used to light a component-level link — the
+   * console draws HTTP links process → process and shows this as "declared".
+   */
   callers?: string[];
   /** HTTP: path prefixes (relative to the destination's base URL) that belong to this connection. */
   paths?: string[];
@@ -52,6 +57,12 @@ export interface ConnectionSpec {
   maxFreshnessMs?: number;
   /** Mean latency above this marks the link degraded. */
   latencyBudgetMs?: number;
+  /**
+   * HTTP: a 404 here is a negative ANSWER (unknown symbol, no such contract),
+   * so the link worked. Unset, a 404 means the route itself is missing — the
+   * wrong service on the port — and the link is failing.
+   */
+  notFoundIsAnswer?: boolean;
 }
 
 const SENTINEL_CALLERS = ['api.tara-orchestrator', 'api.research-analysis'];
@@ -149,11 +160,12 @@ export const CONNECTIONS: ConnectionSpec[] = [
   }),
   http('api', 'sentinel', 'learning', 'Brain search, strategy stats, calibration and market-close review', ['/learning', '/brain', '/strategies', '/improvement', '/market-close', '/reasoning'], {
     callers: ['api.tara-orchestrator', 'api.execution-learning'],
+    notFoundIsAnswer: true,
   }),
   http('api', 'sentinel', 'backtest', 'Backtest scans', ['/backtest'], { callers: ['api.backtest-runner'], latencyBudgetMs: 60_000 }),
 
   // ───────────── API → other services (HTTP) ─────────────
-  http('api', 'sentinel-py', 'strategies', 'Natural-language strategy parsing and watch management', ['/'], { callers: ['api.tara-orchestrator'] }),
+  http('api', 'sentinel-py', 'strategies', 'Natural-language strategy parsing and watch management', ['/'], { callers: ['api.tara-orchestrator'], notFoundIsAnswer: true }),
   http('api', 'tradew-ai', 'assistant', 'Utterances for the assistant planner; plans back', ['/assistant'], { callers: ['api.tara-orchestrator'], latencyBudgetMs: 20_000 }),
 
   // ───────────── API → live-feed bridge (HTTP) ─────────────
@@ -163,13 +175,14 @@ export const CONNECTIONS: ConnectionSpec[] = [
     latencyBudgetMs: 1_500,
   }),
   http('api', 'live-feed', 'candles', 'Intraday candles for the setup scanner and contract selection', ['/candles'], {
+    notFoundIsAnswer: true,
     callers: ['api.autonomous-setup-scanner', 'api.autonomous-brain'],
     expectedIntervalMs: 60_000,
     sessionBound: true,
     gate: { env: 'AUTONOMOUS_OBSERVER_ENABLED', defaultOn: false },
   }),
-  http('api', 'live-feed', 'instruments', 'Instrument and option-contract resolution', ['/instrument'], { callers: ['api.paper-execution', 'api.autonomous-brain'] }),
-  http('api', 'live-feed', 'option-chain', 'Option chains for contract selection', ['/optionchain'], { callers: ['api.autonomous-brain'], latencyBudgetMs: 6_000 }),
+  http('api', 'live-feed', 'instruments', 'Instrument and option-contract resolution', ['/instrument'], { callers: ['api.paper-execution', 'api.autonomous-brain'], notFoundIsAnswer: true }),
+  http('api', 'live-feed', 'option-chain', 'Option chains for contract selection', ['/optionchain'], { callers: ['api.autonomous-brain'], latencyBudgetMs: 6_000, notFoundIsAnswer: true }),
   http('api', 'live-feed', 'status', 'Feed state (connected, last tick) for the feed-health watch', ['/status'], {
     callers: ['api.feed-health'],
     expectedIntervalMs: 30_000,
@@ -178,6 +191,7 @@ export const CONNECTIONS: ConnectionSpec[] = [
   // ───────────── Sentinel / sentinel-py → live-feed (HTTP) ─────────────
   http('sentinel', 'live-feed', 'candles', 'Candles for the market watch, Layer B engines and Layer A agents', ['/candles', '/quotes', '/optionchain'], {
     callers: ['sentinel.candle-provider'],
+    notFoundIsAnswer: true,
     expectedIntervalMs: 60_000,
     sessionBound: true,
   }),

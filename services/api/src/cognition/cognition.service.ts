@@ -1,6 +1,6 @@
-import { emitHeartbeat } from '@tradew/ai-core';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import {
+  emitHeartbeat,
   CognitiveNetwork,
   Episode,
   LAYER_DESCRIPTIONS,

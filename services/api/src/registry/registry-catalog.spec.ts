@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { COMPONENTS, PROCESSES, componentForAgent, connectionById } from '@tradew/ai-core';
+import { COMPONENTS, PROCESSES, ROSTER_DISPLAY, componentForAgent, connectionById } from '@tradew/ai-core';
 
 /**
  * Pins the component registry to the code. Each test reads the SOURCE, not a
@@ -108,6 +108,12 @@ describe('component registry ↔ code', () => {
     for (const m of py.matchAll(/_EDGE = "([^"]+)"/g)) ids.add(m[1]);
     expect(ids.size).toBeGreaterThan(6);
     expect([...ids].filter((i) => !connectionById(i)).sort()).toEqual([]);
+  });
+
+  it('the admin agent roster keeps the labels the network screen has always shown', () => {
+    const agents = COMPONENTS.filter((c) => c.telemetry.system && c.telemetry.agent).map((c) => `${c.telemetry.system}|${c.telemetry.agent}`);
+    expect(agents.filter((k) => !ROSTER_DISPLAY[k])).toEqual([]);
+    expect(Object.keys(ROSTER_DISPLAY).filter((k) => !agents.includes(k))).toEqual([]);
   });
 
   it('every component answers the five operator questions', () => {

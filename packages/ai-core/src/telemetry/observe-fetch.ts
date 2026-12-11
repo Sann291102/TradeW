@@ -1,5 +1,5 @@
 import { PROCESSES, type ProcessId } from '../registry/catalog';
-import { httpConnectionFor } from '../registry/connections';
+import { connectionById, httpConnectionFor } from '../registry/connections';
 import { recordEdge } from './edges';
 import { TELEMETRY_INGEST_PATH } from './forwarder';
 
@@ -14,8 +14,10 @@ import { TELEMETRY_INGEST_PATH } from './forwarder';
  *
  * Success means the other side ANSWERED usefully: any status below 500,
  * except 401/403/407/408/429, which mean the link itself is not working
- * (wrong token, throttled, timed out at a proxy). A 404 for an unknown symbol
- * is a working connection carrying a negative answer.
+ * (wrong token, throttled, timed out at a proxy), and except a 404 on a fixed
+ * endpoint, which means something other than the expected service is
+ * listening. A 404 on a lookup endpoint (`notFoundIsAnswer`) is a working
+ * connection carrying a negative answer.
  *
  * Not recorded here: health probes (the service probe records those as
  * process heartbeats) and telemetry forwarding (recorded by the receiver).
@@ -99,7 +101,12 @@ export function installFetchObserver(self: ProcessId, env: NodeJS.ProcessEnv = p
     const startedAt = Date.now();
     try {
       const res = await original(input, init);
-      const failed = res.status >= 500 || LINK_FAILURE_STATUSES.has(res.status);
+      const failed =
+        res.status >= 500 ||
+        LINK_FAILURE_STATUSES.has(res.status) ||
+        // A missing ROUTE is the wrong service on the port; a missing RESOURCE
+        // on a lookup endpoint is an answer.
+        (res.status === 404 && !connectionById(edgeId)?.notFoundIsAnswer);
       recordEdge(edgeId, {
         ok: !failed,
         latencyMs: Date.now() - startedAt,

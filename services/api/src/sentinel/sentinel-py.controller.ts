@@ -69,12 +69,16 @@ export class SentinelPyController {
       return result;
     } catch (err) {
       const status = err instanceof HttpException ? err.getStatus() : 500;
-      recordEdge('sentinel-py->api:notify', {
-        ok: status < 500 && status !== 401 && status !== 403,
-        observedFrom: 'in',
-        latencyMs: Date.now() - startedAt,
-        error: status === 401 || status === 403 ? 'rejected: invalid service token' : status >= 500 ? (err as Error).message : undefined,
-      });
+      // An unauthenticated caller is not sentinel-py and must not be able to
+      // turn its link red, so a 401/403 is not recorded as link traffic.
+      if (status !== 401 && status !== 403) {
+        recordEdge('sentinel-py->api:notify', {
+          ok: status < 500,
+          observedFrom: 'in',
+          latencyMs: Date.now() - startedAt,
+          error: status >= 500 ? (err as Error).message : undefined,
+        });
+      }
       throw err;
     }
   }

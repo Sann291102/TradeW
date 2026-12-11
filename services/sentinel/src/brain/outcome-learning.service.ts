@@ -1,6 +1,5 @@
-import { emitHeartbeat } from '@tradew/ai-core';
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { MemoryStore } from '@tradew/ai-core';
+import { emitHeartbeat, MemoryStore } from '@tradew/ai-core';
 import { MarketDataProvider } from '@tradew/types';
 import { PrismaService } from '../prisma.service';
 import { MARKET_DATA } from '../intelligence/market-intelligence.service';

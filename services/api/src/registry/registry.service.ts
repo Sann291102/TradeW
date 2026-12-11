@@ -200,7 +200,7 @@ export class RegistryService {
         reason,
         lastProbeAt: probe?.lastBeatAt ?? null,
         telemetry: sender
-          ? { forwarding: now.getTime() - sender.lastBatchAt.getTime() < 60_000, lastBatchAt: sender.lastBatchAt, batches: sender.batches, events: sender.events, droppedBySender: sender.droppedBySender }
+          ? { forwarding: now.getTime() - sender.lastBatchAt.getTime() < 60_000, lastBatchAt: sender.batches ? sender.lastBatchAt : null, batches: sender.batches, events: sender.events, droppedBySender: sender.droppedBySender, rejectedBatches: sender.rejectedBatches, lastRejectedAt: sender.lastRejectedAt }
           : null,
       };
     });

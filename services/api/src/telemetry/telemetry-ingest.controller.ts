@@ -117,6 +117,7 @@ export function sanitizeBatch(source: string, batch: Partial<TelemetryBatch>): {
 @Controller()
 export class TelemetryIngestController {
   private readonly logger = new Logger(TelemetryIngestController.name);
+  private lastRefusalLogAt = 0;
 
   constructor(private readonly telemetry: TelemetryService) {}
 
@@ -129,12 +130,19 @@ export class TelemetryIngestController {
     const allowed = sourcesForToken(token);
     const link = connectionById(`${claimed}->api:telemetry`);
     if (!allowed.has(claimed)) {
-      // A known sender that cannot authenticate IS a failing link (a rotated
-      // token, say) — recorded under that link, never under an unknown name.
-      if (link) recordEdge(link.id, { ok: false, observedFrom: 'in', error: 'rejected: invalid service token' });
+      // Counted for the console ("sentinel's batches are being refused"), but
+      // never recorded as link traffic: an unauthenticated request must not
+      // be able to turn a link red.
+      if (link) this.telemetry.noteRejectedBatch(claimed);
       // One line, no token material. A sender with the right token claiming
       // the wrong identity is refused exactly like a wrong token.
-      this.logger.warn(`telemetry ingest refused for claimed source "${claimed.slice(0, 40)}"`);
+      // The route is reachable from the internet through the /api proxy (as
+      // the sentinel-py notify ingress is), so the line is rate-limited: a
+      // prober must not be able to flood the log.
+      if (Date.now() - this.lastRefusalLogAt > 60_000) {
+        this.lastRefusalLogAt = Date.now();
+        this.logger.warn(`telemetry ingest refused for claimed source "${claimed.slice(0, 40)}" (further refusals this minute not logged)`);
+      }
       throw new UnauthorizedException('Invalid service token for this source');
     }
     const { batch, rejected } = sanitizeBatch(claimed, body);

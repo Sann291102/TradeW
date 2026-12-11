@@ -1,6 +1,6 @@
-import { emitHeartbeat } from '@tradew/ai-core';
 import { Injectable, Logger } from '@nestjs/common';
 import {
+  emitHeartbeat,
   CORE_GUARDRAILS,
   createProviderManager,
   loadProvidersConfigFromEnv,

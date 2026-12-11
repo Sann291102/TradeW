@@ -1,4 +1,4 @@
-import { COMPONENTS } from '@tradew/ai-core';
+import { COMPONENTS, ROSTER_DISPLAY } from '@tradew/ai-core';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -826,7 +826,10 @@ function rosterFromRegistry(): Record<string, Array<{ name: string; label: strin
   for (const c of COMPONENTS) {
     const { system, agent } = c.telemetry;
     if (!system || !agent) continue;
-    (roster[system] ??= []).push({ name: agent, label: c.name, role: c.responsibilities[0] ?? '' });
+    // The label and role the screen has always shown; the catalog's own
+    // wording only for an agent added since.
+    const shown = ROSTER_DISPLAY[`${system}|${agent}`];
+    (roster[system] ??= []).push({ name: agent, label: shown?.label ?? c.name, role: shown?.role ?? c.responsibilities[0] ?? '' });
   }
   return roster;
 }

@@ -346,9 +346,31 @@ export class TelemetryService implements TelemetrySink, OnModuleInit, OnModuleDe
     return { accepted };
   }
 
+  /** Batches refused at the ingress per claimed sender (bad token), in memory. */
+  private readonly rejectedBySource = new Map<string, { count: number; lastAt: number }>();
+
+  noteRejectedBatch(source: string): void {
+    const prev = this.rejectedBySource.get(source);
+    this.rejectedBySource.set(source, { count: (prev?.count ?? 0) + 1, lastAt: Date.now() });
+  }
+
   /** What each remote sender's forwarder last delivered (see `remoteSources`). */
   remoteSenders() {
-    return [...this.remoteSources.entries()].map(([source, s]) => ({ source, ...s, lastBatchAt: new Date(s.lastBatchAt) }));
+    const sources = new Set([...this.remoteSources.keys(), ...this.rejectedBySource.keys()]);
+    return [...sources].map((source) => {
+      const s = this.remoteSources.get(source);
+      const r = this.rejectedBySource.get(source);
+      return {
+        source,
+        instanceId: s?.instanceId ?? null,
+        lastBatchAt: new Date(s?.lastBatchAt ?? 0),
+        batches: s?.batches ?? 0,
+        events: s?.events ?? 0,
+        droppedBySender: s?.droppedBySender ?? 0,
+        rejectedBatches: r?.count ?? 0,
+        lastRejectedAt: r ? new Date(r.lastAt) : null,
+      };
+    });
   }
 
   // ----------------------------------------------------------------- flush

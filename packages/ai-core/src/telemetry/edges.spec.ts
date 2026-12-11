@@ -127,6 +127,7 @@ describe('fetch observer', () => {
       'http://sentinel:4010/observe': 401,
       'http://127.0.0.1:4600/quotes': 'throw',
       'http://127.0.0.1:4600/candles?symbol=NIFTY': 404,
+      'http://127.0.0.1:4600/status': 404,
       'http://sentinel:4010/health': 500,
       'https://example.com/x': 500,
     };
@@ -152,6 +153,8 @@ describe('fetch observer', () => {
     expect(by.get('api->live-feed:candles')).toMatchObject({ successes: 1, failures: 0 });
     // Health probes and foreign hosts are not connections here.
     expect(edges.every((e) => !e.edgeId.includes('health'))).toBe(true);
-    expect(edges).toHaveLength(4);
+    // 404 on a fixed endpoint: something else is listening on that port.
+    expect(by.get('api->live-feed:status')).toMatchObject({ successes: 0, failures: 1 });
+    expect(edges).toHaveLength(5);
   });
 });
