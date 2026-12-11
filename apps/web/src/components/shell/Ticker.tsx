@@ -44,15 +44,43 @@ function MarketStatusBadge({ status }: { status: 'loading' | 'live' | 'closed' |
 }
 
 /**
- * Market ticker (Milestone 2, Step 4) — the scrolling index strip. The 5
- * dashboard indices are sourced from the Dhan live-feed bridge (real broker
- * ticks, no DB, no auth — lib/dhanLiveFeed.ts) when reachable; the extra
- * sector indices (TICKER_EXTRA — not on Dhan's index set here) stay on the M2
- * preview data. Colors are market-direction only. Honors reduced-motion.
+ * Market ticker — the scrolling index strip, entirely real whenever the Dhan
+ * live-feed bridge is reachable (real broker ticks, no DB, no auth — see
+ * lib/dhanLiveFeed.ts). Colors are market-direction only. Honors
+ * reduced-motion.
+ *
+ * ── WHY TICKER_EXTRA NO LONGER PRICES THE LIVE STRIP ───────────────────────
+ *
+ * It used to append four hand-written rows — Midcap Select, NIFTY IT, NIFTY
+ * Auto, NIFTY Pharma — to the live ones unconditionally, on the stated
+ * grounds that those indices were "not on Dhan's index set here". That was
+ * true when it was written and stopped being true when the bridge started
+ * publishing the NSE sectoral indices for the /news Top Sectors grid, and
+ * MIDCPNIFTY as a sixth headline index.
+ *
+ * The result was a page that contradicted itself: the ticker read
+ * "NIFTY IT 42,350.10 +0.76%" from a frozen constant while the sector tile a
+ * few hundred pixels below read the real number from the same screen's feed.
+ * Two different values for one index, both presented as current.
+ *
+ * So the live strip is now the bridge's own rows and nothing else: the
+ * headline indices followed by the sector indices. Nifty Bank is published in
+ * BOTH groups (it is a headline index and the banking sector), so it is
+ * de-duplicated here or it would scroll past twice.
+ *
+ * TICKER_EXTRA is NOT deleted — `lib/instruments/catalog.ts` and
+ * `lib/search/providers.ts` read it as a symbol → display-name map, so it
+ * still backs search for these symbols. It prices only the PREVIEW strip now,
+ * which is shown when the bridge cannot be reached at all and is badged
+ * PREVIEW, where every row is openly placeholder data.
+ *
+ * A bridge too old to publish `sectors` simply yields the headline rows, and
+ * one older still drops MIDCPNIFTY too: fewer rows, all of them true, and no
+ * fabricated ones to contradict.
  */
 export function Ticker() {
   const reduce = useReducedMotion();
-  const { quotes, status } = useDhanLiveFeed();
+  const { quotes, sectors, status } = useDhanLiveFeed();
 
   if (status === 'loading') {
     return (
@@ -64,11 +92,18 @@ export function Ticker() {
     );
   }
 
-  const primary: QuoteDisplayRow[] =
-    (status === 'live' || status === 'closed') && quotes
-      ? quotes.map(toDisplayRow)
-      : INDEX_QUOTES.map(previewRow);
-  const items = [...primary, ...TICKER_EXTRA.map(previewRow)];
+  const live = (status === 'live' || status === 'closed') && quotes;
+
+  // Sector rows the headline group does not already carry. `sectors` is
+  // optional — an older bridge omits it — and null is correctly treated as
+  // "no sector rows to add" rather than an error.
+  const extraSectors = live
+    ? (sectors ?? []).filter((s) => !quotes.some((q) => q.symbol === s.symbol))
+    : [];
+
+  const items: QuoteDisplayRow[] = live
+    ? [...quotes, ...extraSectors].map(toDisplayRow)
+    : [...INDEX_QUOTES, ...TICKER_EXTRA].map(previewRow);
 
   if (reduce) {
     return (

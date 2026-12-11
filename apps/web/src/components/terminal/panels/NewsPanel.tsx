@@ -4,6 +4,7 @@ import { Panel, Badge, Skeleton, type BadgeTone } from '@tradew/ui';
 import { newsTime } from '@/lib/news';
 import { useNews } from '@/lib/query/useNews';
 import type { DockPanelContentProps } from './types';
+import { HeadlineLink } from '@/components/news/HeadlineLink';
 
 /**
  * News slot — the terminal's compact feed, now on real newswires.
@@ -55,17 +56,16 @@ export function NewsPanel({ className, actions, collapsed }: DockPanelContentPro
               <Badge tone={TONE[n.category] ?? 'neutral'} className="mt-0.5 shrink-0 px-1 py-0 text-[8px]">
                 {n.category}
               </Badge>
-              <a
-                href={n.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="group min-w-0 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+              <HeadlineLink
+                url={n.url}
+                className="min-w-0 rounded"
+                linkClassName="group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
               >
                 <p className="text-[12px] leading-snug text-text group-hover:text-teal">{n.title}</p>
                 <span className="font-mono text-[10px] tabular-nums text-faint">
                   {newsTime(n.publishedAt)} · {n.publisher}
                 </span>
-              </a>
+              </HeadlineLink>
             </li>
           ))}
         </ul>

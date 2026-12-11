@@ -12,7 +12,15 @@ export interface NewsItem {
   id: string;
   title: string;
   summary: string;
-  url: string;
+  /**
+   * The publisher's permalink, or null when the source publishes none (Dhan's
+   * news API returns headlines with no link).
+   *
+   * Render a null as plain text, NOT as an anchor. `<a href={undefined}>` is a
+   * link to the current page — a click that looks like it opened the story and
+   * did nothing.
+   */
+  url: string | null;
   publishedAt: string;
   category: string;
   publisher: string;

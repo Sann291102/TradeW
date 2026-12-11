@@ -16,7 +16,7 @@ const POLL_MS = 5000;
  * Only a genuine, sustained outage outlasts the grace period.
  */
 const GRACE_MS = 20000;
-const EMPTY_SNAPSHOT: DhanLiveSnapshot = { marketOpen: false, indices: [], stocks: [], etfs: [], commodities: [] };
+const EMPTY_SNAPSHOT: DhanLiveSnapshot = { marketOpen: false, indices: [], stocks: [], etfs: [], commodities: [], sectors: [] };
 
 type State = { snapshot: DhanLiveSnapshot | null; status: DhanFeedStatus };
 type Listener = (state: State) => void;
@@ -158,6 +158,15 @@ export function useDhanLiveFeed(): {
   stocks: DhanLiveQuote[] | null;
   etfs: DhanLiveQuote[] | null;
   commodities: DhanLiveQuote[] | null;
+  /**
+   * The sectoral indices, or null.
+   *
+   * Null means BOTH "no snapshot yet" and "this bridge build does not publish
+   * sectors" — see `DhanLiveSnapshot.sectors`. A caller must render null as
+   * unavailable, never as an empty grid, because an older bridge serving
+   * perfectly good quotes is not the same thing as a market with no sectors.
+   */
+  sectors: DhanLiveQuote[] | null;
   status: DhanFeedStatus;
 } {
   // Deliberately NOT seeded from the module-level `state` singleton. That
@@ -176,6 +185,9 @@ export function useDhanLiveFeed(): {
     stocks: local.snapshot ? s.stocks : null,
     etfs: local.snapshot ? s.etfs : null,
     commodities: local.snapshot ? s.commodities : null,
+    // `?? null` rather than `?? []`: an older bridge omits the key entirely,
+    // and an empty array would claim the feed answered "no sectors".
+    sectors: local.snapshot ? (s.sectors ?? null) : null,
     status: local.status,
   };
 }
