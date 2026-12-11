@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { COMPONENTS, PROCESSES, componentForAgent } from '@tradew/ai-core';
+import { COMPONENTS, PROCESSES, componentForAgent, connectionById } from '@tradew/ai-core';
 
 /**
  * Pins the component registry to the code. Each test reads the SOURCE, not a
@@ -42,8 +42,6 @@ describe('component registry ↔ code', () => {
       for (const m of src.matchAll(/const [A-Z_]*JOB[A-Z_]* = '([a-z0-9-]+)'/g)) jobs.add(m[1]);
       for (const m of src.matchAll(/leader\.register\('([a-z0-9-]+)'\)/g)) jobs.add(m[1]);
     }
-    // The probe this registry adds registers itself; everything else must be a component.
-    jobs.delete('service-probe');
     const registered = new Set(COMPONENTS.map((c) => c.telemetry.leaseJob).filter(Boolean));
     expect([...jobs].filter((j) => !registered.has(j)).sort()).toEqual([]);
   });
@@ -97,6 +95,19 @@ describe('component registry ↔ code', () => {
     expect(ids.size).toBeGreaterThan(5);
     const known = new Set(COMPONENTS.map((c) => c.id));
     expect([...ids].filter((i) => !known.has(i)).sort()).toEqual([]);
+  });
+
+  it('every connection id recorded in code is a registered connection', () => {
+    const ids = new Set<string>();
+    for (const dir of ['services/api/src', 'services/sentinel/src', 'services/tradew-ai/src']) {
+      for (const file of walk(join(ROOT, dir))) {
+        for (const m of readFileSync(file, 'utf8').matchAll(/(?:withEdge|recordEdge)\(\s*'([^']+)'/g)) ids.add(m[1]);
+      }
+    }
+    const py = read('services/sentinel-py/app/market/feed.py');
+    for (const m of py.matchAll(/_EDGE = "([^"]+)"/g)) ids.add(m[1]);
+    expect(ids.size).toBeGreaterThan(6);
+    expect([...ids].filter((i) => !connectionById(i)).sort()).toEqual([]);
   });
 
   it('every component answers the five operator questions', () => {

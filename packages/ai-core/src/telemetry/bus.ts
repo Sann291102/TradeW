@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { agentConnectionFor } from '../registry/connections';
+import { recordEdge } from './edges';
 import { randomUUID } from 'node:crypto';
 import type {
   AgentActivityEvent,
@@ -197,6 +199,9 @@ export async function trackAgent<T>(
   options: { peer?: string; detail?: string } = {},
 ): Promise<T> {
   const startedAt = Date.now();
+  // A tracked call that IS a registered connection (an engine reporting to
+  // its orchestrator, a desk agent to the desk) is also measured as one.
+  const edgeId = agentConnectionFor(currentTelemetryContext().system, agent);
   emitAgentActivity(agent, 'thinking', { detail: options.detail });
   try {
     const result = await fn();
@@ -204,12 +209,14 @@ export async function trackAgent<T>(
       peer: options.peer ?? 'orchestrator',
       durationMs: Date.now() - startedAt,
     });
+    if (edgeId) recordEdge(edgeId, { ok: true, latencyMs: Date.now() - startedAt });
     return result;
   } catch (err) {
     emitAgentActivity(agent, 'error', {
       detail: err instanceof Error ? err.message : String(err),
       durationMs: Date.now() - startedAt,
     });
+    if (edgeId) recordEdge(edgeId, { ok: false, latencyMs: Date.now() - startedAt, error: err instanceof Error ? err.message : String(err) });
     throw err;
   }
 }

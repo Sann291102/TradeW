@@ -3,12 +3,14 @@ import {
   Body,
   Controller,
   Headers,
+  HttpException,
   Logger,
   Optional,
   Post,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
+import { recordEdge } from '@tradew/ai-core';
 import { Prisma } from '@prisma/client';
 import { timingSafeEqual } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
@@ -57,6 +59,27 @@ export class SentinelPyController {
 
   @Post('notify')
   async notify(@Headers('x-service-token') token: string | undefined, @Body() body: NotifyBody) {
+    // The sentinel-py → API link, measured where it lands. A rejected token or
+    // a server-side failure is a failing link; a 400 for a malformed body is a
+    // working link carrying a bad message.
+    const startedAt = Date.now();
+    try {
+      const result = await this.handleNotify(token, body);
+      recordEdge('sentinel-py->api:notify', { ok: true, observedFrom: 'in', latencyMs: Date.now() - startedAt });
+      return result;
+    } catch (err) {
+      const status = err instanceof HttpException ? err.getStatus() : 500;
+      recordEdge('sentinel-py->api:notify', {
+        ok: status < 500 && status !== 401 && status !== 403,
+        observedFrom: 'in',
+        latencyMs: Date.now() - startedAt,
+        error: status === 401 || status === 403 ? 'rejected: invalid service token' : status >= 500 ? (err as Error).message : undefined,
+      });
+      throw err;
+    }
+  }
+
+  private async handleNotify(token: string | undefined, body: NotifyBody) {
     this.assertAuthorized(token);
 
     const userId = typeof body.userId === 'string' ? body.userId : '';

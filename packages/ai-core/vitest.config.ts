@@ -20,7 +20,7 @@ export default defineConfig({
       'src/cognition/cognition.spec.ts',
       // The cross-process telemetry forwarder: bounded, drop-oldest, never a
       // default destination, never throws into the caller.
-      'src/telemetry/forwarder.spec.ts',
+      'src/telemetry/forwarder.spec.ts', 'src/telemetry/edges.spec.ts',
     ],
     environment: 'node',
     testTimeout: 5_000,

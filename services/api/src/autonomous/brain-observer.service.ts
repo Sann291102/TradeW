@@ -59,7 +59,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { tradableSpec, TRADABLE_SPECS } from '@tradew/market-data';
 // The in-process telemetry bus, and nothing else from ai-core: no model, no
 // provider, no prompt. See `observeTick`.
-import { emitAgentActivity, emitHeartbeat, runAgentRun } from '@tradew/ai-core';
+import { emitAgentActivity, emitHeartbeat, runAgentRun, withEdge } from '@tradew/ai-core';
 import { LeaderElectionService } from '../common/leader-election';
 import { BrainJournalService } from './brain-journal.service';
 import { OutcomeResolverService } from './outcome-resolver.service';
@@ -270,7 +270,7 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
 
         const symbols = observedSymbols();
         emitAgentActivity(SCANNER_AGENT, 'thinking', { detail: `scanning ${symbols.join(', ')}` });
-        const results = await this.scanner.scanAll(symbols, now);
+        const results = await withEdge('api.autonomous-observer->api.autonomous-setup-scanner', () => this.scanner.scanAll(symbols, now));
 
         let candidates = 0;
         let accepted = 0;
@@ -334,7 +334,7 @@ export class BrainObserverService implements OnModuleInit, OnModuleDestroy {
               // reached — and the outer catch recorded nothing against it.
               let outcome: Awaited<ReturnType<AutonomousExecutionService['execute']>>;
               try {
-                outcome = await this.execution.execute(row, candidate, 'agent', now);
+                outcome = await withEdge('api.autonomous-setup-scanner->api.autonomous-brain', () => this.execution.execute(row, candidate, 'agent', now));
               } catch (err) {
                 executionErrors += 1;
                 const detail = `execute() threw: ${err instanceof Error ? err.message : String(err)}`;

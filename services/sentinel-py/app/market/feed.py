@@ -13,7 +13,14 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import time
+
 import httpx
+
+from app.core import telemetry
+
+# Registry id of this link (packages/ai-core/src/registry/connections.ts).
+_EDGE = "sentinel-py->live-feed:candles"
 
 
 class MarketDataUnavailableError(Exception):
@@ -34,6 +41,16 @@ class Candle:
     close: float
     volume: float
     open_interest: float | None = None
+
+
+def _observe(started: float, status_code: int | None, error: str | None = None) -> None:
+    """Record the call against the registry connection. Never raises."""
+    latency_ms = (time.monotonic() - started) * 1000
+    if status_code is None:
+        telemetry.record_edge(_EDGE, False, latency_ms, error)
+    else:
+        ok = telemetry.link_ok(status_code)
+        telemetry.record_edge(_EDGE, ok, latency_ms, None if ok else f"HTTP {status_code}")
 
 
 def _feed_url() -> str:
@@ -64,12 +81,17 @@ def _to_candles(payload: dict, what: str, symbol: str) -> list[Candle]:
 async def fetch_index_candles(symbol: str, interval: str = "15m", days: int = 1) -> list[Candle]:
     """Spot/index candles — GET /candles on the bridge."""
     async with httpx.AsyncClient(timeout=_timeout()) as client:
+        started = time.monotonic()
         try:
             resp = await client.get(
                 f"{_feed_url()}/candles",
                 params={"symbol": symbol, "interval": interval, "days": days},
             )
+            _observe(started, resp.status_code)
             resp.raise_for_status()
+        except httpx.TransportError as exc:
+            _observe(started, None, str(exc) or type(exc).__name__)
+            raise MarketDataUnavailableError(f"{interval} candles", symbol) from exc
         except httpx.HTTPError as exc:
             raise MarketDataUnavailableError(f"{interval} candles", symbol) from exc
     return _to_candles(resp.json(), f"{interval} candles", symbol)
@@ -105,9 +127,14 @@ async def fetch_option_candles(
     if security_id:
         params["securityId"] = security_id
     async with httpx.AsyncClient(timeout=_timeout()) as client:
+        started = time.monotonic()
         try:
             resp = await client.get(f"{_feed_url()}/candles/option", params=params)
+            _observe(started, resp.status_code)
             resp.raise_for_status()
+        except httpx.TransportError as exc:
+            _observe(started, None, str(exc) or type(exc).__name__)
+            raise MarketDataUnavailableError(f"{interval} option candles", symbol) from exc
         except httpx.HTTPError as exc:
             raise MarketDataUnavailableError(f"{interval} option candles", symbol) from exc
     return _to_candles(resp.json(), f"{interval} option candles", symbol)

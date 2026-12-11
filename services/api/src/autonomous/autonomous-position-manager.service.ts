@@ -1,3 +1,5 @@
+import { withEdge } from '@tradew/ai-core';
+import { omsLinkFailure } from '../connections/link-failure';
 /**
  * Managing an open autonomous paper position — and nothing else.
  *
@@ -711,7 +713,7 @@ export class AutonomousPositionManagerService {
 
         // A long option is closed by SELLing it — the same ticket a human
         // would use, through the same OMS.
-        const order = await this.orders.placeOrder(profile.accountUserId, {
+        const order = await withEdge('api.autonomous-position-manager->api.paper-oms', () => this.orders.placeOrder(profile.accountUserId, {
           symbol: trade.tradedSymbol,
           side: 'SELL',
           quantity: exitQty,
@@ -720,7 +722,7 @@ export class AutonomousPositionManagerService {
           // The exit is as much the agent's act as the entry; attributing only
           // entries under-reports what an agent did by half.
           placedByAgent: AUTONOMOUS_AGENT,
-        });
+        }), { isLinkFailure: omsLinkFailure });
         exitOrderId = order.id;
         // Only a POSITIVE fill price may replace the quote we decided on. A
         // zero here is the OMS saying it could not price the fill, and taking

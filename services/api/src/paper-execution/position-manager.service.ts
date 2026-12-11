@@ -1,3 +1,5 @@
+import { withEdge } from '@tradew/ai-core';
+import { omsLinkFailure } from '../connections/link-failure';
 import { Injectable, Logger } from '@nestjs/common';
 import { ExecutionIntentStatus, ExecutionPositionState, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -498,7 +500,7 @@ export class PositionManagerService {
 
     let orderId: string | null = null;
     try {
-      const order = await this.orders.placeOrder(position.userId, {
+      const order = await withEdge('api.paper-position-manager->api.paper-oms', () => this.orders.placeOrder(position.userId, {
         // The same `UNDERLYING:YYYYMMDD:STRIKE:CE|PE` string the entry used —
         // `placeOrder` resolves it through the scrip master exactly as it did
         // on the way in.
@@ -508,7 +510,7 @@ export class PositionManagerService {
         quantity: action.quantity,
         productType: position.productType,
         placedByAgent: position.profile.agent,
-      });
+      }), { isLinkFailure: omsLinkFailure });
       orderId = order.id;
       summary.reduced++;
       this.logger.log(

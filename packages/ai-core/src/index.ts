@@ -54,3 +54,6 @@ export * from './telemetry/bus';
 export * from './telemetry/instrument';
 export * from './telemetry/forwarder';
 export * from './registry/catalog';
+export * from './registry/connections';
+export * from './telemetry/edges';
+export * from './telemetry/observe-fetch';

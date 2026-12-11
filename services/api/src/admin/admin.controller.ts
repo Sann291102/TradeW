@@ -491,9 +491,23 @@ export class AdminController {
     const onActivity = (e: unknown) => send('activity', e);
     const onRun = (e: unknown) => send('run', e);
     const onAi = (e: unknown) => send('ai', e);
+    // Registry heartbeats, connection traffic deltas and connection status
+    // changes — what the command center's live layers redraw from.
+    const onHeartbeat = (e: unknown) => send('heartbeat', e);
+    const onEdge = (e: unknown) => send('edge', e);
+    const onConnection = (e: unknown) => send('connection', e);
+    const onDecision = (e: unknown) => send('decision', e);
+    const onNotebook = (e: unknown) => send('notebook', e);
+    const onSession = (e: unknown) => send('session', e);
     this.telemetry.bus.on('activity', onActivity);
     this.telemetry.bus.on('run', onRun);
     this.telemetry.bus.on('ai', onAi);
+    this.telemetry.bus.on('heartbeat', onHeartbeat);
+    this.telemetry.bus.on('edge', onEdge);
+    this.telemetry.bus.on('connection', onConnection);
+    this.telemetry.bus.on('decision', onDecision);
+    this.telemetry.bus.on('notebook', onNotebook);
+    this.telemetry.bus.on('session', onSession);
 
     // Idle connections get closed by intermediaries at around 60s. A comment
     // frame every 25s keeps the pipe warm without producing a client event.
@@ -510,6 +524,12 @@ export class AdminController {
       this.telemetry.bus.off('activity', onActivity);
       this.telemetry.bus.off('run', onRun);
       this.telemetry.bus.off('ai', onAi);
+      this.telemetry.bus.off('heartbeat', onHeartbeat);
+      this.telemetry.bus.off('edge', onEdge);
+      this.telemetry.bus.off('connection', onConnection);
+      this.telemetry.bus.off('decision', onDecision);
+      this.telemetry.bus.off('notebook', onNotebook);
+      this.telemetry.bus.off('session', onSession);
       res.end();
     });
   }

@@ -2,7 +2,7 @@ import { Body, Controller, Headers, HttpCode, Logger, Post, UnauthorizedExceptio
 import { ApiExcludeEndpoint } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import { timingSafeEqual } from 'node:crypto';
-import { COMPONENTS, TELEMETRY_INGEST_PATH, type TelemetryBatch } from '@tradew/ai-core';
+import { COMPONENTS, TELEMETRY_INGEST_PATH, connectionById, recordEdge, type TelemetryBatch } from '@tradew/ai-core';
 import { TelemetryService } from './telemetry.service';
 
 const MIN_TOKEN_LENGTH = 24;
@@ -58,6 +58,17 @@ export function sourcesForToken(token: string | undefined, env: NodeJS.ProcessEn
  * own system, heartbeats for components the registry places in its process.
  * Exported for the spec.
  */
+/**
+ * A sender may report only connections it is the CALLER of — its own
+ * outbound traffic, listed or `unlisted`. What arrives at the API is recorded
+ * by the API itself.
+ */
+export function edgeBelongsTo(edgeId: string, source: string): boolean {
+  const spec = connectionById(edgeId);
+  if (spec) return spec.fromProcess === source && spec.transport !== 'telemetry';
+  return edgeId.startsWith(`${source}->`) && edgeId.endsWith(':unlisted');
+}
+
 export function sanitizeBatch(source: string, batch: Partial<TelemetryBatch>): { batch: TelemetryBatch; rejected: number } {
   const systems = new Set(SYSTEMS_BY_SOURCE[source] ?? []);
   const components = new Set(COMPONENTS.filter((c) => c.process === source).map((c) => c.id));
@@ -87,7 +98,12 @@ export function sanitizeBatch(source: string, batch: Partial<TelemetryBatch>): {
       aiCalls: keep(batch.aiCalls, (e: TelemetryBatch['aiCalls'][number]) => systems.has(e.system) && isStr(e.agent, 80) && isStr(e.provider, 60) && isStr(e.model, 120) && isNum(e.latencyMs)),
       heartbeats: keep(batch.heartbeats, (e: TelemetryBatch['heartbeats'][number]) =>
         components.has(e.componentId) && ['ok', 'degraded', 'error', 'disabled'].includes(e.status) && isNum(e.at)),
-      edges: [],
+      edges: keep(batch.edges, (e: TelemetryBatch['edges'][number]) =>
+        isStr(e.edgeId, 160) &&
+        edgeBelongsTo(e.edgeId, source) &&
+        isNum(e.windowStart) &&
+        [e.attempts, e.successes, e.failures, e.latencyMsSum, e.latencyMsMax].every((n) => isNum(n) && n >= 0 && n < 1e9) &&
+        e.attempts === e.successes + e.failures),
   };
   return { batch: clean, rejected };
 }
@@ -111,7 +127,11 @@ export class TelemetryIngestController {
   ingest(@Headers('x-service-token') token: string | undefined, @Body() body: Partial<TelemetryBatch>) {
     const claimed = typeof body?.source === 'string' ? body.source : '';
     const allowed = sourcesForToken(token);
+    const link = connectionById(`${claimed}->api:telemetry`);
     if (!allowed.has(claimed)) {
+      // A known sender that cannot authenticate IS a failing link (a rotated
+      // token, say) — recorded under that link, never under an unknown name.
+      if (link) recordEdge(link.id, { ok: false, observedFrom: 'in', error: 'rejected: invalid service token' });
       // One line, no token material. A sender with the right token claiming
       // the wrong identity is refused exactly like a wrong token.
       this.logger.warn(`telemetry ingest refused for claimed source "${claimed.slice(0, 40)}"`);
@@ -119,6 +139,7 @@ export class TelemetryIngestController {
     }
     const { batch, rejected } = sanitizeBatch(claimed, body);
     const { accepted } = this.telemetry.ingest(claimed, batch, SYSTEMS_BY_SOURCE[claimed] ?? []);
+    if (link) recordEdge(link.id, { ok: true, observedFrom: 'in' });
     return { accepted, rejected };
   }
 }

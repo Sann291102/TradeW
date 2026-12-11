@@ -514,6 +514,29 @@ export const COMPONENTS: ComponentSpec[] = [
     telemetry: {},
   },
 
+  {
+    id: 'api.paper-oms',
+    name: 'Paper order service (OMS)',
+    kind: 'service',
+    layer: 'decision',
+    process: 'api',
+    responsibilities: [
+      'Places every PAPER order — manual, Path A and Path B — against the paper wallet',
+      'Enforces margin, lot size, venue session and the PAPER-only boundary at the point of entry',
+    ],
+    source: 'services/api/src/sim/order.service.ts',
+    trigger: 'Called by users, Path A, Path B and the square-off / settlement sweeps',
+    cadenceMs: null,
+    inputs: ['order requests', 'live quotes'],
+    outputs: ['orders', 'trades', 'positions', 'wallet movements'],
+    storesIn: ['Order', 'Trade', 'Position', 'PaperWallet'],
+    marketData: ['dhan'],
+    analysesMarket: false,
+    findings: null,
+    decisionPath: 'The single execution point: nothing reaches a position without passing through it',
+    telemetry: {},
+  },
+
   // ───────────────────────── services/api — infrastructure workers ─────────────────────────
   ...([
     ['api.matching-engine', 'Paper matching engine', 'Fills resting PAPER limit and stop orders against live prices', 'services/api/src/sim/matching-engine.service.ts', 3_000, 'matching-engine'],
@@ -527,6 +550,8 @@ export const COMPONENTS: ComponentSpec[] = [
     ['api.notification-retention', 'Notification retention', 'Prunes old notification delivery logs', 'services/api/src/notification/notification.service.ts', 12 * 60 * 60_000, 'notification-log-retention'],
     ['api.stripe-retry', 'Stripe customer retry', 'Retries Stripe customer creation that failed at sign-up', 'services/api/src/billing/stripe-customer.service.ts', 10 * 60_000, 'stripe-customer-retry-sweep'],
     ['api.subscription-expiry', 'Subscription expiry sweep', 'Expires lapsed subscriptions and entitlements', 'services/api/src/entitlements/entitlements.service.ts', 10 * 60_000, 'subscription-expiry-sweep'],
+    ['api.connection-monitor', 'Connection monitor', 'Evaluates every registered connection from observed traffic and records each status change', 'services/api/src/connections/connection-monitor.service.ts', 15_000, 'connection-monitor'],
+    ['api.service-probe', 'Service probe', 'Probes each process’s health endpoint and records the answer', 'services/api/src/registry/service-probe.service.ts', 30_000, 'service-probe'],
     ['api.runtime-heartbeat', 'API runtime marker', 'Records when the API process was last alive', 'services/api/src/common/leader-election.ts', 10_000, 'api-runtime-heartbeat'],
   ] as const).map(
     ([id, name, duty, source, cadenceMs, leaseJob]): ComponentSpec => ({
@@ -547,7 +572,7 @@ export const COMPONENTS: ComponentSpec[] = [
       findings: null,
       decisionPath: null,
       ...(id === 'api.eod-summary' ? { gate: { env: 'EOD_EMAIL_ENABLED', defaultOn: false } } : {}),
-      telemetry: { leaseJob, heartbeat: id === 'api.square-off' || id === 'api.feed-health' },
+      telemetry: { leaseJob, heartbeat: id === 'api.square-off' || id === 'api.feed-health' || id === 'api.connection-monitor' || id === 'api.service-probe' },
     }),
   ),
 

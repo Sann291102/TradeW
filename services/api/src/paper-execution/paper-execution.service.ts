@@ -1,3 +1,5 @@
+import { withEdge } from '@tradew/ai-core';
+import { omsLinkFailure } from '../connections/link-failure';
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ExecutionEvaluationOutcome, ExecutionIntentStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -535,7 +537,7 @@ export class PaperExecutionService {
 
     // ---- 6. Submit through the EXISTING order service ----------------------
     try {
-      const order = await this.orders.placeOrder(profile.accountUserId, {
+      const order = await withEdge('api.paper-execution->api.paper-oms', () => this.orders.placeOrder(profile.accountUserId, {
         symbol,
         side,
         type: profile.orderType,
@@ -546,7 +548,7 @@ export class PaperExecutionService {
         quantity,
         productType: profile.productType,
         placedByAgent: profile.agent,
-      });
+      }), { isLinkFailure: omsLinkFailure });
 
       // The link is written in the same statement that advances the intent, so
       // a submitted intent always has its order and an order produced by this

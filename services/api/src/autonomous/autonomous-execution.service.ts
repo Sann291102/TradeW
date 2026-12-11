@@ -1,3 +1,5 @@
+import { withEdge } from '@tradew/ai-core';
+import { omsLinkFailure } from '../connections/link-failure';
 /**
  * Turning an accepted candidate into a real position in the application's own
  * PAPER-MONEY engine.
@@ -629,7 +631,7 @@ export class AutonomousExecutionService {
 
     // ---- 10. The paper order, through the application's own OMS ------------
     try {
-      const order = await this.orders.placeOrder(profile.accountUserId, {
+      const order = await withEdge('api.autonomous-brain->api.paper-oms', () => this.orders.placeOrder(profile.accountUserId, {
         symbol: contract.tradedSymbol,
         side: 'BUY',
         quantity: sizing.quantity,
@@ -641,7 +643,7 @@ export class AutonomousExecutionService {
         // Order model's intent links was ever set on the path that has actually
         // been filling orders.
         placedByAgent: AUTONOMOUS_AGENT,
-      });
+      }), { isLinkFailure: omsLinkFailure });
 
       const filled = order.status === 'FILLED';
       await this.prisma.autonomousTrade.update({

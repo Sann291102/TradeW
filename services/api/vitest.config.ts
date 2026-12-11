@@ -442,6 +442,12 @@ export default defineConfig({
       'src/registry/service-probe.spec.ts',
       //  · the same against real Postgres (skips without TEST_DATABASE_URL)
       'src/registry/registry.db.spec.ts',
+      // ---- AI organization, Phase 3: connection monitoring -----------------
+      //  · status from observed traffic only; "no traffic" is never green
+      'src/connections/connection-status.spec.ts',
+      //  · deltas add up, the ingress confines edges to their caller, and
+      //    only the lease holder records a transition (real Postgres)
+      'src/connections/connections.db.spec.ts',
     ],
     environment: 'node',
     // The suite is deterministic and clock-injected; a slow test means a real

@@ -1542,6 +1542,51 @@ model ComponentHeartbeat {
   @@index([process, lastBeatAt])
 }
 
+// Observed traffic on one registered connection (see
+// packages/ai-core/src/registry/connections.ts), one row per connection, per
+// observing process instance, per one-minute window. Senders hand over deltas
+// and the API adds them up, so a row is the minute's real count. Written ONLY
+// from observed transmissions — never by a timer — and pruned with the rest of
+// the telemetry.
+model ConnectionEdgeMetric {
+  id            String    @id @default(uuid())
+  edgeId        String
+  instanceId    String
+  process       String
+  // `out` = recorded by the caller, `in` = recorded by the receiver
+  observedFrom  String    @default("out")
+  windowStart   DateTime
+  attempts      Int       @default(0)
+  successes     Int       @default(0)
+  failures      Int       @default(0)
+  latencyMsSum  BigInt    @default(0)
+  latencyMsMax  Int       @default(0)
+  lastSuccessAt DateTime?
+  lastErrorAt   DateTime?
+  lastError     String?
+  freshnessMs   Int?
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([edgeId, instanceId, observedFrom, windowStart])
+  @@index([edgeId, windowStart])
+  @@index([windowStart])
+}
+
+// A connection's evaluated status CHANGED (e.g. healthy → failed). Written by
+// the leader's connection monitor on a transition only, so this is the
+// connection failure / recovery history, not a sample stream.
+model ConnectionStatusEvent {
+  id         String   @id @default(uuid())
+  edgeId     String
+  fromStatus String
+  toStatus   String
+  reason     String
+  at         DateTime @default(now())
+
+  @@index([edgeId, at])
+  @@index([at])
+}
+
 model AiCallLog {
   id               String   @id @default(uuid())
   // Correlates back to the ApiCallLog that triggered it, when there was one.

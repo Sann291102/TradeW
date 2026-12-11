@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 loadEnv({ path: resolve(__dirname, '../../../.env'), override: true });
 
 import { NestFactory } from '@nestjs/core';
-import { forwardingSinkFromEnv, setTelemetrySink } from '@tradew/ai-core';
+import { forwardingSinkFromEnv, installFetchObserver, setTelemetrySink } from '@tradew/ai-core';
 import { AppModule } from './app.module';
 
 /** Same as services/sentinel: forward agent telemetry to the API, or say plainly that it is not. */
@@ -27,6 +27,8 @@ function installTelemetryForwarding() {
   }
   setTelemetrySink(sink);
   sink.start();
+  // Its outbound calls to other TradeW processes, as connection metrics.
+  installFetchObserver('tradew-ai');
   for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => void sink.stop());
   return sink;
 }

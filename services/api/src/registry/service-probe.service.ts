@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { PROCESSES, type ProcessSpec } from '@tradew/ai-core';
+import { PROCESSES, emitHeartbeat, type ProcessSpec } from '@tradew/ai-core';
 import { LeaderElectionService } from '../common/leader-election';
 import { PrismaService } from '../prisma/prisma.service';
 import { TelemetryService } from '../telemetry/telemetry.service';
@@ -86,6 +86,10 @@ export class ServiceProbeService implements OnModuleInit, OnModuleDestroy {
           at: Date.now(),
         });
       }
+      const down = results.filter((r) => r.url && !r.ok).map((r) => r.processId);
+      emitHeartbeat('api.service-probe', 'ok', {
+        detail: `${results.filter((r) => r.url || r.processId === 'postgres').length} process(es) probed${down.length ? `; not answering: ${down.join(', ')}` : ''}`,
+      });
       return results;
     } finally {
       this.probing = false;

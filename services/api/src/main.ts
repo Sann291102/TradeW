@@ -1,3 +1,4 @@
+import { installFetchObserver } from '@tradew/ai-core';
 import { config as loadEnv } from 'dotenv';
 import { resolve } from 'node:path';
 
@@ -20,6 +21,10 @@ async function bootstrap() {
   // signature covers the exact bytes sent, and re-serializing the parsed body
   // would not reproduce them (key order, unicode escaping, duplicate keys).
   // Nest keeps the parsed `req.body` behaviour unchanged for every other route.
+  // Observe every HTTP call this process makes to another TradeW process, so
+  // the connection monitor reads real traffic (see packages/ai-core
+  // registry/connections.ts). Before the app exists, so no client is missed.
+  installFetchObserver('api');
   const app = await NestFactory.create(AppModule, { rawBody: true });
 
   /**

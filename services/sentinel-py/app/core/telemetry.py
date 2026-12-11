@@ -39,6 +39,63 @@ def _token() -> str:
     return (os.environ.get("SENTINEL_PY_SERVICE_TOKEN") or "").strip()
 
 
+# ── connection metrics ──────────────────────────────────────────────────────
+# Outbound calls to other TradeW processes, aggregated per one-minute window
+# and delivered with the next heartbeat (the sweep beats every 15 s). Same
+# semantics as `recordEdge` in @tradew/ai-core: success means the other side
+# answered usefully — any status below 500 except 401/403/407/408/429.
+
+_WINDOW_MS = 60_000
+_MAX_WINDOWS = 200
+_LINK_FAILURES = {401, 403, 407, 408, 429}
+_edges: dict[tuple[str, int], dict] = {}
+
+
+def link_ok(status_code: int) -> bool:
+    return status_code < 500 and status_code not in _LINK_FAILURES
+
+
+def record_edge(edge_id: str, ok: bool, latency_ms: float, error: str | None = None) -> None:
+    """Never raises; does nothing when telemetry is not configured."""
+    try:
+        if not _endpoint() or not _token():
+            return
+        at = int(time.time() * 1000)
+        window = at - (at % _WINDOW_MS)
+        key = (edge_id, window)
+        w = _edges.get(key)
+        if w is None:
+            if len(_edges) >= _MAX_WINDOWS:
+                return
+            w = _edges[key] = {
+                "edgeId": edge_id, "windowStart": window, "observedFrom": "out",
+                "attempts": 0, "successes": 0, "failures": 0,
+                "latencyMsSum": 0, "latencyMsMax": 0, "latencySamples": [],
+                "lastSuccessAt": None, "lastErrorAt": None, "lastError": None, "freshnessMs": None,
+            }
+        ms = max(0, int(round(latency_ms)))
+        w["attempts"] += 1
+        w["latencyMsSum"] += ms
+        w["latencyMsMax"] = max(w["latencyMsMax"], ms)
+        if len(w["latencySamples"]) < 50:
+            w["latencySamples"].append(ms)
+        if ok:
+            w["successes"] += 1
+            w["lastSuccessAt"] = at
+        else:
+            w["failures"] += 1
+            w["lastErrorAt"] = at
+            w["lastError"] = (error or "failed")[:300]
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _drain_edges() -> list[dict]:
+    out = list(_edges.values())
+    _edges.clear()
+    return out
+
+
 def build_batch(component_id: str, status: str, detail: str | None, error: str | None, meta: dict | None) -> dict:
     now_ms = int(time.time() * 1000)
     beat = {"componentId": component_id, "status": status, "kind": "cycle", "at": now_ms}
@@ -58,7 +115,7 @@ def build_batch(component_id: str, status: str, detail: str | None, error: str |
         "runEnds": [],
         "activity": [],
         "aiCalls": [],
-        "edges": [],
+        "edges": _drain_edges(),
     }
 
 
