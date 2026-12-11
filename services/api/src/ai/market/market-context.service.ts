@@ -1,7 +1,8 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { marketStatusAt, type MarketStatus } from '@tradew/market-data';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MarketDataService, type QuoteDto } from '../../market-data/market-data.service';
+import { MarketPriceService } from '../../sim/market-price.service';
 
 /**
  * Evidence assembly for the analysis path — stage 3 of the request pipeline
@@ -29,11 +30,29 @@ import { MarketDataService, type QuoteDto } from '../../market-data/market-data.
 /** Feed identifiers that represent a real market. Anything else is not live. */
 const LIVE_SOURCES = new Set(['dhan', 'twelvedata', 'binance']);
 
+/**
+ * Past this age a figure is not "current", whatever feed wrote it. While the
+ * market is open a quote should be seconds old; when it is shut the last close
+ * may legitimately be a long weekend plus a holiday old.
+ */
+const STALE_WHILE_OPEN_SECONDS = 5 * 60;
+const STALE_WHILE_CLOSED_SECONDS = 4 * 24 * 60 * 60;
+
+/**
+ * A quote as handed to the model. `ltpOnly` marks a figure overlaid from the
+ * live bridge, which carries last price and previous close but no session
+ * OHLC or volume — those fields are then left out of the prompt rather than
+ * filled from a months-old row.
+ */
+export type EvidenceQuote = QuoteDto & { ltpOnly?: boolean };
+
 export interface EvidenceProvenance {
   /** Distinct `Quote.source` values behind the figures in this batch. */
   feeds: string[];
-  /** True only when every figure came from a real market feed. */
+  /** True only when every figure came from a real market feed AND is current. */
   live: boolean;
+  /** True when the oldest figure is older than a current price can be. */
+  stale: boolean;
   /** Oldest `updatedAt` across the batch — how stale the freshest answer can be. */
   asOf: string | null;
   staleSeconds: number | null;
@@ -44,9 +63,9 @@ export interface EvidenceProvenance {
 
 export interface MarketEvidence {
   /** Instruments the question referred to, resolved and quoted. */
-  quotes: QuoteDto[];
+  quotes: EvidenceQuote[];
   /** Index backdrop, always included for market-structure questions. */
-  indices: QuoteDto[];
+  indices: EvidenceQuote[];
   /** Symbols mentioned in the question that no instrument matched. */
   unresolved: string[];
   provenance: EvidenceProvenance;
@@ -78,6 +97,9 @@ export class MarketContextService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly marketData: MarketDataService,
+    // Optional so the assistant still answers (from `Quote`, flagged stale)
+    // wherever the OMS price source is not wired.
+    @Optional() private readonly livePrices?: MarketPriceService,
   ) {}
 
   /**
@@ -140,13 +162,17 @@ export class MarketContextService {
     // reached the model as a duplicate row and the user as "NIFTY 24850"
     // twice. The referenced instrument wins; the backdrop is context around it.
     const referenced = new Set(quotes.map((q) => q.symbol));
-    const indices = allIndices.filter((q) => !referenced.has(q.symbol));
+    const backdrop = allIndices.filter((q) => !referenced.has(q.symbol));
+
+    const live = await this.safeLive([...quotes, ...backdrop].map((q) => q.symbol), now);
+    const overlaid = quotes.map((q) => this.overlayLive(q, live.get(q.symbol)));
+    const indices = backdrop.map((q) => this.overlayLive(q, live.get(q.symbol)));
 
     return {
-      quotes,
+      quotes: overlaid,
       indices,
       unresolved,
-      provenance: this.provenanceOf([...quotes, ...indices], now),
+      provenance: this.provenanceOf([...overlaid, ...indices], now),
     };
   }
 
@@ -168,18 +194,26 @@ export class MarketContextService {
 
     const simulated = feeds.filter((f) => !LIVE_SOURCES.has(f));
 
+    const staleSeconds = oldest ? Math.max(0, Math.round((now.getTime() - oldest.getTime()) / 1000)) : null;
+    const marketStatus = marketStatusAt(now);
+    const limit = marketStatus === 'open' ? STALE_WHILE_OPEN_SECONDS : STALE_WHILE_CLOSED_SECONDS;
+    const stale = staleSeconds !== null && staleSeconds > limit;
+
     return {
       feeds,
-      live,
+      live: live && !stale,
+      stale,
       asOf: oldest ? oldest.toISOString() : null,
-      staleSeconds: oldest ? Math.max(0, Math.round((now.getTime() - oldest.getTime()) / 1000)) : null,
-      marketStatus: marketStatusAt(now),
+      staleSeconds,
+      marketStatus,
       caveat:
         quotes.length === 0
           ? undefined
           : simulated.length > 0
             ? `These figures come from TradeW's ${simulated.join('/')} feed, not a live exchange feed. Treat the levels as illustrative — the structure of the analysis is real, the prices are not.`
-            : undefined,
+            : stale
+              ? `These figures were last updated ${oldest!.toISOString()} (${humanAge(staleSeconds!)} ago) because the live feed is not available. They are NOT current prices — do not present them as today's levels.`
+              : undefined,
     };
   }
 
@@ -191,6 +225,41 @@ export class MarketContextService {
       this.log.warn(`quote lookup failed for ${symbols.join(',')}: ${String(err)}`);
       return [];
     }
+  }
+
+  /** Live last prices from the OMS's own bridge; empty when it is unreachable. */
+  private async safeLive(symbols: string[], now: Date): Promise<Map<string, Awaited<ReturnType<MarketPriceService['liveQuotes']>>[number]>> {
+    if (!this.livePrices || symbols.length === 0) return new Map();
+    try {
+      const rows = await this.livePrices.liveQuotes(symbols, now);
+      return new Map(rows.map((r) => [r.symbol, r]));
+    } catch (err) {
+      this.log.warn(`live prices unavailable, answering from stored quotes: ${String(err)}`);
+      return new Map();
+    }
+  }
+
+  /**
+   * Replace a stored quote's price with the bridge's live one. Session OHLC and
+   * volume are not on the bridge snapshot, so the result is marked `ltpOnly`
+   * and those fields are not shown to the model.
+   */
+  private overlayLive(q: QuoteDto, live: Awaited<ReturnType<MarketPriceService['liveQuotes']>>[number] | undefined): EvidenceQuote {
+    if (!live) return q;
+    const basis = live.previousClose;
+    const change = basis !== null ? live.ltp - basis : 0;
+    return {
+      ...q,
+      ltp: live.ltp,
+      bid: live.bid,
+      ask: live.ask,
+      close: basis ?? live.ltp,
+      change: basis !== null ? round2(change) : 0,
+      changePct: basis ? round2((change / basis) * 100) : 0,
+      updatedAt: live.updatedAt ?? q.updatedAt,
+      source: 'dhan',
+      ltpOnly: true,
+    };
   }
 
   private async safeIndices(): Promise<QuoteDto[]> {
@@ -209,10 +278,14 @@ export class MarketContextService {
    */
   static toPromptBlock(evidence: MarketEvidence): string {
     const lines: string[] = [];
-    const fmt = (q: QuoteDto) =>
-      `${q.symbol} (${q.displayName}): last ${q.ltp}, change ${q.change} (${q.changePct}%), ` +
-      `open ${q.open}, high ${q.high}, low ${q.low}, prev close ${q.close}, volume ${q.volume}, ` +
-      `feed=${q.source}, as of ${new Date(q.updatedAt).toISOString()}`;
+    const fmt = (q: EvidenceQuote) =>
+      q.ltpOnly
+        ? `${q.symbol} (${q.displayName}): last ${q.ltp}, change ${q.change} (${q.changePct}%), ` +
+          `prev close ${q.close}, feed=${q.source} (live last price; session OHLC/volume not available), ` +
+          `as of ${new Date(q.updatedAt).toISOString()}`
+        : `${q.symbol} (${q.displayName}): last ${q.ltp}, change ${q.change} (${q.changePct}%), ` +
+          `open ${q.open}, high ${q.high}, low ${q.low}, prev close ${q.close}, volume ${q.volume}, ` +
+          `feed=${q.source}, as of ${new Date(q.updatedAt).toISOString()}`;
 
     if (evidence.quotes.length) {
       lines.push('INSTRUMENTS REFERENCED:');
@@ -228,7 +301,7 @@ export class MarketContextService {
 
     lines.push(
       `DATA PROVENANCE: feeds=${evidence.provenance.feeds.join('/') || 'none'}; ` +
-        `live=${evidence.provenance.live}; market=${evidence.provenance.marketStatus}; ` +
+        `live=${evidence.provenance.live}; stale=${evidence.provenance.stale}; market=${evidence.provenance.marketStatus}; ` +
         `as_of=${evidence.provenance.asOf ?? 'n/a'}`,
     );
     if (evidence.provenance.caveat) {
@@ -240,4 +313,14 @@ export class MarketContextService {
 
     return lines.join('\n');
   }
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function humanAge(seconds: number): string {
+  if (seconds < 3_600) return `${Math.round(seconds / 60)} min`;
+  if (seconds < 172_800) return `${Math.round(seconds / 3_600)} h`;
+  return `${Math.round(seconds / 86_400)} days`;
 }

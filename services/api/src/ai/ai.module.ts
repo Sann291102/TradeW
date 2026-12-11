@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { MarketDataModule } from '../market-data/market-data.module';
 import { PrismaModule } from '../prisma/prisma.module';
+import { SimModule } from '../sim/sim.module';
 import { AiController } from './ai.controller';
 import { ComplianceGate } from './compliance/compliance.gate';
 import { ConversationService } from './conversation/conversation.service';
@@ -23,7 +24,9 @@ import { PersonaService } from './persona/persona.service';
  * pre-signup name onto a new account.
  */
 @Module({
-  imports: [PrismaModule, MarketDataModule],
+  // SimModule for MarketPriceService: the AI chat reads live prices from the
+  // same bridge the OMS fills against, not only the stored Quote table.
+  imports: [PrismaModule, MarketDataModule, SimModule],
   controllers: [AiController],
   providers: [
     ComplianceGate,

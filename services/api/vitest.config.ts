@@ -207,6 +207,10 @@ export default defineConfig({
       'src/sentinel/sentinel-fault-relay.spec.ts',
       'src/sim/wallet-reset.spec.ts',
       'src/sim/market-price-venue.spec.ts',
+      // Network ceilings: a silent bridge or Sentinel fails fast instead of hanging.
+      'src/sim/network-timeouts.spec.ts',
+      // AI chat prices: live bridge overlay; stored rows flagged stale.
+      'src/ai/market/market-context-live.spec.ts',
       // Position Management "Convert product type" merge math.
       'src/sim/position-convert.spec.ts',
       // …and the session-open baseline that conversion used to throw away.

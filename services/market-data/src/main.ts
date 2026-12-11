@@ -24,7 +24,12 @@ async function bootstrap() {
   // down by the OS rather than closed — which, on a broker that counts live
   // connections per account, can leave the slot occupied until it times out.
   app.enableShutdownHooks();
-  const port = Number(process.env.MARKET_DATA_PORT || process.env.PORT || 4020);
+  // 4021, not 4020: the TradeW AI assistant (`services/tradew-ai`) has listened
+  // on 4020 locally since it was added, and the API's assistant client defaults
+  // to it, so an ingestor started alongside `start:all` died with EADDRINUSE (or
+  // won the race and broke the assistant). Containers set PORT explicitly and
+  // run alone, so their 4020 is unaffected.
+  const port = Number(process.env.MARKET_DATA_PORT || process.env.PORT || 4021);
   // Internal service: localhost by default; container deployments override with
   // HOST=0.0.0.0 behind the private network boundary.
   await app.listen(port, process.env.HOST || '127.0.0.1');

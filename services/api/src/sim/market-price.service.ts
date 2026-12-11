@@ -10,6 +10,18 @@ const DHAN_LIVE_URL = process.env.DHAN_LIVE_URL || 'http://localhost:4600';
  *  same request/tick; one bridge call covers all of them (see getSnapshot). */
 const QUOTES_CACHE_TTL_MS = 2_000;
 
+/**
+ * Ceilings on calls to the local live-feed bridge. Before 2026-12-11 these
+ * fetches had none: a bridge that accepted the connection and never answered
+ * hung every caller — the trade gate, the autonomous loop, paper fills — until
+ * the OS gave up minutes later. The bridge answers from memory in
+ * milliseconds; the option chain may go upstream to the broker (rate-limited),
+ * so it gets longer.
+ */
+const BRIDGE_TIMEOUT_MS = Number(process.env.DHAN_LIVE_TIMEOUT_MS ?? 5_000);
+const BRIDGE_CHAIN_TIMEOUT_MS = Number(process.env.DHAN_LIVE_CHAIN_TIMEOUT_MS ?? 10_000);
+const bridgeSignal = (ms: number = BRIDGE_TIMEOUT_MS) => AbortSignal.timeout(ms);
+
 export interface LivePrice {
   ltp: number;
   bid: number;
@@ -41,6 +53,19 @@ export interface LivePrice {
    * Today's P&L.
    */
   previousClose?: number | null;
+}
+
+/** One live last price, as `liveQuotes` returns it. */
+export interface LiveQuoteRead {
+  symbol: string;
+  ltp: number;
+  bid: number;
+  ask: number;
+  marketOpen: boolean;
+  /** Only a close the feed can vouch for as TODAY's basis; `null` otherwise. */
+  previousClose: number | null;
+  /** When the bridge last received a tick for this symbol; `null` if unknown. */
+  updatedAt: Date | null;
 }
 
 interface BridgeQuote {
@@ -250,7 +275,7 @@ export class MarketPriceService {
     if (this.snapshotCache && Date.now() - this.snapshotCache.at < QUOTES_CACHE_TTL_MS) {
       return this.snapshotCache.snapshot;
     }
-    const res = await fetch(`${DHAN_LIVE_URL}/quotes`);
+    const res = await fetch(`${DHAN_LIVE_URL}/quotes`, { signal: bridgeSignal() });
     if (!res.ok) throw new Error(`live-feed bridge /quotes returned ${res.status}`);
     const snapshot = (await res.json()) as BridgeSnapshot;
     this.snapshotCache = { at: Date.now(), snapshot };
@@ -350,7 +375,7 @@ export class MarketPriceService {
   async feedHealth(now: Date, maxQuoteAgeMs: number): Promise<FeedHealthRead> {
     let status: BridgeStatus | null = null;
     try {
-      const res = await fetch(`${DHAN_LIVE_URL}/status`);
+      const res = await fetch(`${DHAN_LIVE_URL}/status`, { signal: bridgeSignal() });
       if (!res.ok) throw new Error(`live-feed bridge /status returned ${res.status}`);
       status = (await res.json()) as BridgeStatus;
     } catch (err) {
@@ -388,7 +413,7 @@ export class MarketPriceService {
 
     let res: Response;
     try {
-      res = await fetch(`${DHAN_LIVE_URL}/instrument?symbol=${encodeURIComponent(key)}`);
+      res = await fetch(`${DHAN_LIVE_URL}/instrument?symbol=${encodeURIComponent(key)}`, { signal: bridgeSignal() });
     } catch (err) {
       this.logger.error(`resolveInstrument(${key}): live-feed bridge unreachable`, err as Error);
       throw new NotFoundException(`Could not resolve instrument "${key}" — market data is temporarily unavailable`);
@@ -422,7 +447,7 @@ export class MarketPriceService {
       `&strike=${parsed.strike}&type=${parsed.optionType}`;
     let res: Response;
     try {
-      res = await fetch(`${DHAN_LIVE_URL}/instrument/option?${query}`);
+      res = await fetch(`${DHAN_LIVE_URL}/instrument/option?${query}`, { signal: bridgeSignal() });
     } catch (err) {
       this.logger.error(`resolveOptionInstrument(${canonicalSymbol}): live-feed bridge unreachable`, err as Error);
       throw new NotFoundException(`Could not resolve option contract "${canonicalSymbol}" — market data is temporarily unavailable`);
@@ -491,6 +516,33 @@ export class MarketPriceService {
     };
   }
 
+  /**
+   * Live last prices for a set of symbols, from the same bridge snapshot the
+   * OMS fills against. Symbols the bridge does not carry are simply absent.
+   * Throws when the bridge is unreachable; callers decide how to degrade.
+   *
+   * Added 2026-12-11 for the AI chat, which read only Postgres `Quote` — a
+   * table whose writer (the Nest ingestor) is not part of `start:all`, so the
+   * assistant was quoting September prices in December as if they were live.
+   */
+  async liveQuotes(symbols: string[], now: Date = new Date()): Promise<LiveQuoteRead[]> {
+    const wanted = new Set(symbols.map((s) => s.toUpperCase()));
+    if (wanted.size === 0) return [];
+    const snapshot = await this.getSnapshot();
+    const all = [...snapshot.indices, ...snapshot.stocks, ...snapshot.etfs, ...snapshot.commodities];
+    return all
+      .filter((q) => wanted.has(q.symbol) && Number.isFinite(q.ltp) && q.ltp > 0)
+      .map((q) => ({
+        symbol: q.symbol,
+        ltp: q.ltp,
+        bid: q.bid > 0 ? q.bid : q.ltp,
+        ask: q.ask > 0 ? q.ask : q.ltp,
+        marketOpen: q.marketStatus === 'open',
+        previousClose: sessionOpenMarkOf(q.session, q.previousClose, istDayKey(now)),
+        updatedAt: q.updatedAt ? new Date(q.updatedAt) : null,
+      }));
+  }
+
   /** Live premium for one option contract, read from the SAME bridge
    *  /optionchain the Option Chain table and the chart use — so a paper fill
    *  can never diverge from the price the user is looking at. */
@@ -505,7 +557,7 @@ export class MarketPriceService {
 
     let chain: BridgeOptionChain;
     try {
-      const res = await fetch(`${DHAN_LIVE_URL}/optionchain?${query}`);
+      const res = await fetch(`${DHAN_LIVE_URL}/optionchain?${query}`, { signal: bridgeSignal(BRIDGE_CHAIN_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`optionchain returned ${res.status}`);
       chain = (await res.json()) as BridgeOptionChain;
     } catch (err) {

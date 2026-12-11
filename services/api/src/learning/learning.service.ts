@@ -1,4 +1,4 @@
-import { BadGatewayException, Injectable } from '@nestjs/common';
+import { BadGatewayException, GatewayTimeoutException, Injectable } from '@nestjs/common';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 
 /**
@@ -18,6 +18,21 @@ import { EntitlementsService } from '../entitlements/entitlements.service';
  *   • The single free course (Trading Basics) is open to everyone.
  *   • Every other course requires the Pro capability (default `sentinel`).
  */
+/**
+ * Ceilings on calls to Sentinel's learning service (none before 2026-12-11).
+ * The teacher answers with an LLM, so the ceiling ends a hang without rushing
+ * an answer; a knowledge refresh rebuilds the index and is given longer.
+ */
+const LEARNING_TIMEOUT_MS = Number(process.env.SENTINEL_LEARNING_TIMEOUT_MS ?? 90_000);
+const LEARNING_REFRESH_TIMEOUT_MS = Number(process.env.SENTINEL_REINDEX_TIMEOUT_MS ?? 600_000);
+
+function unreachable(path: string, err: Error): never {
+  if (err?.name === 'TimeoutError') {
+    throw new GatewayTimeoutException(`Sentinel learning service did not answer ${path} within the time limit`);
+  }
+  throw new BadGatewayException(`Sentinel learning service unreachable: ${err.message}`);
+}
+
 @Injectable()
 export class LearningApiService {
   constructor(private readonly entitlements: EntitlementsService) {}
@@ -137,9 +152,9 @@ export class LearningApiService {
   }
 
   private async get(path: string) {
-    const res = await fetch(`${this.baseUrl}${path}`, { headers: this.headers }).catch((err) => {
-      throw new BadGatewayException(`Sentinel learning service unreachable: ${err.message}`);
-    });
+    const res = await fetch(`${this.baseUrl}${path}`, { headers: this.headers, signal: AbortSignal.timeout(LEARNING_TIMEOUT_MS) }).catch(
+      (err) => unreachable(path, err),
+    );
     if (!res.ok) throw new BadGatewayException(`Sentinel learning service error: ${res.status}`);
     return res.json();
   }
@@ -149,9 +164,8 @@ export class LearningApiService {
       method: 'POST',
       headers: this.headers,
       body: JSON.stringify(body),
-    }).catch((err) => {
-      throw new BadGatewayException(`Sentinel learning service unreachable: ${err.message}`);
-    });
+      signal: AbortSignal.timeout(path === '/learning/refresh' ? LEARNING_REFRESH_TIMEOUT_MS : LEARNING_TIMEOUT_MS),
+    }).catch((err) => unreachable(path, err));
     if (!res.ok) throw new BadGatewayException(`Sentinel learning service error: ${res.status}`);
     return res.json();
   }
